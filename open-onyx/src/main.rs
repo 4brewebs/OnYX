@@ -4,6 +4,9 @@ mod command;
 mod context;
 mod external_driver;
 mod gemini;
+// SDD-12 Fase 1: proyector puro del grafo EAV; lo consume `web.rs` en Fase 2.
+#[allow(dead_code)]
+mod graph_proj;
 mod llm_driver;
 mod llm_profile;
 mod openai;
