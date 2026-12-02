@@ -85,6 +85,7 @@
     ctxBarFill: document.getElementById('ctx-bar-fill'),
     ctxLabel: document.getElementById('ctx-label'),
     themeBtn: document.getElementById('theme-btn'),
+    openGraphBtn: document.getElementById('open-graph-btn'),
     logoutBtn: document.getElementById('logout-btn'),
     workspaceShell: document.getElementById('workspace-shell'),
     mobileTabs: Array.from(document.querySelectorAll('.mobile-tab')),
@@ -257,6 +258,23 @@
     const current = document.documentElement.getAttribute('data-theme') || 'auto';
     const next = THEMES[(THEMES.indexOf(current) + 1) % THEMES.length];
     applyTheme(next);
+  });
+
+  // SDD-12 Fase 3: navegación adaptativa al visor /graph — en escritorio
+  // (≥768px y no standalone) abre en pestaña nueva; en smartphone o PWA
+  // instalada navega en la misma ventana (evita Custom Tab/SFSafariViewController
+  // y la pérdida de la cookie HttpOnly en iOS).
+  dom.openGraphBtn.addEventListener('click', (e) => {
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      window.navigator.standalone === true;
+    if (!standalone && window.innerWidth >= 768) {
+      dom.openGraphBtn.target = '_blank';
+      dom.openGraphBtn.rel = 'noopener';
+    } else {
+      e.preventDefault();
+      window.location.assign('/graph');
+    }
   });
 
   // Mobile Tabs

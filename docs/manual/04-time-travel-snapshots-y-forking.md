@@ -210,4 +210,18 @@ La PWA embebida tiene **paridad completa** con el depurador temporal de la TUI (
 
 ---
 
+## 10. Visor Glass-Box Graph (`/graph`)
+
+La PWA tiene una segunda superficie, totalmente aislada: el **Glass-Box Graph** (SDD-12) — una vista de solo lectura y determinista del grafo del agente en vivo, abierta desde el botón **`Graph ↗`** de la barra superior. El visor lleva sus propios assets embebidos (`graph.html` / `graph.css` / `graph.js`) bajo la misma CSP estricta de `/`, con **cero imports cruzados** con la PWA de chat.
+
+- **Stream lazy**: la página se suscribe a `GET /api/v1/graph/events` (SSE). La proyección es bajo demanda — con 0 suscriptores el motor no proyecta nada (coste cero) — y cerrar la última pestaña libera el `GraphSubscriberGuard` al instante (`pagehide` + `visibilitychange`). Máximo **4 pestañas `/graph` simultáneas**: la 5.ª recibe `429` mientras las 4 vivas y el chat siguen intactos.
+- **Layout determinista**: 3 columnas fijas (Workspace·Files / Agents / Memoria por turno + Tools) en escritorio; bajo 768 px flujo vertical (Agentes → Memoria colapsada → Archivos y Herramientas) con el inspector como **bottom sheet**. Las aristas son Béziers dirigidas coloreadas por relación; el camino conectado al nodo seleccionado se resalta. Los diagnósticos se dibujan directamente: badges `dedup_stub` con el tick de origen (bucles de amnesia), halos de aprobación, puntos de archivos dirty y aviso `degraded` si el grafo supera el presupuesto de 2.000 conceptos.
+- **Inspector**: clic/tap en un nodo → `GET /api/v1/graph/concept/{id}` servido **desde la última proyección cacheada** (0 accesos al host vivo). Solo durante el primer cold-start responde `503` + `Retry-After: 1`, que el cliente reintenta automáticamente una vez.
+- **Time-Travel scrubber (solo lectura)**: los hitos del vault (`GET /api/v1/graph/milestones`) aparecen como chips; el slider carga un frame histórico vía `GET /api/v1/graph/tick/{n}` — el snapshot se importa en un **grafo temporal**, por lo que el host vivo nunca se muta — mientras el SSE sigue en segundo plano actualizando solo el indicador `Live: tick X`. El detalle histórico usa `GET /concept/{id}?tick={n}`. Los ticks sin snapshot supean al hito guardado más cercano ≤ al solicitado (con aviso).
+- **Rewind / Fork (la única mutación)**: los botones **`Rewind to tick N`** y **`Fork from tick N`** siempre requieren confirmación y pasan por el mismo **túnel de comandos sellado** que la TUI: `POST /api/v1/command` con `/rewind N` y `/fork onyx-graph-tN`. Un `409 Conflict` del servidor (sesión en `TimeFrozen`) se muestra en el scrubber **sin salir de la vista** y sin efectos colaterales. `/rewind N` (agente asentado) restaura el hito guardado más cercano ≤ N y **preserva la línea temporal actual en una rama fork**; `/fork` corta una rama de snapshots con nombre desde el tick vivo actual.
+- **Móvil**: en smartphone o PWA instalada, `Graph ↗` navega **en la misma ventana** (sin Custom Tab / SFSafariViewController; la cookie `HttpOnly` sobrevive en iOS) y `← Chat` vuelve a `/` en la misma ventana. Pan/zoom por pointer events (arrastrar, rueda, pinch) con objetivo táctil de 44 px en cada control del scrubber.
+- **Seguridad**: cada endpoint `/api/v1/graph/*` exige autenticación (cookie de sesión o Bearer); `/graph` se sirve con `frame-ancestors 'none'`, `X-Frame-Options: DENY` y `nosniff`, y el cliente es 100 % DOM-safe (sin `innerHTML`, `eval` ni código inline).
+
+---
+
 [← 03. Modos, Permisos y Sandbox OS](03-modos-permisos-y-sandbox.md) · [Índice](index.md) · [Siguiente: 05. Herramientas, Scent, Sprout y Skills →](05-herramientas-scent-sprout-y-skills.md)

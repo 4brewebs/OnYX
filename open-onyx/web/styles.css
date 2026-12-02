@@ -573,6 +573,21 @@ button.pill:active {
   border-color: var(--border-strong);
 }
 
+/* SDD-12: entrada al visor Glass-Box Graph (ancla, no botón). */
+#open-graph-btn {
+  color: var(--ink-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-decoration: none;
+  user-select: none;
+}
+
+#open-graph-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 /* Mobile Tabs */
 .mobile-tabs {
   display: grid;
