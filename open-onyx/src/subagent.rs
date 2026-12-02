@@ -4391,6 +4391,7 @@ mod tests {
             pending_action: PendingSessionAction::new(),
             pending_notes: PendingSystemNotes::new(),
             time_debug: None,
+            session_tick: None,
         };
 
         // Gate: fuera de BUILD el `/spawn` se bloquea y no crea job.

@@ -15,14 +15,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use onyx_soul_agents::{
-    ConceptId, EventBus, GraphView, IngressEvent, OnyxEvent, PlatformDriver, Reply, SurfaceBinding,
-    Value, Vocab, pending_approvals,
+    AgentGraph, ConceptId, EventBus, Graph, GraphView, IngressEvent, OnyxEvent, PlatformDriver,
+    Reply, SnapshotStore, SurfaceBinding, Value, Vocab, pending_approvals,
 };
 use onyx_workspace::{
     ImpactAssessment, PermissionDecision, SandboxDriverKind, SproutSupervisor, WorkspaceModeHandle,
@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::{ReasoningEffort, SessionTelemetryHandle};
 use crate::gemini::StreamPreviewHandle;
+use crate::graph_proj::{CachedGraphProjection, project_graph};
 use crate::llm_profile::{LlmProfileHandle, LlmProvider};
 use crate::pack::SharedPackStore;
 use crate::session::UiIdlePump;
@@ -48,6 +49,11 @@ pub const MIN_EXPLICIT_API_KEY_LEN: usize = 16;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const MAX_SSE_CLIENTS: usize = 32;
+/// `SDD-12` Fase 2: tope duro de suscriptores simultáneos de `/graph`
+/// (5.ª pestaña → `429 Too Many Requests`).
+pub const MAX_GRAPH_SUBSCRIBERS: usize = 4;
+/// `SDD-12` Fase 2: keepalive del stream SSE del Glass-Box (segundos).
+const GRAPH_SSE_KEEPALIVE_SECS: u64 = 15;
 const STREAM_SSE_THROTTLE_MS: u64 = 120;
 const MAX_STREAM_THOUGHT_BYTES: usize = 4 * 1024;
 /// FIX-09: tope de hilos de conexión simultáneas (una conexión aparcada sin datos
@@ -661,6 +667,81 @@ struct WebHub {
     /// `graph` recibido ya refleja el nuevo cursor (véase la lógica de
     /// defer dentro de `pump_idle`).
     time_scrub_dirty: AtomicBool,
+    // ── `SDD-12` Fase 2: Glass-Box Graph (estado aislado de `HubState`/
+    // `state_cv`, mismo patrón de `sse_clients`/`time_scrub_dirty`). ──
+    /// Suscriptores activos de `/api/v1/graph/events` (RAII, tope 4).
+    graph_subscribers: AtomicUsize,
+    /// Cold-start pendiente: lo levanta `GraphSubscriberGuard::try_acquire`
+    /// (+`input_cv`) y lo consume `pump_idle`/`present` sin avanzar ticks.
+    graph_needs_snapshot: AtomicBool,
+    /// Última proyección cacheada (live + 1 ranura histórica). El `Mutex`
+    /// solo se adquiere para clonar/intercambiar `Arc<str>`; la proyección
+    /// (recorrido del grafo) ocurre **fuera** del lock.
+    graph_state: Mutex<GraphHubState>,
+    graph_cv: Condvar,
+    /// Tick real del motor (lo refresa `run_session`; seed inicial en
+    /// `main.rs` tras un `--resume`). 0 bloqueo sobre el host.
+    session_tick: Arc<AtomicU64>,
+    /// Store de hitos para `/milestones` + `/tick/{n}` (inyectado en
+    /// caliente vía `with_session_storage`; `Mutex` porque el `WebDriver`
+    /// se construye antes del vault).
+    graph_snapshot_store: Mutex<Option<SharedPackStore>>,
+}
+
+/// `SDD-12` Fase 2: proyección cacheada del Glass-Box. `live` es la última
+/// foto publicada por `present`/`pump_idle` (coherente con el último frame
+/// SSE); `historical_cache` es la ranura única de inspección del scrubber.
+struct GraphHubState {
+    version: u64,
+    live: Option<Arc<CachedGraphProjection>>,
+    historical_cache: Option<(u64, Arc<CachedGraphProjection>)>,
+}
+
+/// `SDD-12` Fase 2: suscripción RAII del Glass-Box. `try_acquire` usa un CAS
+/// sobre `graph_subscribers` (rechazo duro en `MAX_GRAPH_SUBSCRIBERS`) y
+/// levanta `graph_needs_snapshot` + `input_cv` (mismo patrón que
+/// `time_scrub_dirty`): el bucle de sesión proyecta en reposo sin avanzar
+/// `host.ticks()`. `Drop` limpia la caché solo cuando el contador cae de
+/// `1` a `0`, **re-verificado bajo lock** (evita limpiar una caché recién
+/// publicada por otro suscriptor).
+struct GraphSubscriberGuard(Arc<WebHub>);
+
+impl GraphSubscriberGuard {
+    /// `None` si el tope de `MAX_GRAPH_SUBSCRIBERS` ya está alcanzado.
+    fn try_acquire(hub: &Arc<WebHub>) -> Option<Self> {
+        let mut current = hub.graph_subscribers.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_GRAPH_SUBSCRIBERS {
+                return None;
+            }
+            match hub.graph_subscribers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        hub.graph_needs_snapshot.store(true, Ordering::Release);
+        hub.input_cv.notify_all();
+        Some(Self(Arc::clone(hub)))
+    }
+}
+
+impl Drop for GraphSubscriberGuard {
+    fn drop(&mut self) {
+        let prev = self.0.graph_subscribers.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            if let Ok(mut g) = self.0.graph_state.lock() {
+                if self.0.graph_subscribers.load(Ordering::Acquire) == 0 {
+                    g.live = None;
+                    g.historical_cache = None;
+                }
+            }
+        }
+    }
 }
 
 /// Rechazo de `POST /api/v1/command`. `BadRequest` → `400`; `TimeFrozen` →
@@ -707,7 +788,30 @@ impl WebHub {
             sse_clients: AtomicUsize::new(0),
             time_debug: Mutex::new(None),
             time_scrub_dirty: AtomicBool::new(false),
+            graph_subscribers: AtomicUsize::new(0),
+            graph_needs_snapshot: AtomicBool::new(false),
+            graph_state: Mutex::new(GraphHubState {
+                version: 0,
+                live: None,
+                historical_cache: None,
+            }),
+            graph_cv: Condvar::new(),
+            session_tick: Arc::new(AtomicU64::new(0)),
+            graph_snapshot_store: Mutex::new(None),
         }))
+    }
+
+    /// `SDD-12` Fase 2: proyecta el grafo **fuera** del `Mutex` (coste
+    /// acotado por `project_graph`) e intercambia el `Arc` bajo lock breve.
+    /// `version` avanza con cada foto para que el stream SSE sepa emitir.
+    fn publish_live_graph(&self, graph: &dyn GraphView) {
+        let tick = self.session_tick.load(Ordering::Acquire);
+        let projection = project_graph(graph, tick, "live");
+        if let Ok(mut g) = self.graph_state.lock() {
+            g.version = g.version.saturating_add(1);
+            g.live = Some(Arc::new(projection));
+        }
+        self.graph_cv.notify_all();
     }
 
     fn take_state_dirty(&self) -> bool {
@@ -1083,6 +1187,17 @@ impl UiIdlePump for WebHandle {
             (Some(a), Some(b)) => a == b,
             _ => true,
         };
+
+        // `SDD-12` Fase 2: cold-start del Glass-Box — un suscriptor nuevo en
+        // reposo levantó `graph_needs_snapshot`; se proyecta y publica la
+        // foto actual **sin avanzar `host.ticks()`** (0 fuga de ticks;
+        // mismo patrón que `time_scrub_dirty`).
+        if self.hub.graph_needs_snapshot.swap(false, Ordering::AcqRel)
+            && self.hub.graph_subscribers.load(Ordering::Acquire) > 0
+        {
+            self.hub.publish_live_graph(graph);
+        }
+
         if let Ok(mut inner) = self.inner.lock() {
             let stream_dirty = inner.stream_preview.take_dirty();
             let telemetry_dirty = inner.telemetry.take_dirty();
@@ -1281,9 +1396,21 @@ impl WebDriver {
     ) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
             inner.session_label = session_label;
-            inner.snapshot_store = snapshot_store;
+            inner.snapshot_store = snapshot_store.clone();
+        }
+        // `SDD-12` Fase 2: la misma referencia alimenta `/milestones` y
+        // `/tick/{n}` desde el hub (los handlers de `dispatch` no ven `inner`).
+        if let Ok(mut guard) = self.hub.graph_snapshot_store.lock() {
+            *guard = snapshot_store;
         }
         self
+    }
+
+    /// `SDD-12` Fase 2: handle del tick real del motor. `main.rs` lo siembra
+    /// tras un `--resume` (el host arranca en el tick objetivo antes de la
+    /// primera `step_with` del bucle de sesión).
+    pub fn session_tick(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.hub.session_tick)
     }
 
     /// `SDD-07` Fase 4A: paridad TimeFreeze en Web. El mismo `TimeDebugState`
@@ -1339,6 +1466,9 @@ impl Drop for WebDriver {
         self.hub.quit.store(true, Ordering::Relaxed);
         self.hub.state_cv.notify_all();
         self.hub.input_cv.notify_all();
+        // `SDD-12` Fase 2: despierta los hilos SSE del Glass-Box para que
+        // vean `quit` y cierren sin esperar al keepalive.
+        self.hub.graph_cv.notify_all();
     }
 }
 
@@ -1357,6 +1487,15 @@ impl PlatformDriver for WebDriver {
                 g.tick = g.tick.saturating_add(1);
             }
             inner.publish_snapshot(graph, true);
+        }
+        // `SDD-12` Fase 2: solo con suscriptor activo se proyecta el
+        // Glass-Box (0 coste en reposo); sin suscriptor, ni caché ni
+        // recorrido del grafo.
+        if self.hub.graph_subscribers.load(Ordering::Acquire) > 0 {
+            self.hub
+                .graph_needs_snapshot
+                .store(false, Ordering::Release);
+            self.hub.publish_live_graph(graph);
         }
     }
 }
@@ -2099,20 +2238,36 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<WebHub>) -> io::Result<()> 
             return Ok(());
         }
     };
-    if let Some(sse_extra) = dispatch_http_request(&req, &hub, &mut stream)? {
-        return handle_sse_stream(stream, hub, &sse_extra);
+    if let Some((sse, sse_extra)) = dispatch_http_request(&req, &hub, &mut stream)? {
+        return match sse {
+            SseStream::Chat => handle_sse_stream(stream, hub, &sse_extra),
+            SseStream::Graph => handle_graph_sse(stream, hub, &sse_extra),
+        };
     }
     let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
 
+/// Variante de stream SSE autenticado que devuelve `dispatch_http_request`.
+enum SseStream {
+    /// `GET /api/v1/events` (estado de sesión existente).
+    Chat,
+    /// `GET /api/v1/graph/events` (`SDD-12` Fase 2).
+    Graph,
+}
+
+/// Resultado de `dispatch_http_request` (y de los handlers de ruta que
+/// comparten su firma): `Some` solo para streams SSE autenticados.
+type DispatchResult = io::Result<Option<(SseStream, Vec<(&'static str, String)>)>>;
+
 /// Despacha una petición HTTP/1.1 sobre cualquier `Write` (socket real o buffer en memoria en tests).
-/// Devuelve `Ok(Some(extra_headers))` cuando la ruta es `GET /api/v1/events` autenticado (SSE).
+/// Devuelve `Ok(Some((stream, extra_headers)))` cuando la ruta es un stream
+/// SSE autenticado (`/api/v1/events` o `/api/v1/graph/events`).
 fn dispatch_http_request<W: Write>(
     req: &HttpRequest,
     hub: &Arc<WebHub>,
     out: &mut W,
-) -> io::Result<Option<Vec<(&'static str, String)>>> {
+) -> DispatchResult {
     // FIX-17: con lista de hosts permitidos (`--allowed-hosts`), un `Host`
     // ajeno (o ausente) se rechaza con 421. Comparación exacta en minúsculas;
     // el `Host` del cliente NUNCA se usa para generar URLs ni cookies.
@@ -2485,7 +2640,17 @@ fn dispatch_http_request<W: Write>(
             )?;
             Ok(None)
         }
-        ("GET", "/api/v1/events") => Ok(Some(base_extra)),
+        ("GET", "/api/v1/events") => Ok(Some((SseStream::Chat, base_extra))),
+        // `SDD-12` Fase 2: Glass-Box Graph (todas las rutas pasan por el
+        // bloque de autenticación anterior; 0 endpoints de escritura).
+        ("GET", "/api/v1/graph/events") => Ok(Some((SseStream::Graph, base_extra))),
+        ("GET", "/api/v1/graph/milestones") => graph_milestones_response(hub, out, &base_extra),
+        ("GET", p) if p.starts_with("/api/v1/graph/concept/") => {
+            graph_concept_response(hub, out, p, &req.query, &base_extra)
+        }
+        ("GET", p) if p.starts_with("/api/v1/graph/tick/") => {
+            graph_tick_response(hub, out, p, &base_extra)
+        }
         ("GET", "/api/v1/files") => {
             let query = parse_query_param(&req.query, "q").unwrap_or_default();
             let files = hub.search_files(&query);
@@ -2765,6 +2930,343 @@ fn handle_sse_stream(
 /// `ping` visible para el cliente (watchdog).
 fn sse_keepalive_frame() -> &'static str {
     ": ping\nevent: ping\ndata: {}\n\n"
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `SDD-12` Fase 2 — Glass-Box Graph: stream SSE `event: topology` + lectura
+// cacheada de detalle/hit sin tocar el `AgentHost` vivo (0 ticks, 0 escritura).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `GET /api/v1/graph/events`: stream SSE del Glass-Box. Adquiere la guarda
+/// RAII (tope `MAX_GRAPH_SUBSCRIBERS` → `429`), emite `event: topology` al
+/// cambiar `version` (clonando el `Arc<str>` **bajo** lock y escribiendo al
+/// socket **fuera**) y keepalive cada `GRAPH_SSE_KEEPALIVE_SECS`.
+fn handle_graph_sse(
+    mut stream: TcpStream,
+    hub: Arc<WebHub>,
+    extra: &[(&str, String)],
+) -> io::Result<()> {
+    let guard = match GraphSubscriberGuard::try_acquire(&hub) {
+        Some(g) => g,
+        None => {
+            return write_json_error(
+                &mut stream,
+                429,
+                "Too Many Requests",
+                "graph viewer limit reached (4 concurrent subscribers)",
+                extra,
+            );
+        }
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut head = String::from(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-cache, no-store\r\n\
+         Connection: keep-alive\r\n\
+         X-Accel-Buffering: no\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Referrer-Policy: strict-origin-when-cross-origin\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
+         Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin\r\n",
+    );
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+
+    let mut last_ver = 0u64;
+    let mut last_emit = Instant::now();
+    while !hub.quit.load(Ordering::Acquire) {
+        // El `Arc<str>` se clona bajo lock breve; el socket se escribe fuera.
+        let frame: Option<Arc<str>> = {
+            let Ok(mut g) = hub.graph_state.lock() else {
+                break;
+            };
+            if g.version == last_ver {
+                let (next_g, _) = hub
+                    .graph_cv
+                    .wait_timeout(g, Duration::from_secs(GRAPH_SSE_KEEPALIVE_SECS))
+                    .unwrap_or_else(|p| p.into_inner());
+                g = next_g;
+            }
+            if g.version != last_ver {
+                last_ver = g.version;
+                g.live.as_ref().map(|p| Arc::clone(&p.topology_json))
+            } else {
+                None
+            }
+        };
+        if let Some(json) = frame {
+            let frame = format!("event: topology\ndata: {json}\n\n");
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            last_emit = Instant::now();
+        } else if last_emit.elapsed() >= Duration::from_secs(GRAPH_SSE_KEEPALIVE_SECS) {
+            // FIX-67: keepalive con evento `ping` visible + comentario.
+            if stream.write_all(sse_keepalive_frame().as_bytes()).is_err()
+                || stream.flush().is_err()
+            {
+                break;
+            }
+            last_emit = Instant::now();
+        }
+    }
+    drop(guard);
+    Ok(())
+}
+
+/// `SDD-12` Fase 2: carga el hito `tick` en un `AgentGraph` **temporal**
+/// (0 mutación del host vivo) y lo proyecta en modo `"historical"`.
+/// `Err((status, message))` listo para contestar al cliente.
+fn load_historical_projection(
+    hub: &Arc<WebHub>,
+    tick: u64,
+) -> Result<Arc<CachedGraphProjection>, (u16, &'static str)> {
+    let store = hub
+        .graph_snapshot_store
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(None);
+    let Some(store) = store else {
+        return Err((404, "no vault configured for historical inspection"));
+    };
+    // Clave `"{tick}"` → `PackSnapshotStore::load_tick` vía `SnapshotStore`.
+    let bytes = store
+        .load(&tick.to_string())
+        .map_err(|_| (404, "milestone not found"))?;
+    let mut graph = AgentGraph::new();
+    graph
+        .import(&bytes)
+        .map_err(|_| (400, "corrupt milestone snapshot"))?;
+    let projection = project_graph(&graph, tick, "historical");
+    Ok(Arc::new(projection))
+}
+
+/// `GET /api/v1/graph/milestones`: hitos del vault + tick live actual.
+fn graph_milestones_response<W: Write>(
+    hub: &Arc<WebHub>,
+    out: &mut W,
+    base_extra: &[(&str, String)],
+) -> DispatchResult {
+    let live_tick = hub.session_tick.load(Ordering::Acquire);
+    let store = hub
+        .graph_snapshot_store
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(None);
+    let milestones = store
+        .as_ref()
+        .map(|s| {
+            s.entries()
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "tick": m.tick,
+                        "tag": m.tag,
+                        "stored_bytes": m.stored_len,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let body = serde_json::json!({ "live_tick": live_tick, "milestones": milestones }).to_string();
+    write_http_response(
+        out,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        base_extra,
+    )?;
+    Ok(None)
+}
+
+/// `GET /api/v1/graph/tick/{n}`: topología histórica proyectada desde el hito
+/// (actualiza la ranura de caché solo con suscriptor activo).
+fn graph_tick_response<W: Write>(
+    hub: &Arc<WebHub>,
+    out: &mut W,
+    path: &str,
+    base_extra: &[(&str, String)],
+) -> DispatchResult {
+    let rest = path.strip_prefix("/api/v1/graph/tick/").unwrap_or("");
+    let tick = match rest.trim_end_matches('/').parse::<u64>() {
+        Ok(t) => t,
+        Err(_) => {
+            write_json_error(
+                out,
+                400,
+                "Bad Request",
+                "expected /api/v1/graph/tick/{n}",
+                base_extra,
+            )?;
+            return Ok(None);
+        }
+    };
+    let projection = match load_historical_projection(hub, tick) {
+        Ok(p) => p,
+        Err((status, msg)) => {
+            let reason = if status == 404 {
+                "Not Found"
+            } else {
+                "Bad Request"
+            };
+            write_json_error(out, status, reason, msg, base_extra)?;
+            return Ok(None);
+        }
+    };
+    if hub.graph_subscribers.load(Ordering::Acquire) > 0 {
+        if let Ok(mut g) = hub.graph_state.lock() {
+            g.historical_cache = Some((tick, Arc::clone(&projection)));
+        }
+    }
+    let topology = Arc::clone(&projection.topology_json);
+    write_http_response(
+        out,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        topology.as_bytes(),
+        base_extra,
+    )?;
+    Ok(None)
+}
+
+/// `GET /api/v1/graph/concept/{id}` (opcional `?tick={n}`): detalle desde la
+/// última proyección cacheada — coherente con el último frame SSE (live) o la
+/// ranura histórica; sin proyección live responde `503` + `Retry-After: 1`.
+fn graph_concept_response<W: Write>(
+    hub: &Arc<WebHub>,
+    out: &mut W,
+    path: &str,
+    query: &str,
+    base_extra: &[(&str, String)],
+) -> DispatchResult {
+    let rest = path.strip_prefix("/api/v1/graph/concept/").unwrap_or("");
+    let id = match rest.trim_end_matches('/').parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            write_json_error(
+                out,
+                400,
+                "Bad Request",
+                "expected /api/v1/graph/concept/{id}",
+                base_extra,
+            )?;
+            return Ok(None);
+        }
+    };
+    let tick = match parse_query_param(query, "tick") {
+        None => None,
+        Some(v) => match v.parse::<u64>() {
+            Ok(t) => Some(t),
+            Err(_) => {
+                write_json_error(out, 400, "Bad Request", "invalid ?tick= value", base_extra)?;
+                return Ok(None);
+            }
+        },
+    };
+
+    enum ConceptLookup {
+        Detail(Arc<str>),
+        /// Live sin proyección todavía (carrera de cold-start) → `503`.
+        NoProjection,
+        /// Proyección existe pero el id no está → `404`.
+        Missing,
+    }
+    let lookup = match tick {
+        None => {
+            let g = match hub.graph_state.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    write_json_error(
+                        out,
+                        500,
+                        "Internal Server Error",
+                        "graph state lock poisoned",
+                        base_extra,
+                    )?;
+                    return Ok(None);
+                }
+            };
+            match g.live.as_ref() {
+                Some(p) => match p.details.get(&id) {
+                    Some(json) => ConceptLookup::Detail(Arc::clone(json)),
+                    None => ConceptLookup::Missing,
+                },
+                None => ConceptLookup::NoProjection,
+            }
+        }
+        Some(n) => {
+            let cached = hub
+                .graph_state
+                .lock()
+                .map(|g| {
+                    g.historical_cache
+                        .as_ref()
+                        .filter(|(t, _)| *t == n)
+                        .map(|(_, p)| Arc::clone(p))
+                })
+                .unwrap_or(None);
+            let projection = match cached {
+                Some(p) => p,
+                None => {
+                    let p = match load_historical_projection(hub, n) {
+                        Ok(p) => p,
+                        Err((status, msg)) => {
+                            let reason = if status == 404 {
+                                "Not Found"
+                            } else {
+                                "Bad Request"
+                            };
+                            write_json_error(out, status, reason, msg, base_extra)?;
+                            return Ok(None);
+                        }
+                    };
+                    if hub.graph_subscribers.load(Ordering::Acquire) > 0 {
+                        if let Ok(mut g) = hub.graph_state.lock() {
+                            g.historical_cache = Some((n, Arc::clone(&p)));
+                        }
+                    }
+                    p
+                }
+            };
+            match projection.details.get(&id) {
+                Some(json) => ConceptLookup::Detail(Arc::clone(json)),
+                None => ConceptLookup::Missing,
+            }
+        }
+    };
+    match lookup {
+        ConceptLookup::Detail(json) => write_http_response(
+            out,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+            base_extra,
+        ),
+        ConceptLookup::NoProjection => {
+            let mut extra = base_extra.to_vec();
+            extra.push(("Retry-After", "1".to_string()));
+            write_json_error(
+                out,
+                503,
+                "Service Unavailable",
+                "graph projection not available yet",
+                &extra,
+            )
+        }
+        ConceptLookup::Missing => {
+            write_json_error(out, 404, "Not Found", "concept not found", base_extra)
+        }
+    }?;
+    Ok(None)
 }
 
 /// Error de lectura de la petición HTTP/1.1 (FIX-08/09/11/41/12). Todo salvo
@@ -3230,8 +3732,8 @@ fn write_http_response<W: Write>(
 mod tests {
     use super::*;
     use onyx_soul_agents::{
-        AgentConfig, AgentHost, AgentView, AttrRegistry, Ctx, Graph, HeadlessDriver, OnyxError,
-        OnyxSystem, RecordingBridge, Reply,
+        AgentConfig, AgentHost, AgentSpec, AgentView, AttrRegistry, Ctx, Graph, HeadlessDriver,
+        OnyxError, OnyxSystem, RecordingBridge, Reply,
     };
     use onyx_workspace::{WorkspaceLedgerSystem, WorkspaceMode, WorkspaceToolBridge};
     use std::env;
@@ -4512,5 +5014,382 @@ mod tests {
         assert_eq!(sse_keepalive_frame(), ": ping\nevent: ping\ndata: {}\n\n");
         assert!(sse_keepalive_frame().contains("event: ping"));
         assert!(!sse_keepalive_frame().contains("event: message"));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // `SDD-12` Fase 2 — TEST-12.1/12.2/12.3/12.5/12.6/12.7: Glass-Box Graph
+    // (lazy RAII SSE + lectura cacheada con 0 mutación del `AgentHost` vivo).
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    /// Driver web mínimo (misma clave `TD_KEY`) para los endpoints del grafo.
+    fn gb_driver(host: &AgentHost) -> (WebDriver, Arc<WebHub>) {
+        let cfg = WebServerConfig::resolve("127.0.0.1:0", Some(TD_KEY.to_string()), None).unwrap();
+        let driver = WebDriver::start(host.vocab(), &cfg, None, None).unwrap();
+        let hub = Arc::clone(&driver.hub);
+        (driver, hub)
+    }
+
+    /// `GET` autenticado in-memory (mismo patrón que `td_post`/`td_cmd`).
+    fn gb_get(hub: &Arc<WebHub>, path: &str) -> String {
+        let (resp, _) = in_memory_exchange(
+            hub,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TD_KEY}\r\n\r\n"
+            ),
+        );
+        resp
+    }
+
+    /// Transcripción determinista: spawn + bridge scriptado
+    /// (`call_structured` → `done`) con un número fijo de `step` (0 LLM, 0 I/O).
+    fn gb_transcript() -> AgentHost {
+        let mut host = AgentHost::builder(1).build().unwrap();
+        host.spawn(&AgentSpec::new("tester", "deterministic goal"));
+        let mut driver = RecordingBridge::new(host.vocab(), |req: &AgentView| {
+            if req.memory.iter().any(|(k, _)| k == "observe") {
+                Some(Reply::done(req.agent, req.request, "done"))
+            } else {
+                Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "fs_write",
+                    r#"{"path":"out.txt","content":"hello"}"#,
+                ))
+            }
+        });
+        host.step(&mut driver);
+        host.step(&mut driver);
+        host
+    }
+
+    /// TEST-12.1 (REQ-12.8a): invariancia determinista bit a bit — la misma
+    /// transcripción con 0 suscriptores vs. 1 suscriptor consultando
+    /// `/concept/{id}` y `/tick/{n}` produce `export()` idéntico y mismo
+    /// checksum FNV-1a (los endpoints del Glass-Box no mutan el host vivo).
+    #[test]
+    fn test_12_1_graph_endpoints_do_not_mutate_live_host() {
+        // Ejecución 1: 0 suscriptores.
+        let h1 = gb_transcript();
+        let bytes1 = h1.graph().export();
+        let sum1 = crate::pack::fnv1a_64(&bytes1);
+
+        // Ejecución 2: misma transcripción + 1 suscriptor conectado (guarda
+        // RAII, equivale a una pestaña sobre `/api/v1/graph/events`) y
+        // consultas de solo lectura a `/concept/{id}` y `/tick/{n}`.
+        let h2 = gb_transcript();
+        let (driver, hub) = gb_driver(&h2);
+        let dir = std::env::temp_dir().join(format!("openonyx_gb_det_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SharedPackStore::new(&dir, None);
+        store.save_milestone(1, "t1", &h2.graph().export()).unwrap();
+        let mut driver = driver.with_session_storage(None, Some(store.clone()));
+
+        let guard = GraphSubscriberGuard::try_acquire(&hub).expect("suscriptor 1");
+        driver.present(h2.graph(), &[]);
+        let agent_id = h2.agents()[0].0;
+        let concept = gb_get(&hub, &format!("/api/v1/graph/concept/{agent_id}"));
+        assert!(concept.starts_with("HTTP/1.1 200 OK"), "{concept}");
+        let tick = gb_get(&hub, "/api/v1/graph/tick/1");
+        assert!(tick.starts_with("HTTP/1.1 200 OK"), "{tick}");
+        drop(guard);
+
+        let bytes2 = h2.graph().export();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bytes1, bytes2, "el Glass-Box no debe mutar el host vivo");
+        assert_eq!(
+            sum1,
+            crate::pack::fnv1a_64(&bytes2),
+            "checksum FNV-1a idéntico"
+        );
+    }
+
+    /// TEST-12.2 (REQ-12.1): coste cero sin suscriptores y limpieza RAII —
+    /// con 0 suscriptores `present()` no proyecta; al soltar la última
+    /// guarda, contador a 0 y caché `live`/`historical` en `None`.
+    #[test]
+    fn test_12_2_zero_cost_without_subscribers_and_raii_cleanup() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let (mut driver, hub) = gb_driver(&host);
+
+        // 0 suscriptores → `present()` es coste cero (sin proyección ni caché).
+        driver.present(host.graph(), &[]);
+        {
+            let g = hub.graph_state.lock().unwrap();
+            assert!(g.live.is_none(), "sin suscriptor no debe proyectarse");
+            assert!(g.historical_cache.is_none());
+        }
+
+        // 2 guardas activas → `present()` publica la proyección live.
+        let g1 = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        let g2 = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        assert_eq!(hub.graph_subscribers.load(Ordering::Acquire), 2);
+        driver.present(host.graph(), &[]);
+        assert!(hub.graph_state.lock().unwrap().live.is_some());
+
+        // Soltar la primera (2 → 1): la caché sobrevive.
+        drop(g1);
+        assert_eq!(hub.graph_subscribers.load(Ordering::Acquire), 1);
+        assert!(hub.graph_state.lock().unwrap().live.is_some());
+
+        // Soltar la última (1 → 0): limpieza RAII re-verificada bajo lock.
+        drop(g2);
+        assert_eq!(hub.graph_subscribers.load(Ordering::Acquire), 0);
+        let g = hub.graph_state.lock().unwrap();
+        assert!(g.live.is_none(), "RAII debe limpiar la caché live");
+        assert!(
+            g.historical_cache.is_none(),
+            "RAII debe limpiar la caché histórica"
+        );
+    }
+
+    /// TEST-12.3 (REQ-12.2): cold-start sin fuga de ticks — con el host
+    /// `settled`, abrir la suscripción SSE y `pump_idle` publica `event:
+    /// topology` sin avanzar `host.ticks()`.
+    #[test]
+    fn test_12_3_cold_start_publishes_topology_without_advancing_ticks() {
+        let host = AgentHost::builder(1).build().unwrap(); // settled
+        let (driver, hub) = gb_driver(&host);
+
+        // Guarda local: levanta `graph_needs_snapshot` de forma determinista
+        // ANTES de `pump_idle` (el hilo SSE adquiere la segunda guarda).
+        let guard = GraphSubscriberGuard::try_acquire(&hub).expect("guarda local");
+        // Par de sockets reales (loopback): el hilo SSE atiende la conexión.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_sse = Arc::clone(&hub);
+        let sse = std::thread::spawn(move || {
+            let (server, _) = listener.accept().unwrap();
+            let _ = handle_graph_sse(server, hub_sse, &[]);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        let before = host.ticks();
+        driver.handle().pump_idle(host.graph());
+        assert_eq!(host.ticks(), before, "pump_idle no debe avanzar ticks");
+        assert!(
+            hub.graph_state.lock().unwrap().live.is_some(),
+            "cold-start debe publicar la proyección live"
+        );
+
+        // El cliente SSE recibe cabecera 200 + frame `event: topology`.
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = client.read(&mut chunk).expect("lectura del par SSE");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if String::from_utf8_lossy(&buf).contains("event: topology") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.contains("event: topology"), "{text}");
+        assert!(text.contains("\"mode\":\"live\""), "{text}");
+
+        drop(guard);
+        drop(driver); // `Drop for WebDriver` → quit + `graph_cv.notify_all()`
+        let _ = sse.join();
+    }
+
+    /// TEST-12.5 (REQ-12.5): detalle desde caché — antes de la primera
+    /// proyección `/concept/{id}` responde `503` + `Retry-After: 1`; tras
+    /// proyectar sirve las `props` cacheadas (0 eventos en el bus) y `404`
+    /// para IDs ausentes.
+    #[test]
+    fn test_12_5_concept_detail_served_from_cache_with_503_and_404() {
+        let mut g = AgentGraph::new();
+        let name = g.attr("agent.name");
+        let c = g.create();
+        g.set(c, name, Value::Text("alpha".into()));
+        let concept_id = c.0;
+
+        let host = AgentHost::builder(1).build().unwrap();
+        let (mut driver, hub) = gb_driver(&host);
+
+        // Antes de la primera proyección → 503 + Retry-After: 1.
+        let resp = gb_get(&hub, &format!("/api/v1/graph/concept/{concept_id}"));
+        assert!(
+            resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{resp}"
+        );
+        assert!(resp.contains("Retry-After: 1"), "{resp}");
+
+        // Con suscriptor + proyección → sirve el detalle cacheado.
+        let guard = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        driver.present(&g, &[]);
+        let resp = gb_get(&hub, &format!("/api/v1/graph/concept/{concept_id}"));
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains("\"agent.name\":\"alpha\""), "{resp}");
+
+        // ID ausente → 404.
+        let resp = gb_get(&hub, "/api/v1/graph/concept/999999");
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "{resp}");
+
+        // 100% efímero: las consultas no encolaron nada en el bus.
+        let queued = hub
+            .state
+            .lock()
+            .map(|g| g.incoming_events.len())
+            .unwrap_or(usize::MAX);
+        assert_eq!(queued, 0, "el detalle cacheado no encola eventos");
+        drop(guard);
+    }
+
+    /// TEST-12.6 (REQ-12.6): time-travel aislado y túnel `/command` —
+    /// `/milestones`, `/tick/{n}` y `/concept/{id}?tick={n}` leen del vault
+    /// en un `AgentGraph` temporal sin mutar el host vivo; `/rewind` por
+    /// `POST /api/v1/command` mantiene la ruta inmediata y el prompt plano
+    /// devuelve `409` bajo `TimeFrozen`.
+    #[test]
+    fn test_12_6_historical_time_travel_is_isolated_and_command_tunnel_kept() {
+        let dir = std::env::temp_dir().join(format!("openonyx_gb_hist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Hito en tick 3 (export de un grafo válido).
+        let mut g = AgentGraph::new();
+        let name = g.attr("agent.name");
+        let c = g.create();
+        g.set(c, name, Value::Text("hist".into()));
+        let concept_id = c.0;
+        let store = SharedPackStore::new(&dir, None);
+        store.save_milestone(3, "t3", &g.export()).unwrap();
+
+        let host = AgentHost::builder(1).build().unwrap();
+        let td = td_state_with_ticks();
+        td.scrub_to(1).unwrap(); // congelado (cursor=1 < present=2)
+        let (driver, hub) = web_driver_with_time_debug(&host, td.clone());
+        let _driver = driver.with_session_storage(None, Some(store.clone()));
+
+        let host_before = host.graph().export();
+
+        // `/milestones`: tick live + hito del vault.
+        let m = gb_get(&hub, "/api/v1/graph/milestones");
+        assert!(m.starts_with("HTTP/1.1 200 OK"), "{m}");
+        assert!(m.contains("\"live_tick\":"), "{m}");
+        assert!(m.contains("\"tick\":3"), "{m}");
+        assert!(m.contains("\"tag\":\"t3\""), "{m}");
+        assert!(m.contains("\"stored_bytes\":"), "{m}");
+
+        // `/tick/{n}`: topología proyectada en modo `historical`.
+        let t = gb_get(&hub, "/api/v1/graph/tick/3");
+        assert!(t.starts_with("HTTP/1.1 200 OK"), "{t}");
+        assert!(t.contains("\"mode\":\"historical\""), "{t}");
+        assert!(t.contains("\"tick\":3"), "{t}");
+        assert!(t.contains("\"total_concepts\":1"), "{t}");
+
+        // `/concept/{id}?tick={n}`: detalle desde la ranura histórica.
+        let cc = gb_get(&hub, &format!("/api/v1/graph/concept/{concept_id}?tick=3"));
+        assert!(cc.starts_with("HTTP/1.1 200 OK"), "{cc}");
+        assert!(cc.contains("\"agent.name\":\"hist\""), "{cc}");
+
+        // Hito ausente → 404.
+        let nf = gb_get(&hub, "/api/v1/graph/tick/99");
+        assert!(nf.starts_with("HTTP/1.1 404 Not Found"), "{nf}");
+
+        // El host vivo no se mutó ni avanzó ticks.
+        assert_eq!(
+            host_before,
+            host.graph().export(),
+            "0 mutación del host vivo"
+        );
+
+        // Túnel `/command`: `/rewind` mantiene la ruta inmediata (entra al
+        // bus, no a `queued_prompts`)…
+        let rw = td_cmd(&hub, "/rewind 1");
+        assert!(rw.starts_with("HTTP/1.1 200 OK"), "{rw}");
+        let queued = hub
+            .state
+            .lock()
+            .map(|g| (g.incoming_events.len(), g.queued_prompts.is_empty()))
+            .unwrap_or((0, true));
+        assert_eq!(queued, (1, true), "/rewind entra al bus inmediato");
+        // …y un prompt plano bajo TimeFrozen → 409 Conflict.
+        let frozen = td_cmd(&hub, "hello onyx, edit the file");
+        assert!(frozen.starts_with("HTTP/1.1 409 Conflict"), "{frozen}");
+        assert!(frozen.contains("Paused in TIME FROZEN"), "{frozen}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TEST-12.7 (REQ-12.7): seguridad y límites — `401` sin credenciales en
+    /// todas las rutas `/api/v1/graph/*`, CSP estricta en la vía estática que
+    /// hereda la página `/graph` (Fase 3) y `429` en la 5.ª suscripción SSE
+    /// simultánea.
+    #[test]
+    fn test_12_7_graph_security_auth_csp_and_subscriber_limit() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let (_driver, hub) = gb_driver(&host);
+
+        // 401 sin credenciales en las 4 rutas del Glass-Box.
+        for path in [
+            "/api/v1/graph/events",
+            "/api/v1/graph/concept/1",
+            "/api/v1/graph/milestones",
+            "/api/v1/graph/tick/3",
+        ] {
+            let (resp, sse) = in_memory_exchange(
+                &hub,
+                &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            );
+            assert!(!sse, "{path}");
+            assert!(
+                resp.starts_with("HTTP/1.1 401 Unauthorized"),
+                "{path}: {resp}"
+            );
+        }
+
+        // CSP estricta en la vía estática (misma `write_http_response` que
+        // servirá `/graph` en la Fase 3).
+        let (root, _) = in_memory_exchange(&hub, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(root.starts_with("HTTP/1.1 200 OK"), "{root}");
+        assert!(
+            root.contains("require-trusted-types-for 'script'"),
+            "{root}"
+        );
+        assert!(root.contains("X-Frame-Options: DENY"), "{root}");
+
+        // 4 huecos ocupados → la 5.ª suscripción SSE simultánea → 429.
+        let g1 = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        let g2 = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        let g3 = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        let g4 = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        assert!(
+            GraphSubscriberGuard::try_acquire(&hub).is_none(),
+            "el tope RAII debe rechazar la 5.ª suscripción"
+        );
+        // Par de sockets reales (loopback): el hilo SSE atiende la conexión
+        // y debe rebotar al instante con 429 (no entra en el bucle de stream).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub2 = Arc::clone(&hub);
+        let overflow = std::thread::spawn(move || {
+            let (server, _) = listener.accept().unwrap();
+            handle_graph_sse(server, hub2, &[])
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = client.read_to_end(&mut buf);
+        assert!(
+            overflow.join().map(|r| r.is_ok()).unwrap_or(false),
+            "el 429 se contesta y el hilo regresa"
+        );
+        let text = String::from_utf8_lossy(&buf).to_string();
+        assert!(text.starts_with("HTTP/1.1 429 Too Many Requests"), "{text}");
+        assert!(text.contains("graph viewer limit"), "{text}");
+        drop(g4);
+        drop(g3);
+        drop(g2);
+        drop(g1);
     }
 }

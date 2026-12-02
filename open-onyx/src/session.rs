@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use onyx_soul_agents::{
     AgentConfig, AgentGraph, AgentHost, AgentSpec, AgentState, ConceptId, EventBus, Graph,
@@ -183,6 +183,10 @@ pub struct SessionActionContext {
     pub pending_notes: PendingSystemNotes,
     /// `SDD-07` Fase 1: motor del depurador temporal (ring RAM + gate `frozen`).
     pub time_debug: Option<TimeDebugState>,
+    /// `SDD-12` Fase 2: tick real del motor, refrescado tras cada
+    /// `step_with` y `apply_session_action` (el proyector del Glass-Box lo
+    /// lee sin tocar el host; `serve` inyecta el handle del `WebHub`).
+    pub session_tick: Option<Arc<AtomicU64>>,
 }
 
 pub enum StopPolicy {
@@ -250,6 +254,9 @@ pub fn run_session<D: SessionDriver>(
             let mut needs_follow_up_tick = false;
             let mut stepped_in_session = false;
             let shared_store = action_ctx.as_ref().and_then(|c| c.snapshot_store.clone());
+            // `SDD-12` Fase 2: tick real del motor para el proyector del
+            // Glass-Box (el `WebHub` lo lee fuera del host, 0 bloqueo).
+            let session_tick = action_ctx.as_ref().and_then(|c| c.session_tick.clone());
             // `SDD-04` 4C-audit: `Acquire` emparejado con el `Release` del
             // watcher de apago de `serve` (`spawn_shutdown_watcher`).
             while !quit.load(Ordering::Acquire) {
@@ -277,6 +284,9 @@ pub fn run_session<D: SessionDriver>(
                     let surfaces = active_surfaces(host.graph(), &host.vocab(), &ws_vocab);
                     host.step_with(driver, &surfaces);
                     stepped_in_session = true;
+                    if let Some(t) = &session_tick {
+                        t.store(host.ticks(), Ordering::Release);
+                    }
                     // Un `IngressEvent::Command` tarda 1 tick en convertirse en
                     // `spawn_event` (por `CommandSpawnerSystem`) y otro en crear
                     // el agente en el grafo (por `AgentSpawner`).
@@ -319,6 +329,11 @@ pub fn run_session<D: SessionDriver>(
                                 };
                             }
                             ui.render(SessionView::current(host, &time_debug).view());
+                            // `SDD-12` Fase 2: un `/rewind` aplicado en caliente
+                            // reseta el reloj → el tick real se refresca ahora.
+                            if let Some(t) = &session_tick {
+                                t.store(host.ticks(), Ordering::Release);
+                            }
                         }
                     }
 
