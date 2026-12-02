@@ -54,7 +54,11 @@
       <span class="gb-scrub-kicker">Time-Travel</span>
       <button id="gb-live-btn" type="button" class="gb-live-btn" title="Return to the live tick">● LIVE</button>
       <span id="gb-live-tick" class="gb-live-tick">Live: tick 0</span>
-      <span class="gb-scrub-note">milestones · scrubber · rewind/fork — SDD-12 Fase 4</span>
+      <div id="gb-milestones" class="gb-milestones" aria-label="Milestones"></div>
+      <input id="gb-slider" class="gb-slider" type="range" min="0" max="0" step="1" value="0" disabled aria-label="Scrub to a previous tick (snapshots only)">
+      <button id="gb-rewind-btn" type="button" class="gb-act-btn gb-act-rewind" disabled>Rewind to tick 0</button>
+      <button id="gb-fork-btn" type="button" class="gb-act-btn gb-act-fork" disabled>Fork from tick 0</button>
+      <p id="gb-scrub-msg" class="gb-scrub-msg" role="status" hidden></p>
     </footer>
   </div>
   <script src="/graph.js"></script>

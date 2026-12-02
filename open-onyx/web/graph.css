@@ -462,7 +462,7 @@ body {
   color: var(--gb-amber);
 }
 
-/* ── Scrubber (Fase 3: estado live; Fase 4: milestones + rewind/fork) ───── */
+/* ── Scrubber (SDD-12 Fase 4: milestones, slider, rewind/fork) ──────────── */
 
 .gb-scrubber {
   display: flex;
@@ -499,16 +499,117 @@ body {
   background: var(--gb-emerald-soft);
 }
 
+.gb-live-btn.is-active {
+  background: var(--gb-emerald-soft);
+}
+
 .gb-live-tick {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--gb-ink-2);
 }
 
-.gb-scrub-note {
-  margin-left: auto;
+.gb-milestones {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gb-ms-chip {
+  max-width: 150px;
+  min-height: 34px;
+  padding: 4px 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--gb-border);
+  border-radius: 999px;
+  background: transparent;
   font-size: 11px;
-  color: var(--gb-ink-3);
+  font-variant-numeric: tabular-nums;
+  color: var(--gb-ink-2);
+  cursor: pointer;
+}
+
+.gb-ms-chip:hover {
+  border-color: var(--gb-accent);
+  color: var(--gb-accent);
+}
+
+.gb-ms-chip.is-active {
+  border-color: var(--gb-accent);
+  color: var(--gb-accent);
+  background: var(--gb-accent-soft);
+}
+
+/* Slider: altura táctil mínima de 44 px (SDD-12 §6.5). */
+.gb-slider {
+  flex: 1 1 180px;
+  max-width: 420px;
+  min-height: 44px;
+  margin: 0;
+  accent-color: var(--gb-accent);
+  cursor: pointer;
+}
+
+.gb-slider:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.gb-act-btn {
+  min-height: 44px; /* altura táctil mínima (REQ-12.7) */
+  padding: 6px 14px;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.gb-act-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.gb-act-rewind {
+  border: 1px solid var(--gb-amber);
+  color: var(--gb-amber);
+}
+
+.gb-act-rewind:hover:not(:disabled) {
+  background: var(--gb-amber-soft);
+}
+
+.gb-act-fork {
+  border: 1px solid var(--gb-accent);
+  color: var(--gb-accent);
+}
+
+.gb-act-fork:hover:not(:disabled) {
+  background: var(--gb-accent-soft);
+}
+
+.gb-scrub-msg {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.gb-scrub-msg.is-ok {
+  color: var(--gb-emerald);
+}
+
+.gb-scrub-msg.is-info {
+  color: var(--gb-ink-2);
+}
+
+.gb-scrub-msg.is-err {
+  color: var(--gb-red);
 }
 
 /* ── Móvil (<768px): inspector como bottom sheet sobre el SVG ───────────── */
@@ -537,8 +638,6 @@ body {
   .gb-inspector.is-open {
     transform: translateY(0);
   }
-
-  .gb-scrub-note { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

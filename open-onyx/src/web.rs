@@ -5516,4 +5516,83 @@ mod tests {
         assert!(ASSET_INDEX_HTML.contains("id=\"open-graph-btn\""));
         assert!(ASSET_INDEX_HTML.contains("href=\"/graph\""));
     }
+
+    /// TEST-12.6/12.7 (Fase 4): el *time-travel scrubber* embebido expone
+    /// controles deterministas (hitos, slider, rewind/fork) y `graph.js` los
+    /// cablea contra los contratos de Fase 2 — `/milestones`, `/tick/{n}`,
+    /// `?tick={n}` en el detalle y el túnel sellado `POST /api/v1/command`
+    /// con manejo de `409 Conflict` (TimeFrozen) — sin romper la DOM-safety
+    /// exigida por la CSP estricta.
+    #[test]
+    fn test_12_7c_graph_scrubber_controls_embedded_and_wired() {
+        // Markup del scrubber: hitos, slider táctil y acciones confirmadas.
+        assert!(ASSET_GRAPH_HTML.contains("id=\"gb-milestones\""));
+        assert!(ASSET_GRAPH_HTML.contains("id=\"gb-slider\""));
+        assert!(ASSET_GRAPH_HTML.contains("type=\"range\""));
+        assert!(ASSET_GRAPH_HTML.contains("id=\"gb-rewind-btn\""));
+        assert!(ASSET_GRAPH_HTML.contains("id=\"gb-fork-btn\""));
+        assert!(ASSET_GRAPH_HTML.contains("id=\"gb-scrub-msg\""));
+        assert!(ASSET_GRAPH_HTML.contains("role=\"status\""));
+
+        // Cableado del cliente contra los endpoints de solo lectura de Fase 2
+        // (0 mutación del host vivo al scrubbar).
+        assert!(
+            ASSET_GRAPH_JS.contains("'/api/v1/graph/milestones'"),
+            "graph.js must poll the milestones endpoint"
+        );
+        assert!(
+            ASSET_GRAPH_JS.contains("'/api/v1/graph/tick/'"),
+            "graph.js must load historical frames via /tick/N"
+        );
+        assert!(
+            ASSET_GRAPH_JS.contains("'?tick=' + state.viewedTick"),
+            "historical concept detail must use ?tick=N"
+        );
+
+        // Túnel de comandos sellado: POST JSON, confirmación nativa y
+        // rechazo 409 (TimeFrozen) mostrado sin salir de la vista.
+        assert!(
+            ASSET_GRAPH_JS.contains("'/api/v1/command'")
+                && ASSET_GRAPH_JS.contains("method: 'POST'"),
+            "rewind/fork must go through POST /api/v1/command"
+        );
+        assert!(ASSET_GRAPH_JS.contains("'/rewind ' + n"));
+        assert!(ASSET_GRAPH_JS.contains("'/fork onyx-graph-t' + n"));
+        assert!(
+            ASSET_GRAPH_JS.contains("window.confirm"),
+            "actions must be confirmed"
+        );
+        assert!(
+            ASSET_GRAPH_JS.contains("res.status === 409"),
+            "graph.js must handle 409 Conflict (TimeFrozen)"
+        );
+        assert!(
+            ASSET_GRAPH_JS.contains("credentials: 'same-origin'"),
+            "the PWA authenticates with the same-origin HttpOnly cookie"
+        );
+
+        // La DOM-safety de Fase 3 se mantiene intacta con el scrubber.
+        assert!(
+            !ASSET_GRAPH_JS.contains("innerHTML"),
+            "graph.js must never use innerHTML"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("eval("),
+            "graph.js must not evaluate code"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("new Function"),
+            "graph.js must not evaluate code"
+        );
+        assert!(
+            !ASSET_GRAPH_HTML.contains("<script>") && !ASSET_GRAPH_HTML.contains("style="),
+            "graph.html must not carry inline JS or styles"
+        );
+
+        // Altura táctil mínima de 44 px en el slider (SDD-12 §6.5).
+        assert!(
+            ASSET_GRAPH_CSS.contains("min-height: 44px"),
+            "scrubber controls must keep a 44px touch target"
+        );
+    }
 }

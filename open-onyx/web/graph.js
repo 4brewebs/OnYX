@@ -1,4 +1,6 @@
-// openOnyx Glass-Box Graph (SDD-12 Fase 3) — isolated read-only viewer.
+// openOnyx Glass-Box Graph (SDD-12 Fases 3+4) — isolated read-only viewer.
+// Fase 4: time-travel scrubber (milestones, slider, /tick/{n}, ?tick={n})
+// y acciones confirmadas Rewind/Fork por el túnel POST /api/v1/command.
 // 100% DOM-safe (createElement + textContent + setAttribute only).
 // Compatible with strict CSP `script-src 'self'; require-trusted-types-for 'script'`:
 // no inline scripts, no eval, no dynamic styles.
@@ -23,19 +25,28 @@
     inspBody: document.getElementById('gb-insp-body'),
     liveBtn: document.getElementById('gb-live-btn'),
     liveTick: document.getElementById('gb-live-tick'),
+    milestones: document.getElementById('gb-milestones'),
+    slider: document.getElementById('gb-slider'),
+    rewindBtn: document.getElementById('gb-rewind-btn'),
+    forkBtn: document.getElementById('gb-fork-btn'),
+    scrubMsg: document.getElementById('gb-scrub-msg'),
   };
 
   // ── Estado unidireccional (SDD-12 §6.2) ──────────────────────────────────
   // Actualizado exclusivamente vía setState(patch); el redibujado se agrupa
   // en requestAnimationFrame por 4 zonas independientes.
   const state = {
-    mode: 'live', // 'live' | 'historical' (el histórico lo conecta Fase 4)
+    mode: 'live', // 'live' | 'historical' (SDD-12 Fase 4: time travel de solo lectura)
     connected: false,
     liveTick: 0,
     viewedTick: 0,
     topology: null,
+    liveTopology: null, // último frame SSE (se conserva incluso mirando un tick histórico)
+    milestones: [], // { tick, tag, stored_bytes } vía GET /api/v1/graph/milestones
     selectedId: null,
     selectedDetail: null,
+    scrubMsg: null, // { level: 'info'|'ok'|'err', text }
+    cmdBusy: null, // 'rewind' | 'fork' — comando en vuelo por el túnel /command
     filters: {},
     viewport: { x: 0, y: 0, scale: 1 },
     fitted: false,
@@ -423,9 +434,160 @@
   }
 
   function renderScrubber() {
-    // Fase 3: solo estado live. Milestones, slider y rewind/fork llegan en
-    // Fase 4 conectando /milestones, /tick/{n} y POST /api/v1/command.
+    // SDD-12 Fase 4: el indicador live vive en segundo plano también en
+    // modo histórico (el frame mostrado no se toca).
     dom.liveTick.textContent = 'Live: tick ' + state.liveTick;
+    dom.liveBtn.classList.toggle('is-active', state.mode === 'live');
+
+    // Slider 0..liveTick; el valor mostrado es el tick observado (acotado).
+    dom.slider.max = String(state.liveTick);
+    dom.slider.value = String(Math.min(state.viewedTick, state.liveTick));
+    dom.slider.disabled = state.liveTick === 0;
+
+    // Hitos del vault como chips clicables (un snapshot guardado por chip).
+    const ms = dom.milestones;
+    while (ms.firstChild) ms.removeChild(ms.firstChild);
+    for (const m of state.milestones) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className =
+        'gb-ms-chip' +
+        (state.mode === 'historical' && state.viewedTick === m.tick ? ' is-active' : '');
+      chip.title = 't' + m.tick + ' · ' + m.tag;
+      chip.textContent = 't' + m.tick;
+      chip.setAttribute('aria-label', 'View milestone tick ' + m.tick + ' (' + m.tag + ')');
+      chip.addEventListener('click', () => viewTick(m.tick));
+      ms.appendChild(chip);
+    }
+
+    // Acciones mutantes: solo vía túnel /api/v1/command, siempre confirmadas.
+    const v = state.viewedTick;
+    dom.rewindBtn.textContent = 'Rewind to tick ' + v;
+    dom.rewindBtn.disabled = state.cmdBusy != null || v <= 0 || v >= state.liveTick;
+    dom.rewindBtn.title =
+      'Send /rewind ' +
+      v +
+      ' through the sealed command tunnel: the session restores the nearest saved milestone at or before this tick (original timeline preserved in a fork branch).';
+
+    dom.forkBtn.textContent = 'Fork from tick ' + v;
+    dom.forkBtn.disabled = state.cmdBusy != null || state.liveTick === 0;
+    dom.forkBtn.title =
+      'Send /fork onyx-graph-t' +
+      v +
+      ': cuts a snapshot branch from the current live tick ' +
+      state.liveTick +
+      ' (the original timeline is preserved).';
+
+    // Mensaje de estado del scrubber (se autolimpia).
+    if (state.scrubMsg) {
+      dom.scrubMsg.hidden = false;
+      dom.scrubMsg.className = 'gb-scrub-msg is-' + state.scrubMsg.level;
+      dom.scrubMsg.textContent = state.scrubMsg.text;
+    } else {
+      dom.scrubMsg.hidden = true;
+      dom.scrubMsg.textContent = '';
+    }
+  }
+
+  // ── Time-Travel scrubber (SDD-12 §6.4, Fase 4) ───────────────────────────
+  // De solo lectura: /milestones, /tick/{n} y /concept/{id}?tick={n} cargan
+  // snapshots en un grafo temporal — 0 mutación del host vivo. Las únicas
+  // acciones mutantes son Rewind/Fork, confirmadas y por /api/v1/command.
+
+  let scrubMsgTimer = null;
+
+  function setScrubMsg(level, text) {
+    setState({ scrubMsg: { level, text } });
+    if (scrubMsgTimer) clearTimeout(scrubMsgTimer);
+    scrubMsgTimer = setTimeout(() => setState({ scrubMsg: null }), 8000);
+  }
+
+  async function refreshMilestones() {
+    try {
+      const res = await fetch('/api/v1/graph/milestones', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = await res.json();
+      setState({ milestones: Array.isArray(data.milestones) ? data.milestones : [] });
+    } catch (_) {
+      /* offline: la lista de hitos se conserva */
+    }
+  }
+
+  // Mueve la vista al tick `n`: pasa a modo histórico y carga el snapshot
+  // exacto, o el hito más cercano ≤ n si no existe uno exacto.
+  async function viewTick(n) {
+    if (n >= state.liveTick) {
+      // El extremo presente: de vuelta a modo live (el frame SSE es la fuente).
+      setState({ mode: 'live', topology: state.liveTopology, viewedTick: state.liveTick });
+      return;
+    }
+    let target = n;
+    let snapped = false;
+    const ms = state.milestones;
+    if (ms.length && !ms.some((m) => m.tick === n)) {
+      const before = ms.filter((m) => m.tick <= n);
+      if (before.length) {
+        target = before[before.length - 1].tick;
+        snapped = true;
+      }
+    }
+    try {
+      const res = await fetch('/api/v1/graph/tick/' + target, { credentials: 'same-origin' });
+      if (res.status === 404) {
+        const body = await res.json().catch(() => null);
+        const detail = body && typeof body.error === 'string' ? body.error : 'milestone not found';
+        setScrubMsg('err', 'No frame for tick ' + n + ' — ' + detail + '.');
+        return;
+      }
+      if (!res.ok) {
+        setScrubMsg('err', 'Historical frame failed: HTTP ' + res.status + '.');
+        return;
+      }
+      const topo = await res.json();
+      setState({
+        topology: topo,
+        viewedTick: typeof topo.tick === 'number' ? topo.tick : target,
+        mode: 'historical',
+      });
+      if (snapped) {
+        setScrubMsg('info', 'No snapshot at tick ' + n + ' — showing nearest milestone t' + target + '.');
+      }
+    } catch (_) {
+      setScrubMsg('err', 'Historical frame unavailable (offline).');
+    }
+  }
+
+  // Túnel de comandos sellado (paridad con la PWA de chat): la única vía de
+  // mutación desde /graph. `409 Conflict` (TimeFrozen) se muestra sin salir
+  // de la vista y sin efecto colateral (SDD-12 §7).
+  async function sendCommand(command) {
+    let res;
+    try {
+      res = await fetch('/api/v1/command', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command }),
+      });
+    } catch (_) {
+      setScrubMsg('err', 'Command not sent (offline).');
+      return;
+    }
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = typeof body.error === 'string' ? body.error : '';
+    } catch (_) {}
+    if (res.ok) {
+      setScrubMsg('ok', 'Command queued: ' + command + ' — the session applies it in its next pump.');
+    } else if (res.status === 409) {
+      setScrubMsg(
+        'err',
+        'Rejected (time frozen): ' + (detail || 'resume the session to the present before this action.')
+      );
+    } else {
+      setScrubMsg('err', 'Rejected (HTTP ' + res.status + '): ' + (detail || 'command not accepted.'));
+    }
   }
 
   // ── SSE (GraphSubscriberGuard del servidor) ──────────────────────────────
@@ -446,16 +608,23 @@
     es.addEventListener('topology', (e) => {
       try {
         const data = JSON.parse(e.data);
-        setState({
-          connected: true,
-          topology: data,
-          liveTick: data.tick,
-          viewedTick: data.tick,
-          mode: 'live',
-        });
+        const prevTick = state.liveTick;
+        // SDD-12 §6.4: el stream vive en segundo plano siempre; en modo
+        // histórico solo actualiza el indicador "Live: tick X" (y el máximo
+        // del slider), sin tocar el frame histórico que se está mirando.
+        const patch = { connected: true, liveTopology: data, liveTick: data.tick };
+        if (state.mode === 'live') {
+          patch.topology = data;
+          patch.viewedTick = data.tick;
+        }
+        setState(patch);
+        if (data.tick !== prevTick) refreshMilestones();
       } catch (_) {}
     });
-    es.onopen = () => setState({ connected: true });
+    es.onopen = () => {
+      setState({ connected: true });
+      refreshMilestones();
+    };
     es.onerror = () => setState({ connected: false });
   }
 
@@ -474,9 +643,13 @@
   async function fetchDetail(id, retriesLeft) {
     const gen = ++detailGen;
     try {
-      const res = await fetch('/api/v1/graph/concept/' + encodeURIComponent(String(id)), {
-        credentials: 'same-origin',
-      });
+      // En modo histórico el detalle se lee de la ranura histórica coherente
+      // con el frame que se está mirando (SDD-12 §6.4: ?tick={n}).
+      const tickQuery = state.mode === 'historical' ? '?tick=' + state.viewedTick : '';
+      const res = await fetch(
+        '/api/v1/graph/concept/' + encodeURIComponent(String(id)) + tickQuery,
+        { credentials: 'same-origin' }
+      );
       if (gen !== detailGen) return;
       if (res.status === 503) {
         if (retriesLeft > 0) {
@@ -584,7 +757,45 @@
   });
 
   dom.liveBtn.addEventListener('click', () => {
-    setState({ mode: 'live', viewedTick: state.liveTick });
+    // El frame SSE es la fuente de verdad del presente.
+    setState({ mode: 'live', topology: state.liveTopology, viewedTick: state.liveTick });
+  });
+
+  // El slider compromete la vista al soltar (`change`), no durante el arrastre,
+  // para no disparar una ráfaga de peticiones históricas.
+  dom.slider.addEventListener('change', () => {
+    viewTick(Number(dom.slider.value) || 0);
+  });
+
+  dom.rewindBtn.addEventListener('click', () => {
+    const n = state.viewedTick;
+    if (n <= 0 || n >= state.liveTick || state.cmdBusy != null) return;
+    const ok = window.confirm(
+      'Rewind the live session to tick ' +
+        n +
+        '?\n\nThe session must be settled. It restores the nearest saved milestone at or before tick ' +
+        n +
+        ' and preserves the current timeline in a fork branch.'
+    );
+    if (!ok) return;
+    setState({ cmdBusy: 'rewind' });
+    sendCommand('/rewind ' + n).finally(() => setState({ cmdBusy: null }));
+  });
+
+  dom.forkBtn.addEventListener('click', () => {
+    const n = state.viewedTick;
+    if (state.liveTick === 0 || state.cmdBusy != null) return;
+    const ok = window.confirm(
+      'Create snapshot branch `onyx-graph-t' +
+        n +
+        '`?\n\nThe branch is cut from the current live tick ' +
+        state.liveTick +
+        (n !== state.liveTick ? ' (you are viewing tick ' + n + ')' : '') +
+        '; the original timeline is preserved.'
+    );
+    if (!ok) return;
+    setState({ cmdBusy: 'fork' });
+    sendCommand('/fork onyx-graph-t' + n).finally(() => setState({ cmdBusy: null }));
   });
 
   openStream();
