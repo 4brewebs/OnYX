@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#060608">
+  <title>openOnyx — Glass-Box Graph</title>
+  <link rel="icon" type="image/jpeg" href="/logo.jpg">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/graph.css">
+</head>
+<body>
+  <div class="gb-shell">
+    <header class="gb-header">
+      <a id="back-chat" href="/" class="gb-back" aria-label="Back to chat">← Chat</a>
+      <h1 class="gb-title">Glass-Box Graph</h1>
+      <div class="gb-status" aria-live="polite">
+        <span id="gb-status-dot" class="gb-dot" aria-hidden="true"></span>
+        <span id="gb-status-label" class="gb-status-label">connecting…</span>
+        <span id="gb-tick-label" class="gb-tick-label">t 0</span>
+        <span id="gb-mode-pill" class="gb-mode-pill" hidden>historical</span>
+      </div>
+    </header>
+
+    <p id="gb-degraded-warn" class="gb-degraded-warn" hidden>
+      Deterministic degraded mode: the graph exceeds the badge-scan budget, so
+      dedup_stub badges are disabled. Layout and topology stay fully reproducible.
+    </p>
+
+    <main class="gb-main">
+      <div id="gb-stage" class="gb-stage">
+        <svg id="gb-svg" class="gb-svg" role="img" aria-label="Deterministic agent graph — drag to pan, pinch or scroll to zoom, click a node to inspect">
+          <g id="gb-world"></g>
+        </svg>
+        <div id="gb-empty" class="gb-empty" hidden>
+          <p class="gb-empty-title">No topology yet</p>
+          <p class="gb-empty-sub">Subscribed to the deterministic SSE stream — the first frame arrives on the next engine tick, or immediately via cold-start.</p>
+        </div>
+        <div id="gb-zoom-hud" class="gb-zoom-hud" aria-hidden="true">100%</div>
+      </div>
+
+      <aside id="gb-inspector" class="gb-inspector" aria-label="Concept inspector">
+        <div class="gb-insp-head">
+          <span id="gb-insp-title" class="gb-insp-title">Inspector</span>
+          <button id="gb-insp-close" type="button" class="gb-icon-btn" aria-label="Close inspector">✕</button>
+        </div>
+        <div id="gb-insp-body" class="gb-insp-body"></div>
+      </aside>
+    </main>
+
+    <footer class="gb-scrubber" aria-label="Live status and time travel">
+      <span class="gb-scrub-kicker">Time-Travel</span>
+      <button id="gb-live-btn" type="button" class="gb-live-btn" title="Return to the live tick">● LIVE</button>
+      <span id="gb-live-tick" class="gb-live-tick">Live: tick 0</span>
+      <span class="gb-scrub-note">milestones · scrubber · rewind/fork — SDD-12 Fase 4</span>
+    </footer>
+  </div>
+  <script src="/graph.js"></script>
+</body>
+</html>

@@ -77,6 +77,9 @@ const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
 const ASSET_INDEX_HTML: &str = include_str!("../web/index.html");
 const ASSET_STYLES_CSS: &str = include_str!("../web/styles.css");
 const ASSET_APP_JS: &str = include_str!("../web/app.js");
+const ASSET_GRAPH_HTML: &str = include_str!("../web/graph.html");
+const ASSET_GRAPH_JS: &str = include_str!("../web/graph.js");
+const ASSET_GRAPH_CSS: &str = include_str!("../web/graph.css");
 const ASSET_MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 const ASSET_ICON_SVG: &str = include_str!("../web/icon.svg");
 const ASSET_LOGO_JPG: &[u8] = include_bytes!("../web/logo.jpg");
@@ -2355,6 +2358,40 @@ fn dispatch_http_request<W: Write>(
                     "OK",
                     "application/javascript; charset=utf-8",
                     ASSET_APP_JS.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+            // SDD-12 Fase 3: visor Glass-Box aislado (misma CSP estricta de `/`).
+            "/graph" | "/graph.html" => {
+                write_http_response(
+                    out,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    ASSET_GRAPH_HTML.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+            "/graph.js" => {
+                write_http_response(
+                    out,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ASSET_GRAPH_JS.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+            "/graph.css" => {
+                write_http_response(
+                    out,
+                    200,
+                    "OK",
+                    "text/css; charset=utf-8",
+                    ASSET_GRAPH_CSS.as_bytes(),
                     &base_extra,
                 )?;
                 return Ok(None);
@@ -5391,5 +5428,92 @@ mod tests {
         drop(g3);
         drop(g2);
         drop(g1);
+    }
+
+    /// TEST-12.7 (Fase 3): la página `/graph` se sirve embebida con la misma
+    /// CSP estricta de `/`, los assets aislados usan los content-types
+    /// correctos, `graph.js` es 100 % DOM-safe (CSP `script-src 'self'`),
+    /// la página no lleva JS/estilos inline y `index.html` publica el
+    /// punto de entrada `open-graph-btn` hacia `/graph`.
+    #[test]
+    fn test_12_7b_graph_page_serves_embedded_assets_with_strict_csp() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let (_driver, hub) = gb_driver(&host);
+
+        // `/graph`: 200 text/html con la CSP estricta y cabeceras de
+        // seguridad (misma `write_http_response` que `/`).
+        let (graph, _) = in_memory_exchange(&hub, "GET /graph HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(graph.starts_with("HTTP/1.1 200 OK"), "{graph}");
+        assert!(
+            graph.contains("Content-Type: text/html; charset=utf-8"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("require-trusted-types-for 'script'"),
+            "{graph}"
+        );
+        assert!(graph.contains("script-src 'self'"), "{graph}");
+        assert!(graph.contains("frame-ancestors 'none'"), "{graph}");
+        assert!(graph.contains("X-Frame-Options: DENY"), "{graph}");
+        assert!(graph.contains("X-Content-Type-Options: nosniff"), "{graph}");
+
+        // Contrato embebido: assets aislados, botón de vuelta, viewport PWA.
+        assert!(graph.contains("href=\"/graph.css\""), "{graph}");
+        assert!(graph.contains("src=\"/graph.js\""), "{graph}");
+        assert!(graph.contains("id=\"back-chat\""), "{graph}");
+        assert!(graph.contains("id=\"gb-svg\""), "{graph}");
+        assert!(graph.contains("<meta name=\"viewport\""), "{graph}");
+
+        // Assets aislados con los content-types correctos.
+        let (js, _) = in_memory_exchange(&hub, "GET /graph.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(js.starts_with("HTTP/1.1 200 OK"), "{js}");
+        assert!(
+            js.contains("Content-Type: application/javascript; charset=utf-8"),
+            "{js}"
+        );
+        let (css, _) =
+            in_memory_exchange(&hub, "GET /graph.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(css.starts_with("HTTP/1.1 200 OK"), "{css}");
+        assert!(
+            css.contains("Content-Type: text/css; charset=utf-8"),
+            "{css}"
+        );
+
+        // DOM-safe bajo CSP estricta: sin innerHTML/eval/new Function/
+        // document.write en el cliente, y sin JS ni estilos inline en la
+        // página (todo vía archivos 'self').
+        assert!(
+            !ASSET_GRAPH_JS.contains("innerHTML"),
+            "graph.js must never use innerHTML"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("document.write"),
+            "graph.js must not use document.write"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("new Function"),
+            "graph.js must not evaluate code"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("eval("),
+            "graph.js must not evaluate code"
+        );
+        assert!(
+            !ASSET_GRAPH_HTML.contains("<script>") && !ASSET_GRAPH_HTML.contains("style="),
+            "graph.html must not carry inline JS or styles"
+        );
+        // Ciclo de vida móvil del stream: ambos listeners registrados.
+        assert!(
+            ASSET_GRAPH_JS.contains("pagehide"),
+            "graph.js must close the SSE on pagehide"
+        );
+        assert!(
+            ASSET_GRAPH_JS.contains("visibilitychange"),
+            "graph.js must close/reopen the SSE on visibilitychange"
+        );
+
+        // index.html: punto de entrada adaptativo hacia /graph.
+        assert!(ASSET_INDEX_HTML.contains("id=\"open-graph-btn\""));
+        assert!(ASSET_INDEX_HTML.contains("href=\"/graph\""));
     }
 }
