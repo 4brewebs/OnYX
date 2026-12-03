@@ -4,6 +4,9 @@ mod command;
 mod context;
 mod external_driver;
 mod gemini;
+// SDD-12 Fase 1: proyector puro del grafo EAV; lo consume `web.rs` en Fase 2.
+#[allow(dead_code)]
+mod graph_proj;
 mod llm_driver;
 mod llm_profile;
 mod openai;
@@ -1544,6 +1547,7 @@ fn launch_interactive_chat(
         pending_notes,
         subagents: Some(sub_handle.clone()),
         time_debug: Some(time_debug.clone()),
+        session_tick: None, // TUI: sin proyector Glass-Box.
     };
     let ws_bridge = WorkspaceToolBridge::new(host.vocab(), tools)
         .with_mode_handle(mode_handle.clone())
@@ -1794,6 +1798,12 @@ fn launch_web_serve(
     .with_time_debug(time_debug.clone())
     .with_subagents(sub_handle.clone());
 
+    // `SDD-12` Fase 2: siembra del tick real — con `--resume`, el host ya
+    // arranca en el tick objetivo (antes de la primera `step_with` del bucle).
+    web_driver
+        .session_tick()
+        .store(host.ticks(), std::sync::atomic::Ordering::Release);
+
     let bound = web_driver.local_addr();
     let web_handle = web_driver.handle();
     let quit = web_driver.quit_flag();
@@ -1843,6 +1853,8 @@ fn launch_web_serve(
         pending_notes,
         subagents: Some(sub_handle.clone()),
         time_debug: Some(time_debug.clone()),
+        // `SDD-12` Fase 2: el Glass-Box lee el tick real sin bloquear el host.
+        session_tick: Some(web_driver.session_tick()),
     };
     let ws_bridge = WorkspaceToolBridge::new(host.vocab(), tools)
         .with_mode_handle(mode_handle.clone())
@@ -3253,6 +3265,7 @@ mod tests {
             pending_notes: pending_notes.clone(),
             subagents: None,
             time_debug: None,
+            session_tick: None,
         };
         let sealed = session::apply_session_action(
             &mut host,
@@ -4575,6 +4588,7 @@ ready_log = "READY_BUS"
             pending_notes,
             subagents: None,
             time_debug: None,
+            session_tick: None,
         };
         let fork_sealed = session::apply_session_action(
             &mut host,
@@ -5468,6 +5482,7 @@ ready_log = "READY_BUS"
             pending_action: PendingSessionAction::new(),
             pending_notes: PendingSystemNotes::new(),
             time_debug,
+            session_tick: None,
         }
     }
 
