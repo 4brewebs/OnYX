@@ -322,10 +322,9 @@ fn fs_read_many_lines_is_capped_by_max_read_bytes() {
     assert!(out.len() <= 1024 + 200, "len = {}", out.len());
 }
 
-/// P0-11: UNA sola línea enorme sin `\n`. El límite se comprueba después de añadir la
-/// línea entera, así que la salida es ~1 MiB con `max_read_bytes = 1024`.
+/// P0-11: UNA sola línea enorme sin `\n`. El tope se aplica al acumular (corte en
+/// carácter UTF-8 válido + marcador): la salida queda ≤ `max_read_bytes` + marcador.
 #[test]
-#[ignore = "BUG: FIX-07 fs_read no acota una línea larga: el tope max_read_bytes se comprueba tras añadir la línea completa, y una línea de 1 MiB sale entera (onyx-workspace/src/tools.rs:1045-1056)"]
 fn fs_read_single_huge_line_is_capped_by_max_read_bytes() {
     let env = Env::new("hugeline");
     fs::write(env.ws().join("one.txt"), "y".repeat(1 << 20)).unwrap();

@@ -1054,6 +1054,10 @@ impl WorkspaceTools {
             return Ok(reply);
         }
 
+        // `FIX-07`: el tope `max_read_bytes` se aplica al ACUMULAR (corte en carácter
+        // UTF-8 válido + marcador), no tras añadir la línea completa: una única línea
+        // de 1 MiB salía entera con `max_read_bytes = 1024`.
+        let cap = self.policy.max_read_bytes;
         let mut out = String::new();
         for (idx, line) in lines
             .iter()
@@ -1061,11 +1065,18 @@ impl WorkspaceTools {
             .skip(start.saturating_sub(1))
             .take(end.saturating_sub(start.saturating_sub(1)))
         {
-            out.push_str(&format!("{}: {line}\n", idx + 1));
-            if out.len() >= self.policy.max_read_bytes {
+            let entry = format!("{}: {line}\n", idx + 1);
+            if out.len().saturating_add(entry.len()) > cap {
+                let room = cap.saturating_sub(out.len());
+                let mut cut = room;
+                while cut > 0 && !entry.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&entry[..cut]);
                 out.push_str("\n...[truncated by max_read_bytes]");
                 break;
             }
+            out.push_str(&entry);
         }
         Ok(out)
     }
