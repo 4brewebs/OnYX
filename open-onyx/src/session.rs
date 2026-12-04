@@ -15,8 +15,8 @@ use onyx_soul_agents::{
 };
 use onyx_workspace::{
     ImpactAssessment, PendingCheckpoints, PermissionDecision, WorkspaceLedgerSystem, WorkspaceMode,
-    WorkspaceModeHandle, WorkspacePolicy, WorkspaceTools, WorkspaceVocab, graph_workspace_mode,
-    graph_workspace_services, scrub_secrets,
+    WorkspaceModeHandle, WorkspacePolicy, WorkspaceTools, WorkspaceVocab, graph_subagent_records,
+    graph_workspace_mode, graph_workspace_services, scrub_secrets,
 };
 
 use crate::command::{PendingSessionAction, PendingSystemNotes, SessionAction};
@@ -328,12 +328,13 @@ pub fn run_session<D: SessionDriver>(
                                     None => false,
                                 };
                             }
-                            ui.render(SessionView::current(host, &time_debug).view());
                             // `SDD-12` Fase 2: un `/rewind` aplicado en caliente
-                            // reseta el reloj → el tick real se refresca ahora.
+                            // reseta el reloj → el tick real se refresca antes de
+                            // publicar el grafo en vivo.
                             if let Some(t) = &session_tick {
                                 t.store(host.ticks(), Ordering::Release);
                             }
+                            ui.render(SessionView::current(host, &time_debug).view());
                         }
                     }
 
@@ -405,6 +406,7 @@ pub fn apply_session_action(
                 emit_session_note(host, &ctx.pending_notes, &msg);
                 return None;
             };
+            let trimmed_id = job_id.trim();
             let msg = match sub.merge_job(job_id) {
                 Ok(report) => {
                     ctx.pending_notes
@@ -428,9 +430,40 @@ pub fn apply_session_action(
                         )
                     }
                 }
-                Err(err) => format!("[/merge] ERROR: {err}"),
+                Err(err) => {
+                    let already_merged = sub
+                        .status(Some(trimmed_id))
+                        .ok()
+                        .and_then(|list| list.into_iter().next())
+                        .is_some_and(|s| s.status == "merged");
+                    if already_merged {
+                        let graph_rec = graph_subagent_records(host.graph(), &ctx.ws_vocab)
+                            .into_iter()
+                            .find(|r| r.job_id == trimmed_id);
+                        match graph_rec {
+                            Some(rec) if rec.status != "merged" => {
+                                ctx.pending_notes
+                                    .push_subagent_status(rec.job_id.clone(), "merged");
+                                format!(
+                                    "[/merge] Subagent `{}` was already merged; reconciled graph status (`{}` -> `merged`).",
+                                    rec.job_id, rec.status
+                                )
+                            }
+                            Some(rec) => format!(
+                                "[/merge] Subagent `{}` is already merged and reconciled in graph (`status=merged`).",
+                                rec.job_id
+                            ),
+                            None => format!("[/merge] ERROR: {err}"),
+                        }
+                    } else {
+                        format!("[/merge] ERROR: {err}")
+                    }
+                }
             };
             emit_session_note(host, &ctx.pending_notes, &msg);
+            if let Some(td) = &ctx.time_debug {
+                td.sync_live_effects(host.graph(), &ctx.ws_vocab);
+            }
             return None;
         }
         SessionAction::DiscardSubagent { job_id } => {
@@ -439,15 +472,47 @@ pub fn apply_session_action(
                 emit_session_note(host, &ctx.pending_notes, &msg);
                 return None;
             };
+            let trimmed_id = job_id.trim();
             let msg = match sub.discard_job(job_id) {
                 Ok(summary) => {
                     ctx.pending_notes
                         .push_subagent_status(job_id.as_str(), "discarded");
                     format!("[/discard] {summary}")
                 }
-                Err(err) => format!("[/discard] ERROR: {err}"),
+                Err(err) => {
+                    let already_discarded = sub
+                        .status(Some(trimmed_id))
+                        .ok()
+                        .and_then(|list| list.into_iter().next())
+                        .is_some_and(|s| s.status == "discarded");
+                    if already_discarded {
+                        let graph_rec = graph_subagent_records(host.graph(), &ctx.ws_vocab)
+                            .into_iter()
+                            .find(|r| r.job_id == trimmed_id);
+                        match graph_rec {
+                            Some(rec) if rec.status != "discarded" => {
+                                ctx.pending_notes
+                                    .push_subagent_status(rec.job_id.clone(), "discarded");
+                                format!(
+                                    "[/discard] Subagent `{}` was already discarded; reconciled graph status (`{}` -> `discarded`).",
+                                    rec.job_id, rec.status
+                                )
+                            }
+                            Some(rec) => format!(
+                                "[/discard] Subagent `{}` is already discarded and reconciled in graph (`status=discarded`).",
+                                rec.job_id
+                            ),
+                            None => format!("[/discard] ERROR: {err}"),
+                        }
+                    } else {
+                        format!("[/discard] ERROR: {err}")
+                    }
+                }
             };
             emit_session_note(host, &ctx.pending_notes, &msg);
+            if let Some(td) = &ctx.time_debug {
+                td.sync_live_effects(host.graph(), &ctx.ws_vocab);
+            }
             return None;
         }
         SessionAction::SpawnSubagent { goal, driver } => {
@@ -1387,4 +1452,209 @@ pub fn make_spec(goal: &str, auto_approve: bool, mcp_tools: &[String]) -> AgentS
         spec = spec.with_approval_tools(approval);
     }
     spec
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use onyx_soul_agents::{AgentView, Reply};
+    use onyx_workspace::{WorktreeManager, upsert_subagent_record};
+
+    use super::*;
+    use crate::command::{
+        CommandSpawnerSystem, PendingSessionAction, PendingSystemNotes, SessionAction,
+    };
+    use crate::subagent::{ResponderFactory, SubagentManager};
+    use onyx_soul_agents::{AttrRegistry, Ctx, OnyxError, OnyxSystem};
+    use onyx_workspace::state::graph_subagent_records;
+    use onyx_workspace::worktree::SubagentProposal;
+    use std::path::PathBuf;
+
+    struct SeedThenSpawner {
+        inner: CommandSpawnerSystem,
+        seed_proposal: Option<SubagentProposal>,
+        ws_vocab: Option<WorkspaceVocab>,
+    }
+
+    impl OnyxSystem for SeedThenSpawner {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn init(&mut self, attrs: &mut dyn AttrRegistry) -> Result<(), OnyxError> {
+            self.ws_vocab = Some(WorkspaceVocab::resolve(attrs));
+            self.inner.init(attrs)
+        }
+
+        fn run(&mut self, ctx: &mut Ctx) {
+            if let (Some(wv), Some(p)) = (self.ws_vocab, self.seed_proposal.take()) {
+                upsert_subagent_record(ctx.graph, &wv, &p, "done");
+            }
+            self.inner.run(ctx);
+        }
+    }
+
+    fn init_temp_git_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openonyx_session_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-q"]);
+        fs::write(dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn merge_subagent_idempotently_reconciles_stale_graph_status_with_zero_tick_leak() {
+        let repo = init_temp_git_repo("merge_reconcile");
+        let wt_base = repo
+            .parent()
+            .unwrap()
+            .join(format!("openonyx_session_wt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&wt_base);
+
+        let policy = WorkspacePolicy::new(&repo).unwrap();
+        let tools = WorkspaceTools::new(policy.clone());
+        let mode_handle = WorkspaceModeHandle::new(WorkspaceMode::Build);
+        let pending_notes = PendingSystemNotes::default();
+        let pending_action = PendingSessionAction::default();
+        let cfg = AgentConfig::default();
+
+        let sub_factory: ResponderFactory = Arc::new(|| {
+            Box::new(|req: &AgentView| Some(Reply::done(req.agent, req.request, "ok")))
+        });
+        let mut mgr =
+            SubagentManager::with_worktree_base_dir(policy, 1, sub_factory, Some(&wt_base))
+                .with_root_tools(tools.clone());
+        let wt_mgr = WorktreeManager::with_base_dir_override(&repo, Some(&wt_base)).unwrap();
+        let wt_handle = wt_mgr.create_worktree("guides-commit-2", 1).unwrap();
+        let proposal = SubagentProposal {
+            job_id: "guides-commit-2".to_string(),
+            driver: "native".to_string(),
+            spawn_tick: 1,
+            branch_name: wt_handle.branch_name.clone(),
+            base_commit: wt_handle.base_commit.clone(),
+            sub_commit: wt_handle.base_commit.clone(),
+            ok: true,
+            summary: "guides committed".to_string(),
+            touched_files: vec![],
+        };
+        mgr.register_completed_worktree(wt_handle, proposal.clone())
+            .unwrap();
+        let sub_handle = SubagentHandle::new(mgr);
+
+        // First merge transitions SubagentManager to Merged.
+        let _report = sub_handle.merge_job("guides-commit-2").unwrap();
+
+        let spawner = CommandSpawnerSystem::new(true)
+            .with_mode_handle(mode_handle.clone())
+            .with_pending_notes(pending_notes.clone())
+            .with_pending_action(pending_action.clone())
+            .with_subagents(sub_handle.clone());
+        let seed_spawner = SeedThenSpawner {
+            inner: spawner,
+            seed_proposal: Some(proposal.clone()),
+            ws_vocab: None,
+        };
+        let (mut host, ws_vocab) =
+            build_host(1, cfg.clone(), None, Some(Box::new(seed_spawner))).unwrap();
+        host.spawn(&make_spec("root", true, &[]));
+        // One step seeds the stale `done` record in the graph before we test `/merge`.
+        host.step(&mut HeadlessDriver::new());
+        let pre_tick = host.ticks();
+
+        let before = graph_subagent_records(host.graph(), &ws_vocab);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].status, "done");
+
+        let ctx = SessionActionContext {
+            workspace_root: repo.clone(),
+            config: cfg,
+            ws_vocab,
+            mode_handle,
+            tools,
+            snapshot_store: None,
+            subagents: Some(sub_handle),
+            pending_action,
+            pending_notes,
+            time_debug: None,
+            session_tick: None,
+        };
+
+        // Calling /merge again must reconcile the graph status to `merged` with 0 tick leaks.
+        let replaced = apply_session_action(
+            &mut host,
+            SessionAction::MergeSubagent {
+                job_id: "guides-commit-2".to_string(),
+            },
+            &ctx,
+            0,
+        );
+        assert!(replaced.is_none());
+        assert_eq!(host.ticks(), pre_tick);
+
+        let after = graph_subagent_records(host.graph(), &ctx.ws_vocab);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, "merged");
+
+        let root_id = crate::command::find_latest_root_agent(host.graph(), &host.vocab()).unwrap();
+        let last_sys = |h: &AgentHost| {
+            h.graph()
+                .related(root_id, h.vocab().rel_memory)
+                .into_iter()
+                .filter_map(|e| match h.graph().get(e, h.vocab().mem_text) {
+                    Some(onyx_soul_agents::Value::Text(t)) => Some(t.clone()),
+                    _ => None,
+                })
+                .last()
+                .unwrap_or_default()
+        };
+        let note_1 = last_sys(&host);
+        assert!(
+            note_1.contains("reconciled graph status"),
+            "unexpected note: {note_1}"
+        );
+
+        // Calling /merge when both SubagentManager and graph are `merged` must stay idempotent without ERROR.
+        let _ = apply_session_action(
+            &mut host,
+            SessionAction::MergeSubagent {
+                job_id: "guides-commit-2".to_string(),
+            },
+            &ctx,
+            0,
+        );
+        assert_eq!(host.ticks(), pre_tick);
+        let note_2 = last_sys(&host);
+        assert!(
+            note_2.contains("already merged and reconciled"),
+            "unexpected note: {note_2}"
+        );
+
+        drop(ctx);
+        let _ = fs::remove_dir_all(&wt_base);
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

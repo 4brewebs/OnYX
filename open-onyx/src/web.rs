@@ -1137,6 +1137,12 @@ impl UiIdlePump for WebHandle {
         if let Ok(mut inner) = self.inner.lock() {
             inner.publish_snapshot(graph, false);
         }
+        if self.hub.graph_subscribers.load(Ordering::Acquire) > 0 {
+            self.hub
+                .graph_needs_snapshot
+                .store(false, Ordering::Release);
+            self.hub.publish_live_graph(graph);
+        }
     }
 
     fn has_queued_events(&self) -> bool {
@@ -5594,5 +5600,33 @@ mod tests {
             ASSET_GRAPH_CSS.contains("min-height: 44px"),
             "scrubber controls must keep a 44px touch target"
         );
+    }
+
+    #[test]
+    fn web_handle_render_publishes_live_graph_when_subscribed() {
+        let mut g = AgentGraph::new();
+        let name = g.attr("agent.name");
+        let c = g.create();
+        g.set(c, name, Value::Text("reconciled".into()));
+
+        let host = AgentHost::builder(1).build().unwrap();
+        let (driver, hub) = gb_driver(&host);
+        let handle = driver.handle();
+
+        // Without subscribers, render keeps graph_state empty (O(0)).
+        handle.render(&g);
+        let empty = gb_get(&hub, &format!("/api/v1/graph/concept/{}", c.0));
+        assert!(
+            empty.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{empty}"
+        );
+
+        // With an active /graph subscriber, render publishes live graph state immediately.
+        let guard = GraphSubscriberGuard::try_acquire(&hub).unwrap();
+        handle.render(&g);
+        let ok = gb_get(&hub, &format!("/api/v1/graph/concept/{}", c.0));
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.contains("\"agent.name\":\"reconciled\""), "{ok}");
+        drop(guard);
     }
 }

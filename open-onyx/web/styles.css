@@ -618,7 +618,10 @@ button.pill:active {
 .workspace-shell {
   container: workspace-shell / inline-size;
   display: grid;
-  grid-template-columns: 1fr;
+  /* minmax(0, 1fr): a bare `1fr` track keeps an auto (min-content) floor —
+     wide intrinsic content (long goal/diff lines) would push the chat
+     column under the side panel. (>=60rem overrides add the 22.5rem track) */
+  grid-template-columns: minmax(0, 1fr);
   min-block-size: 0;
   overflow: hidden;
 }
@@ -626,6 +629,11 @@ button.pill:active {
 .chat-column {
   display: grid;
   grid-template-rows: auto 1fr auto auto;
+  /* CRITICAL: an implicit `auto` column sizes to the widest child's
+     min-content (the nowrap agent-goal banner overflows the track and
+     hides the approval Approve/Deny buttons under the side column).
+     minmax(0, 1fr) pins the single column to the available width. */
+  grid-template-columns: minmax(0, 1fr);
   min-block-size: 0;
   min-inline-size: 0;
 }
@@ -689,6 +697,10 @@ button.pill:active {
   justify-content: space-between;
   gap: 0.6rem;
   flex-wrap: nowrap;
+  /* Grid item: kill the automatic (min-content) floor so the nowrap
+     goal text can never widen the chat column (defense in depth for
+     the approval-buttons-under-side-column bug). */
+  min-inline-size: 0;
   padding: 0.45rem 0.95rem;
   border-bottom: 1px solid var(--border);
   background: color-mix(in oklab, var(--bg-surface) 78%, transparent);
@@ -773,6 +785,10 @@ button.pill:active {
 
 .agent-banner-actions {
   display: flex;
+  /* `flex: none` on the single-line (>=48rem) banner: the chips keep their
+     full size and the goal (min-inline-size: 0, ellipsis) absorbs the
+     pressure — a shrinkable row would compress the chip text. Inside the
+     <=48rem wrap layout below, the row becomes shrinkable again. */
   flex: none;
   gap: 0.35rem;
   flex-wrap: nowrap;
@@ -787,6 +803,9 @@ button.pill:active {
   }
   .agent-banner-actions {
     flex-wrap: wrap;
+    /* Shrinkable in the wrap layout: all 5 chips are ~375px wide and would
+       overflow any viewport < ~405px; shrinking lets them flow to line 2. */
+    flex: 0 1 auto;
   }
 }
 
@@ -813,6 +832,9 @@ button.pill:active {
   color: var(--ink-secondary);
   font-family: var(--font-mono);
   font-size: 0.74rem;
+  /* Never wrap inside the chip: a squeezed chip must keep its label on one
+     line; the (wrapping) parent row flows chips to the next line instead. */
+  white-space: nowrap;
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease;
 }
@@ -1196,6 +1218,19 @@ button.pill:active {
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
+  /* Cap the card so a long diff can scroll inside it instead of clipping
+     the card bottom or pushing the composer out of the viewport.
+     Budget = viewport minus the fixed chrome (topbar+tabs, banner,
+     composer); the .diff-viewer below is the flex filler that absorbs
+     the rest. (Mobile chrome is taller, hence the larger reserve.) */
+  max-block-size: max(12rem, calc(100dvh - 460px));
+}
+
+/* Desktop chrome (single-line topbar) is slimmer — give the diff room. */
+@media (min-width: 60rem) {
+  .approval-card {
+    max-block-size: max(14rem, calc(100dvh - 240px));
+  }
 }
 
 .approval-card.is-hard-impact {
@@ -1266,7 +1301,7 @@ button.pill:active {
   font-size: 0.77rem;
   color: var(--ink-secondary);
   white-space: pre-wrap;
-  max-block-size: 5rem;
+  max-block-size: 10rem;
   overflow-y: auto;
 }
 
@@ -1277,7 +1312,11 @@ button.pill:active {
   font-family: var(--font-mono);
   font-size: 0.77rem;
   line-height: 1.45;
-  max-block-size: 15rem;
+  /* The card is height-capped (see .approval-card): this is the flex
+     filler, so a long diff scrolls here (the whole change is inspectable)
+     instead of clipping the card or covering the Approve/Deny row. */
+  flex: 1 1 auto;
+  min-block-size: 0;
   overflow: auto;
   padding: 0.4rem 0;
 }
@@ -1404,6 +1443,13 @@ button.pill:active {
 .ac-item:hover,
 .ac-item.is-selected {
   background: var(--accent-soft);
+}
+
+/* The autocomplete floats up from the composer (z-index 20) and would
+   cover the approval card's Approve/Deny buttons while a pending
+   approval is on screen — never let it open in that state. */
+#approval-dock:not(.hidden) ~ .composer-wrap .autocomplete {
+  display: none;
 }
 
 .ac-key {
