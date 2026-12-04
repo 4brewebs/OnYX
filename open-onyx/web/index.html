@@ -182,6 +182,10 @@
             <button id="queue-clear-btn" type="button" class="chip-btn">Clear queue</button>
           </div>
 
+          <!-- FIX-53: canal de error del composer (envío, stop, undo, trust,
+               queue…); visible solo con error. -->
+          <p id="composer-status" class="form-error hidden" role="status" aria-live="polite"></p>
+
           <div id="autocomplete" class="autocomplete hidden" role="listbox" aria-label="Autocomplete suggestions"></div>
 
           <form id="composer-form" class="composer-form" autocomplete="off">

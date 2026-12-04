@@ -114,6 +114,7 @@
     queueLabel: document.getElementById('queue-label'),
     queueClearBtn: document.getElementById('queue-clear-btn'),
     autocomplete: document.getElementById('autocomplete'),
+    composerStatus: document.getElementById('composer-status'),
     composerForm: document.getElementById('composer-form'),
     driverSelect: document.getElementById('driver-select'),
     promptInput: document.getElementById('prompt-input'),
@@ -801,6 +802,34 @@
     });
   }
 
+  // `FIX-53`: canal de error común del composer (`#composer-status`,
+  // `role="status"`): envío, stop, undo, trust, queue… — en vez de tragar
+  // el fallo en silencio. Se autocierra a los 8 s.
+  let composerStatusTimer = null;
+  function reportError(message) {
+    const el = dom.composerStatus;
+    if (!el) return;
+    el.textContent = String(message || 'Something went wrong');
+    el.classList.remove('hidden');
+    if (composerStatusTimer) clearTimeout(composerStatusTimer);
+    composerStatusTimer = setTimeout(() => {
+      el.textContent = '';
+      el.classList.add('hidden');
+      composerStatusTimer = null;
+    }, 8000);
+  }
+
+  function clearComposerStatus() {
+    if (composerStatusTimer) {
+      clearTimeout(composerStatusTimer);
+      composerStatusTimer = null;
+    }
+    if (dom.composerStatus) {
+      dom.composerStatus.textContent = '';
+      dom.composerStatus.classList.add('hidden');
+    }
+  }
+
   // `SDD-10` Fase 4: el composer refleja el driver seleccionado: `native` → "Send" (turno
   // de root); driver externo → "Spawn" + placeholder indicando que la tarea corre como
   // subagente en background sin gastar turno de root.
@@ -841,17 +870,20 @@
     const command =
       driver !== 'native' && !text.startsWith('/') ? `/spawn --driver ${driver} ${text}` : text;
     closeAutocomplete();
-    dom.promptInput.value = '';
-    autoResizeTextarea();
-    let sent = false;
     try {
       await sendCommand(command);
-      sent = true;
-    } catch (_) {}
-    if (sent) {
+      // `FIX-53`: el texto solo se limpia con envío exitoso; tras un fallo se
+      // conserva en el textarea (reenvío sin reescribir) y el error se ve en
+      // #composer-status.
+      dom.promptInput.value = '';
+      autoResizeTextarea();
+      clearComposerStatus();
       // La selección de driver es de un solo uso: tras el envío exitoso vuelve a `native`.
       dom.driverSelect.value = 'native';
       updateComposerDriverUI();
+    } catch (err) {
+      reportError(`Send failed: ${err.message || err}`);
+      dom.promptInput.focus();
     }
   });
 
@@ -873,21 +905,23 @@
     updateComposerDriverUI();
   }
 
+  // `FIX-53`: todas las acciones del composer comparten el canal de error
+  // `#composer-status` (antes: `.catch(() => {})` silencioso).
   dom.modeBtn.addEventListener('click', () => {
     if (!state) return;
     const next = state.mode === 'BUILD' ? '/mode plan' : '/mode build';
-    sendCommand(next).catch(() => {});
+    sendCommand(next).catch((err) => reportError(err.message));
   });
 
-  dom.stopBtn.addEventListener('click', () => sendCommand('/cancel').catch(() => {}));
-  dom.quickUndoBtn.addEventListener('click', () => sendCommand('/undo').catch(() => {}));
-  dom.quickCompactBtn.addEventListener('click', () => sendCommand('/compact').catch(() => {}));
-  dom.quickForkBtn.addEventListener('click', () => sendCommand('/fork').catch(() => {}));
-  dom.svcStartAll.addEventListener('click', () => sendCommand('/service start all').catch(() => {}));
-  dom.svcStopAll.addEventListener('click', () => sendCommand('/service stop all').catch(() => {}));
+  dom.stopBtn.addEventListener('click', () => sendCommand('/cancel').catch((err) => reportError(err.message)));
+  dom.quickUndoBtn.addEventListener('click', () => sendCommand('/undo').catch((err) => reportError(err.message)));
+  dom.quickCompactBtn.addEventListener('click', () => sendCommand('/compact').catch((err) => reportError(err.message)));
+  dom.quickForkBtn.addEventListener('click', () => sendCommand('/fork').catch((err) => reportError(err.message)));
+  dom.svcStartAll.addEventListener('click', () => sendCommand('/service start all').catch((err) => reportError(err.message)));
+  dom.svcStopAll.addEventListener('click', () => sendCommand('/service stop all').catch((err) => reportError(err.message)));
 
   dom.queueClearBtn.addEventListener('click', () => {
-    apiJson('/api/v1/queue/clear', { method: 'POST', body: '{}' }).catch(() => {});
+    apiJson('/api/v1/queue/clear', { method: 'POST', body: '{}' }).catch((err) => reportError(err.message));
   });
 
   dom.approveBtn.addEventListener('click', () => submitApproval(true));
@@ -904,7 +938,7 @@
         approve,
         reason: approve ? '' : 'denied by user in Web UI',
       }),
-    }).catch(() => {});
+    }).catch((err) => reportError(err.message));
   }
 
   // Agent Selector Dialog
@@ -1057,7 +1091,7 @@
   dom.trustCancelBtn.addEventListener('click', () => dom.trustDialog.close());
   dom.trustApproveBtn.addEventListener('click', () => {
     dom.trustDialog.close();
-    sendCommand('/trust').catch(() => {});
+    sendCommand('/trust').catch((err) => reportError(err.message));
   });
 
   // Full Goal Inspection Dialog (strict 1-line banner, expands only on intentional click)
@@ -1692,7 +1726,7 @@
       b.type = 'button';
       b.className = 'chip-btn';
       b.textContent = sample;
-      b.addEventListener('click', () => sendCommand(sample).catch(() => {}));
+      b.addEventListener('click', () => sendCommand(sample).catch((err) => reportError(err.message)));
       prompts.append(b);
     }
     card.append(logo, h2, p, prompts);
