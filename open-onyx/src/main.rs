@@ -25,6 +25,7 @@ mod web;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1338,6 +1339,14 @@ fn launch_interactive_chat(
     mcp_schemas: &Arc<Vec<ToolSchema>>,
     mcp_tool_names: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // `FIX-93`: sin TTY (pipe, CI, `chat < file`) fallar enseguida con un
+    // mensaje accionable, no con el `Os { code: 6, .. }` opaco de raw mode.
+    if !std::io::stdout().is_terminal() {
+        let msg = "`openonyx chat` requires an interactive terminal (TTY); run it from a real \
+                   terminal, or use `openonyx run \"<goal>\"` (headless) / `openonyx serve` \
+                   (web UI) for non-interactive use";
+        return Err(msg.to_string().into());
+    }
     let llm = resolve_llm_config(cli, &cli.workspace)?;
     // `SDD-03` Fase 2: registro de perfiles + objetivo LLM dinámico (hot-swap en
     // caliente). La telemetría se conmuta con `set_active_model` en cada cambio.
@@ -2084,8 +2093,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let mut policy =
-        WorkspacePolicy::new(&cli.workspace)?.with_loaded_config_trusted(cli.trust_workspace);
+    // `FIX-92`: el error de E/S nombra la ruta (antes, `Error: Os { code: 2, .. }`
+    // sin decir qué directorio falló).
+    let mut policy = WorkspacePolicy::new(&cli.workspace)
+        .map_err(|e| format!("cannot access workspace `{}`: {e}", cli.workspace.display()))?
+        .with_loaded_config_trusted(cli.trust_workspace);
     if !policy.trust.is_fully_trusted() && matches!(cli.mode, Mode::Run(_)) {
         eprintln!(
             "[openOnyx trust] workspace `{}` is {} — project allow/sandbox relaxations ignored and sprout.toml blocked (run `openonyx trust` after reviewing).",
@@ -2309,7 +2321,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..session_opts
             };
 
-            let bytes = fs::read(&resolved_tr)?;
+            // `FIX-92`: el error de E/S nombra la ruta del transcript.
+            let bytes = fs::read(&resolved_tr)
+                .map_err(|e| format!("cannot read transcript `{}`: {e}", resolved_tr.display()))?;
             let transcript = Transcript::from_bytes(&bytes).map_err(|e| e.to_string())?;
             // `SDD-04 REQ-04.4`: replay offline real — los tools `mcp__*` del
             // spec salen del transcript (0 I/O: sin `load_mcp_registry` ni

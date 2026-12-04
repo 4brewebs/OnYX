@@ -307,7 +307,11 @@ pub(crate) fn is_retryable_stream_error(err: &str) -> bool {
     // `FIX-02` (cierre de auditoría): el timeout de read mid-stream
     // ("timed out ...") NO es reintenable: es el proveedor mudo con el prompt
     // ya enviado (mismo criterio que `is_transport_read_timeout`).
-    lower.contains("decoding chunks")
+    // `FIX-03`: EOF limpio sin marca de fin (`truncated SSE stream`, emitido
+    // por los acumuladores SSE de los 3 proveedores) es un corte de red:
+    // reintenable.
+    lower.contains("truncated sse stream")
+        || lower.contains("decoding chunks")
         || lower.contains("unexpected eof")
         || lower.contains("early eof")
         || lower.contains("connection reset")
@@ -442,6 +446,13 @@ pub(crate) fn accumulate_openai_sse_reader<R: std::io::BufRead>(
     }
 
     if saw_sse_data {
+        // `FIX-03`: EOF limpio sin `[DONE]` ni `finish_reason` es un stream
+        // truncado: error reintenable, nunca `Ok` con default `"stop"` (pasaría
+        // el texto a medias por respuesta completa, incluso con tool calls
+        // parciales en `tool_calls_map`).
+        if !saw_done_marker && last_finish_reason.is_none() {
+            return Err("truncated SSE stream: missing finish_reason or [DONE] marker".to_string());
+        }
         let mut msg = json!({
             "role": "assistant",
             "content": if text_acc.is_empty() { JsonValue::Null } else { JsonValue::String(text_acc) }
@@ -1021,6 +1032,20 @@ mod tests {
             pos: 0,
         });
         let err = accumulate_openai_sse_reader(reader_err, ConceptId(2), 2, None).unwrap_err();
+        assert!(is_retryable_stream_error(&err), "{err}");
+
+        // `FIX-03`: EOF limpio (sin error de lectura) sin `finish_reason` ni
+        // `[DONE]` es un stream truncado: error reintenable, nunca default `"stop"`
+        // (el corte con error de lectura queda cubierto en el caso anterior).
+        let clean_eof = "data: {\"choices\":[{\"delta\":{\"content\":\"incompl\"}}]}\n\n";
+        let err = accumulate_openai_sse_reader(
+            BufReader::new(clean_eof.as_bytes()),
+            ConceptId(2),
+            3,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("truncated SSE stream"), "{err}");
         assert!(is_retryable_stream_error(&err), "{err}");
     }
 

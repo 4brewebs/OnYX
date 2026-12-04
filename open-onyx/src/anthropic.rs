@@ -827,6 +827,13 @@ pub(crate) fn accumulate_anthropic_sse_reader<R: std::io::BufRead>(
             BlockState::Text => {}
         }
     }
+    // `FIX-03`: EOF limpio (cierre TCP sin error) sin `message_delta`/`stop_reason`
+    // es un stream truncado: error reintenable, nunca `Ok` (pasaría el texto a
+    // medias por respuesta completa vía `parse_anthropic_result` → `Reply::done`).
+    // El corte con error de lectura ya se cubre en la rama `Err` del loop.
+    if result.stop_reason.is_none() {
+        return Err("truncated SSE stream: missing stop_reason (message_delta)".to_string());
+    }
     Ok(result)
 }
 
@@ -1577,6 +1584,23 @@ mod tests {
         });
         let err =
             accumulate_anthropic_sse_reader(reader_no_stop, ConceptId(2), 4, None).unwrap_err();
+        assert!(is_retryable_stream_error(&err), "{err}");
+
+        // `FIX-03`: EOF **limpio** (cierre sin error de lectura) con texto
+        // entregado pero sin `message_delta`/`stop_reason`: error reintenable
+        // (el caso anterior usa `ChunkErrorReader`: error de lectura, no EOF).
+        let clean_eof_no_stop = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+        );
+        let err = accumulate_anthropic_sse_reader(
+            BufReader::new(clean_eof_no_stop.as_bytes()),
+            ConceptId(2),
+            8,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("truncated SSE stream"), "{err}");
         assert!(is_retryable_stream_error(&err), "{err}");
 
         // Evento `error` de la API con `overloaded_error`: reintenable (529).
