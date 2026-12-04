@@ -725,6 +725,41 @@ pub fn is_control_plane_rel_path(raw: &str) -> bool {
     file_name == ".env" || file_name.starts_with(".env.")
 }
 
+/// `FIX-18` (SDD-fixes §2.1.8): ¿la ruta relativa es *control plane* o un nombre
+/// clásico de secreto que un listado web (PWA) no debe exponer a una sesión
+/// autenticada? Alineado con [`is_control_plane_rel_path`] (`.env*`, `.git/config`,
+/// `.git/hooks/**`, `.onyx/vault/**`) más los típicos de secretos de credenciales:
+/// claves SSH privadas, certificados/llaves codificadas (`*.pem`, `*.p12`, `*.pfx`)
+/// y dotfiles de credenciales de herramientas (`.npmrc`, `.pypirc`, `.netrc`,
+/// `.aws/credentials`).
+pub fn is_secret_like_rel_path(raw: &str) -> bool {
+    if is_control_plane_rel_path(raw) {
+        return true;
+    }
+    let norm = raw.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./").trim_start_matches('/');
+    let lower = stripped.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    const SECRET_BASENAMES: &[&str] = &[
+        "id_rsa",
+        "id_rsa.pub",
+        "id_dsa",
+        "id_dsa.pub",
+        "id_ecdsa",
+        "id_ecdsa.pub",
+        "id_ed25519",
+        "id_ed25519.pub",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+    ];
+    SECRET_BASENAMES.contains(&file_name)
+        || lower.ends_with(".pem")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower == ".aws/credentials"
+}
+
 /// Veredicto de la clasificación del delta de un merge 3-way (`SDD-10` Fase 3):
 /// - [`MergeDeltaVerdict::Safe`]: el delta no toca superficies sensibles → aprobación
 ///   estándar por impacto (`apply_impact_escalation`).
@@ -1472,5 +1507,63 @@ mod normalize_rule_path_tests {
             ".onyx/config.toml"
         );
         assert_eq!(normalize_rule_path("C:/secrets/k"), "C:/secrets/k");
+    }
+}
+
+#[cfg(test)]
+mod secret_like_rel_path_tests {
+    use super::*;
+
+    #[test]
+    fn control_plane_paths_are_secret_like() {
+        for p in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "src/.env",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".onyx/config.toml",
+            ".onyx/vault/key.txt",
+        ] {
+            assert!(is_secret_like_rel_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn classic_secret_names_are_secret_like() {
+        for p in [
+            "id_rsa",
+            ".ssh/id_rsa",
+            ".ssh/id_ed25519",
+            "secrets/cert.pem",
+            "deploy.key.p12",
+            "bundle.pfx",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            ".aws/credentials",
+        ] {
+            assert!(is_secret_like_rel_path(p), "{p}");
+        }
+        // `id_rsa.pub` es la clave pública: se omite igualmente por prudencia
+        // (identifica al dueño y acompaña siempre a la privada).
+        assert!(is_secret_like_rel_path(".ssh/id_rsa.pub"));
+    }
+
+    #[test]
+    fn normal_code_files_are_not_secret_like() {
+        for p in [
+            "src/main.rs",
+            "README.md",
+            "Cargo.toml",
+            "config.rs",
+            "src/config/mod.rs",
+            "docs/env-variables.md",
+            "tests/credentials_api_test.rs",
+            "keys.yaml.example",
+        ] {
+            assert!(!is_secret_like_rel_path(p), "{p}");
+        }
     }
 }

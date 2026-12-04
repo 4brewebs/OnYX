@@ -575,6 +575,72 @@ fn file_search_survives_double_encoding_and_overlong_utf8() {
     });
 }
 
+/// `FIX-18` (SDD-fixes §2.1.8): el listado de archivos de la PWA **ni siquiera a una
+/// sesión autenticada** expone control plane ni nombres clásicos de secreto
+/// (`.env*`, `id_rsa`, …), ni con búsqueda vacía ni con `q=`: la enumeración de
+/// `q=env` no debe devolver `.env`. Ficheros de código normales siguen saliendo.
+#[test]
+fn authenticated_file_listing_hides_control_plane_and_secret_names() {
+    hard_timeout(Duration::from_secs(60), || {
+        let srv = track(ServeGuard::start_with(
+            "vps_files_secret",
+            ServeOpts {
+                bind: Some("0.0.0.0:0"),
+                api_key: Some(VPS_KEY),
+                prepare: Some(&|ws: &std::path::Path| {
+                    std::fs::write(ws.join("main.rs"), "fn main() {}").unwrap();
+                    std::fs::write(ws.join("config.rs"), "// app config").unwrap();
+                    std::fs::write(ws.join(".env"), "API_KEY=top").unwrap();
+                    std::fs::write(ws.join(".env.production"), "X=1").unwrap();
+                    std::fs::write(ws.join("id_rsa"), "fake-private-key").unwrap();
+                    std::fs::create_dir_all(ws.join(".ssh")).unwrap();
+                    std::fs::write(ws.join(".ssh/id_ed25519"), "fake-key").unwrap();
+                    std::fs::write(ws.join("server.pem"), "fake-cert").unwrap();
+                }),
+                ..ServeOpts::default()
+            },
+        ));
+        let bearer = format!("Bearer {VPS_KEY}");
+        for q in ["", "env", "id_", "rsa", "main"] {
+            let r = srv.get(
+                &format!("/api/v1/files?q={q}"),
+                &[("Authorization", &bearer)],
+            );
+            assert_eq!(r.status, 200, "q={q}");
+            let files: Vec<String> = r.json()["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            for f in &files {
+                let low = f.to_ascii_lowercase().replace('\\', "/");
+                let hidden = low == ".env"
+                    || low.starts_with(".env.")
+                    || low.rsplit('/').next().is_some_and(|b| b == "id_rsa")
+                    || low.contains("id_ed25519")
+                    || low.ends_with(".pem")
+                    || low.starts_with(".onyx/")
+                    || low.starts_with(".git/");
+                assert!(!hidden, "q={q}: el listado expone `{f}`");
+            }
+            // Los ficheros de código normales siguen apareciendo.
+            if q.is_empty() || q == "main" {
+                assert!(
+                    files.iter().any(|f| f == "main.rs"),
+                    "q={q}: faltan los ficheros normales: {files:?}"
+                );
+            }
+            if q.is_empty() {
+                assert!(
+                    files.iter().any(|f| f == "config.rs"),
+                    "q={q}: faltan los ficheros normales: {files:?}"
+                );
+            }
+        }
+    });
+}
+
 // ----------------------------------------------------------------------- 9. CSRF
 
 #[test]

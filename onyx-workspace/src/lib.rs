@@ -35,6 +35,7 @@ pub use mcp::{
 pub use policy::{
     MergeDeltaVerdict, PermissionDecision, PermissionRules, WorkspacePolicy, classify_merge_delta,
     compile_glob_regex, is_control_plane_rel_path, is_governance_rel_path, is_mutating_tool,
+    is_secret_like_rel_path,
 };
 pub use sandbox::{
     ContainerCli, NetworkPolicy, ProcessJob, ProcessLimits, ResolvedProcessBinary,

@@ -27,7 +27,8 @@ use onyx_soul_agents::{
 use onyx_workspace::{
     ImpactAssessment, PermissionDecision, SandboxDriverKind, SproutSupervisor, WorkspaceModeHandle,
     WorkspacePolicy, WorkspaceTools, WorkspaceVocab, detect_sandbox_capabilities,
-    graph_subagent_records, graph_workspace_plan, graph_workspace_services, preview_tool_diff,
+    graph_subagent_records, graph_workspace_plan, graph_workspace_services,
+    is_secret_like_rel_path, preview_tool_diff,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1080,6 +1081,11 @@ impl WebHub {
         let all = idx.files(self.workspace_root.as_deref(), self.policy.as_ref());
         let mut matches: Vec<String> = all
             .iter()
+            // `FIX-18`: el listado de la PWA no expone control plane ni nombres
+            // clásicos de secreto (`.env*`, `id_rsa`, `*.pem`, …) ni en búsqueda
+            // vacía ni con `q=`: antes del filtro de query, para que `q=env` no
+            // los devuelva.
+            .filter(|f| !is_secret_like_rel_path(f))
             .filter(|f| q.is_empty() || f.to_ascii_lowercase().contains(&q))
             .take(12)
             .cloned()
