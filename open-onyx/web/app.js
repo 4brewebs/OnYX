@@ -306,10 +306,9 @@
   }
 
   function openLoginModal() {
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
-    }
+    // `FIX-50`: al bloquear la sesión se cancela también la reconexión
+    // programada (no re-poll detrás del diálogo de login).
+    stopSse();
     setConnPill('Locked', false);
     if (!dom.loginDialog.open) {
       dom.loginError.textContent = '';
@@ -324,14 +323,61 @@
     dom.connPill.classList.toggle('pill-muted', !isLive);
   }
 
+  // `FIX-50`: la UI posee la reconexión SSE con backoff propio (1 s → 30 s):
+  // el retry nativo de `EventSource` no basta cuando el servidor responde 503
+  // (cupos, ahora con `Retry-After`) o la red cae a mitad de sesión. El ping
+  // nombrado `event: ping` (FIX-67; el servidor lo envía cada 5 s desde
+  // FIX-15) alimenta un watchdog que reconecta en firme un stream que sigue
+  // «Live» sin latido. `visibilitychange`/`online` reanudan de inmediato.
+  let sseReconnectTimer = null;
+  let sseReconnectDelay = 1000;
+  let lastSsePingAt = 0;
+
+  function sseIsDead() {
+    return !eventSource || eventSource.readyState !== EventSource.OPEN;
+  }
+
+  function stopSse() {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+  }
+
+  function scheduleSseReconnect(immediate = false) {
+    if (sseReconnectTimer || !sseIsDead()) return;
+    if (dom.loginDialog.open) return; // bloqueado: no re-poll detrás del diálogo
+    const delay = immediate ? 0 : sseReconnectDelay;
+    sseReconnectDelay = Math.min(sseReconnectDelay * 2, 30000);
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      connectSse();
+    }, delay);
+  }
+
   function connectSse() {
-    if (eventSource) eventSource.close();
+    stopSse();
+    if (dom.loginDialog.open) {
+      setConnPill('Locked', false);
+      return;
+    }
     setConnPill('Connecting', false);
     const es = new EventSource('/api/v1/events');
     eventSource = es;
 
     es.addEventListener('open', () => {
+      sseReconnectDelay = 1000;
+      lastSsePingAt = Date.now();
       setConnPill('Live', true);
+    });
+
+    // Latido de vida: actualiza el watchdog (ver setInterval de abajo).
+    es.addEventListener('ping', () => {
+      lastSsePingAt = Date.now();
     });
 
     es.addEventListener('state', (evt) => {
@@ -358,15 +404,50 @@
     });
 
     es.addEventListener('error', async () => {
-      setConnPill('Reconnecting', false);
+      // Stream caído (503, red, EOF): la UI cierra y reconecta con su propio
+      // backoff en vez de dejarse en las manos del retry del navegador.
+      const offline = navigator.onLine === false;
+      setConnPill(offline ? 'Offline' : 'Reconnecting', false);
       try {
         const probe = await fetch('/api/v1/state', { credentials: 'same-origin' });
         if (probe.status === 401) {
           openLoginModal();
+          return;
         }
       } catch (_) {}
+      if (eventSource === es) {
+        stopSse();
+        scheduleSseReconnect();
+      }
     });
   }
+
+  // Watchdog: un stream «Live» sin `ping` en ~20 s está colgado (proxy que
+  // retiene la conexión sin FIN): reconexión en firme.
+  setInterval(() => {
+    if (
+      eventSource &&
+      eventSource.readyState === EventSource.OPEN &&
+      lastSsePingAt > 0 &&
+      Date.now() - lastSsePingAt > 20000
+    ) {
+      setConnPill('Reconnecting', false);
+      stopSse();
+      scheduleSseReconnect(true);
+    }
+  }, 5000);
+
+  // Reanudación inmediata al volver a primer plano o al volver la red.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scheduleSseReconnect(true);
+  });
+  window.addEventListener('online', () => {
+    setConnPill('Reconnecting', false);
+    scheduleSseReconnect(true);
+  });
+  window.addEventListener('offline', () => {
+    if (sseIsDead()) setConnPill('Offline', false);
+  });
 
   // `SDD-07` Fase 4A: Time Debugger (TimeFreeze) — paridad con el TUI.
   // Scrubs efímeros vía `POST /api/v1/time/scrub` (0 ticks, 0 `ONYXTR2`);
