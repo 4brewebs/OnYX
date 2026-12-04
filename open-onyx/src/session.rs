@@ -1545,13 +1545,9 @@ mod tests {
         let sub_factory: ResponderFactory = Arc::new(|| {
             Box::new(|req: &AgentView| Some(Reply::done(req.agent, req.request, "ok")))
         });
-        let mut mgr = SubagentManager::with_worktree_base_dir(
-            policy,
-            1,
-            sub_factory,
-            Some(&wt_base),
-        )
-        .with_root_tools(tools.clone());
+        let mut mgr =
+            SubagentManager::with_worktree_base_dir(policy, 1, sub_factory, Some(&wt_base))
+                .with_root_tools(tools.clone());
         let wt_mgr = WorktreeManager::with_base_dir_override(&repo, Some(&wt_base)).unwrap();
         let wt_handle = wt_mgr.create_worktree("guides-commit-2", 1).unwrap();
         let proposal = SubagentProposal {

@@ -1138,7 +1138,9 @@ impl UiIdlePump for WebHandle {
             inner.publish_snapshot(graph, false);
         }
         if self.hub.graph_subscribers.load(Ordering::Acquire) > 0 {
-            self.hub.graph_needs_snapshot.store(false, Ordering::Release);
+            self.hub
+                .graph_needs_snapshot
+                .store(false, Ordering::Release);
             self.hub.publish_live_graph(graph);
         }
     }
