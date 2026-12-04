@@ -2084,8 +2084,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let mut policy =
-        WorkspacePolicy::new(&cli.workspace)?.with_loaded_config_trusted(cli.trust_workspace);
+    // `FIX-92`: el error de E/S nombra la ruta (antes, `Error: Os { code: 2, .. }`
+    // sin decir qué directorio falló).
+    let mut policy = WorkspacePolicy::new(&cli.workspace)
+        .map_err(|e| format!("cannot access workspace `{}`: {e}", cli.workspace.display()))?
+        .with_loaded_config_trusted(cli.trust_workspace);
     if !policy.trust.is_fully_trusted() && matches!(cli.mode, Mode::Run(_)) {
         eprintln!(
             "[openOnyx trust] workspace `{}` is {} — project allow/sandbox relaxations ignored and sprout.toml blocked (run `openonyx trust` after reviewing).",
@@ -2309,7 +2312,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..session_opts
             };
 
-            let bytes = fs::read(&resolved_tr)?;
+            // `FIX-92`: el error de E/S nombra la ruta del transcript.
+            let bytes = fs::read(&resolved_tr)
+                .map_err(|e| format!("cannot read transcript `{}`: {e}", resolved_tr.display()))?;
             let transcript = Transcript::from_bytes(&bytes).map_err(|e| e.to_string())?;
             // `SDD-04 REQ-04.4`: replay offline real — los tools `mcp__*` del
             // spec salen del transcript (0 I/O: sin `load_mcp_registry` ni
