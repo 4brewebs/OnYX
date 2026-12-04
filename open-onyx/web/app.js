@@ -1125,6 +1125,11 @@
     const canDiscard = ['running', 'done', 'failed'].includes(job.status);
     if (canMerge || canDiscard) {
       const footer = document.createElement('footer');
+      const lockActions = () => {
+        footer.querySelectorAll('button').forEach((btn) => {
+          btn.disabled = true;
+        });
+      };
       if (canMerge) {
         const mergeBtn = document.createElement('button');
         mergeBtn.type = 'button';
@@ -1132,6 +1137,7 @@
         mergeBtn.textContent = 'Merge';
         mergeBtn.title = `3-way merge ${job.job_id} into root`;
         mergeBtn.addEventListener('click', () => {
+          lockActions();
           dom.agentDialog.close();
           sendCommand(`/merge ${job.job_id}`).catch(() => {});
         });
@@ -1144,6 +1150,7 @@
         discardBtn.textContent = job.status === 'running' ? 'Stop' : 'Discard';
         discardBtn.title = `Discard worktree ${job.job_id}`;
         discardBtn.addEventListener('click', () => {
+          lockActions();
           dom.agentDialog.close();
           sendCommand(`/discard ${job.job_id}`).catch(() => {});
         });
