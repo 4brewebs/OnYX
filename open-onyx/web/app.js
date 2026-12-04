@@ -134,6 +134,7 @@
     loginForm: document.getElementById('login-form'),
     apiKeyInput: document.getElementById('api-key-input'),
     loginError: document.getElementById('login-error'),
+    loginSubmit: document.getElementById('login-submit'),
     agentDialog: document.getElementById('agent-dialog'),
     agentDialogClose: document.getElementById('agent-dialog-close'),
     agentList: document.getElementById('agent-list'),
@@ -621,11 +622,50 @@
     }
   }
 
+  // `FIX-48`: el servidor ya limita intentos (FIX-14: 429 + `Retry-After`);
+  // el cliente lo espeja: el 429 deshabilita el envío con cuenta atrás del
+  // servidor, y tras 3 fallos entra un backoff local 2 s → 60 s (×2).
+  let loginFailures = 0;
+  let loginBackoffMs = 2000;
+  let loginLockTimer = null;
+
+  function clearLoginLock() {
+    if (loginLockTimer) {
+      clearInterval(loginLockTimer);
+      loginLockTimer = null;
+    }
+    dom.loginSubmit.disabled = false;
+  }
+
+  function lockLogin(ms, label) {
+    let remaining = Math.max(1, Math.ceil(ms / 1000));
+    dom.loginSubmit.disabled = true;
+    const paint = () => {
+      dom.loginError.textContent = `${label} — retry in ${remaining}s`;
+    };
+    paint();
+    if (loginLockTimer) clearInterval(loginLockTimer);
+    loginLockTimer = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) clearLoginLock();
+      else paint();
+    }, 1000);
+  }
+
   dom.loginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (dom.loginSubmit.disabled) return; // en cuenta atrás / backoff
     dom.loginError.textContent = '';
     const key = dom.apiKeyInput.value.trim();
     if (!key) return;
+    const fail = (message) => {
+      dom.loginError.textContent = message;
+      loginFailures += 1;
+      if (loginFailures >= 3) {
+        lockLogin(loginBackoffMs, 'Too many failed attempts');
+        loginBackoffMs = Math.min(loginBackoffMs * 2, 60000);
+      }
+    };
     try {
       const res = await fetch('/api/v1/auth/login', {
         method: 'POST',
@@ -633,17 +673,29 @@
         credentials: 'same-origin',
         body: JSON.stringify({ api_key: key }),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        dom.loginError.textContent = err.error || 'Invalid API key';
+      if (res.status === 429) {
+        // Rate-limit del servidor: respeta su cuenta atrás, sin contarlo
+        // como fallo de clave.
+        const retryAfter = Number(res.headers.get('Retry-After') || 0);
         dom.apiKeyInput.select();
+        lockLogin(retryAfter > 0 ? retryAfter * 1000 : loginBackoffMs, 'Too many attempts');
         return;
       }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        dom.apiKeyInput.select();
+        fail(err.error || 'Invalid API key');
+        return;
+      }
+      loginFailures = 0;
+      loginBackoffMs = 2000;
+      clearLoginLock();
       dom.apiKeyInput.value = '';
       dom.loginDialog.close();
       await bootstrap();
     } catch (err) {
-      dom.loginError.textContent = `Connection failed: ${err.message}`;
+      // Fallo de red: mismo backoff local que un intento inválido.
+      fail(`Connection failed: ${err.message}`);
     }
   });
 
