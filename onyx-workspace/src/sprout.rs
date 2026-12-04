@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -124,6 +124,23 @@ pub fn validate_container_name(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// `FIX-33`: valida un id de servicio para la tabla `@TOON v1` de `status_toon`:
+/// `|` separa columnas y `\` es su carácter de escape; un id con alguno de los dos
+/// descuadra la fila. Se rechaza al cargar (los ids derivados de `name` solo usan
+/// `[A-Za-z0-9_-]`, por lo que ya son seguros).
+pub fn validate_service_id(id: &str, line_no: Option<usize>) -> Result<(), String> {
+    if id.contains(['|', '\\']) {
+        let loc = match line_no {
+            Some(n) => format!("sprout.toml line {n}"),
+            None => "sprout.toml".to_string(),
+        };
+        return Err(format!(
+            "{loc}: invalid service id `{id}` (must not contain `|` or `\\`)"
+        ));
+    }
+    Ok(())
 }
 
 /// Valida el campo opcional `exec_user` (`"nobody"`, `"1000"`, `"1000:1000"`) en `sprout.toml`
@@ -265,7 +282,15 @@ impl SproutConfig {
                             "sprout.toml line {line_no}: empty service id in `[{header}]`"
                         ));
                     }
-                    named_svcs.entry(id.clone()).or_default();
+                    validate_service_id(&id, Some(line_no))?;
+                    // `FIX-32`: dos secciones `[services.<id>]` con el mismo id es TOML
+                    // inválido; antes se fusionaban en silencio (la segunda ganaba).
+                    if named_svcs.contains_key(&id) {
+                        return Err(format!(
+                            "sprout.toml line {line_no}: duplicate service id `{id}` in sprout.toml"
+                        ));
+                    }
+                    named_svcs.insert(id.clone(), RawSvcRecord::default());
                     section = Section::NamedService(id);
                 } else {
                     section = Section::Other;
@@ -361,6 +386,9 @@ impl SproutConfig {
                     "duplicate service id `{derived_id}` in sprout.toml"
                 ));
             }
+            // `FIX-33`: un id explícito `id = "..."` en `[[service]]` también debe ser
+            // seguro para la tabla TOON (los ids derivados de `name` ya lo son).
+            validate_service_id(&derived_id, None)?;
             named_svcs.insert(derived_id, raw);
         }
 
@@ -897,7 +925,12 @@ impl SproutSupervisor {
     }
 
     /// Crea un supervisor precargado con un `SproutConfig` ya validado (útil en tests).
+    ///
+    /// `FIX-34`: hereda el estado de confianza de `policy.trust` (como [`Self::new`]);
+    /// un `policy` no confiado bloquea `start`/`exec` aunque el config esté precargado.
     pub fn from_config(policy: WorkspacePolicy, config: SproutConfig) -> Self {
+        let sprout_trusted = policy.trust.sprout_trusted;
+        let trust_status = policy.trust.status.clone();
         let mut services = BTreeMap::new();
         for (id, spec) in &config.services {
             services.insert(id.clone(), ManagedService::new(spec.clone()));
@@ -909,8 +942,8 @@ impl SproutSupervisor {
                     config: Some(config),
                     services,
                     cli_override: None,
-                    sprout_trusted: true,
-                    trust_status: WorkspaceTrustStatus::Trusted,
+                    sprout_trusted,
+                    trust_status,
                 }),
             }),
         }
@@ -1447,7 +1480,9 @@ impl SproutSupervisor {
 
         // 1. Lector stdout (vigila `ready_log`, UTF-8 lossy para CP850/Windows-1252).
         if let Some(stdout) = child.stdout.take() {
-            let inner = Arc::clone(&self.inner);
+            // `FIX-30`: los hilos internos usan `Weak` para no retener el supervisor vivo
+            // (el `Drop` del último clon público debe ejecutar `stop_cmd`).
+            let inner = Arc::downgrade(&self.inner);
             let svc_id = id.to_string();
             let marker = spec.ready_log.clone();
             thread::spawn(move || {
@@ -1457,7 +1492,9 @@ impl SproutSupervisor {
 
         // 2. Lector stderr (vigila también `ready_log` ya que algunos frameworks loguean en stderr).
         if let Some(stderr) = child.stderr.take() {
-            let inner = Arc::clone(&self.inner);
+            // `FIX-30`: los hilos internos usan `Weak` para no retener el supervisor vivo
+            // (el `Drop` del último clon público debe ejecutar `stop_cmd`).
+            let inner = Arc::downgrade(&self.inner);
             let svc_id = id.to_string();
             let marker = spec.ready_log.clone();
             thread::spawn(move || {
@@ -1487,7 +1524,9 @@ impl SproutSupervisor {
                     }
                 }
                 if let Some(out) = lchild.stdout.take() {
-                    let inner = Arc::clone(&self.inner);
+                    // `FIX-30`: los hilos internos usan `Weak` para no retener el supervisor vivo
+                    // (el `Drop` del último clon público debe ejecutar `stop_cmd`).
+                    let inner = Arc::downgrade(&self.inner);
                     let svc_id = id.to_string();
                     let marker = spec.ready_log.clone();
                     thread::spawn(move || {
@@ -1502,7 +1541,9 @@ impl SproutSupervisor {
                     });
                 }
                 if let Some(err) = lchild.stderr.take() {
-                    let inner = Arc::clone(&self.inner);
+                    // `FIX-30`: los hilos internos usan `Weak` para no retener el supervisor vivo
+                    // (el `Drop` del último clon público debe ejecutar `stop_cmd`).
+                    let inner = Arc::downgrade(&self.inner);
                     let svc_id = id.to_string();
                     let marker = spec.ready_log.clone();
                     thread::spawn(move || {
@@ -1521,7 +1562,9 @@ impl SproutSupervisor {
 
         // 4. Hilo de sondas (`ready_port` y `ready_cmd`).
         if spec.ready_port.is_some() || spec.ready_cmd.is_some() {
-            let inner = Arc::clone(&self.inner);
+            // `FIX-30`: los hilos internos usan `Weak` para no retener el supervisor vivo
+            // (el `Drop` del último clon público debe ejecutar `stop_cmd`).
+            let inner = Arc::downgrade(&self.inner);
             let svc_id = id.to_string();
             let port_opt = spec.ready_port;
             let cmd_opt = spec.ready_cmd.clone();
@@ -1529,6 +1572,11 @@ impl SproutSupervisor {
             thread::spawn(move || {
                 let mut last_cmd_probe = Instant::now() - Duration::from_secs(5);
                 loop {
+                    // `FIX-30`: la referencia fuerte solo vive durante la iteración y se
+                    // suelta antes del `sleep` para no retrasar el `Drop` del supervisor.
+                    let Some(inner) = inner.upgrade() else {
+                        break;
+                    };
                     let active = inner
                         .state
                         .lock()
@@ -1605,10 +1653,17 @@ impl SproutSupervisor {
 
         // 5. Monitor de salida del proceso hijo.
         {
-            let inner = Arc::clone(&self.inner);
+            // `FIX-30`: los hilos internos usan `Weak` para no retener el supervisor vivo
+            // (el `Drop` del último clon público debe ejecutar `stop_cmd`).
+            let inner = Arc::downgrade(&self.inner);
             let svc_id = id.to_string();
             thread::spawn(move || {
                 if let Ok(status) = child.wait() {
+                    // `FIX-30`: si el último clon público ya se soltó, no hay estado que
+                    // actualizar (el `Drop` de `SproutInner` ya paró el servicio).
+                    let Some(inner) = inner.upgrade() else {
+                        return;
+                    };
                     if let Ok(mut guard) = inner.state.lock() {
                         if let Some(svc) = guard.services.get_mut(&svc_id) {
                             if svc.generation != generation {
@@ -1990,7 +2045,9 @@ fn build_shell_command(raw_cmd: &str, cwd: &Path) -> Command {
 
 fn stream_pipe_to_logs<R: Read>(
     pipe: R,
-    inner: Arc<SproutInner>,
+    // `FIX-30`: referencia débil; si el último clon público del supervisor se
+    // soltó, el hilo sale (el `Drop` de `SproutInner` ya paró el servicio).
+    inner: Weak<SproutInner>,
     svc_id: &str,
     generation: u64,
     ready_marker: Option<&str>,
@@ -2002,6 +2059,9 @@ fn stream_pipe_to_logs<R: Read>(
         if n == 0 {
             break;
         }
+        let Some(inner) = inner.upgrade() else {
+            break;
+        };
         let line = String::from_utf8_lossy(&buf)
             .trim_end_matches(['\r', '\n'])
             .to_string();
