@@ -159,6 +159,10 @@
   let traceMode = 'compact'; // 'compact' (default: crisp tags, no thought wall) | 'full' (all expanded + live thoughts)
   let lastHistoryKey = '';
   const traceOpenOverrides = new Map(); // key `${agentId}:${seq}` -> boolean
+  // `FIX-52`: transcript ya renderizado (render incremental): nodo por entry
+  // + su firma; solo se toca el prefijo divergente, la selección de texto
+  // sobrevive a los ticks de estado.
+  let renderedEntries = { agentId: null, goal: null, mode: null, frozen: false, cursor: null, items: [] };
 
   const historyContainer = document.createElement('div');
   historyContainer.className = 'messages-history';
@@ -1633,6 +1637,68 @@
     };
   }
 
+  // `FIX-52`: firma de una entry del transcript (kind/seq/tick + contenido
+  // completo: detecta edición in-place aunque conserve la longitud).
+  function entrySig(entry, i) {
+    const kind = entry.kind || 'trace';
+    const text = entry.text || '';
+    const seq = entry.seq != null ? entry.seq : i;
+    const tick = entry.tick != null ? entry.tick : 0;
+    return `${kind}|${seq}|${tick}|${text}`;
+  }
+
+  function buildEntryNode(focused, entry, i, canEditMem) {
+    const kind = entry.kind || 'trace';
+    const text = entry.text || '';
+    const seq = entry.seq != null ? entry.seq : i;
+    const tick = entry.tick != null ? entry.tick : 0;
+
+    let card;
+    if (kind === 'user') {
+      card = buildMessageCard('user', 'You', text, false);
+    } else if (kind === 'say' || kind === 'result') {
+      card = buildMessageCard('assistant', 'openOnyx', text, false);
+    } else if (kind === 'system') {
+      card = buildSystemCard(text, tick);
+    } else {
+      card = buildToolCard(focused.id, seq, kind, text, tick);
+    }
+
+    // `SDD-07` Fase 4A: memorias del root con `seq >= 0` exponen
+    // ✎/× solo bajo TIME FROZEN (sellado vía `/graph edit-mem|drop-mem`).
+    if (canEditMem && Number(seq) >= 0) {
+      card = attachMemActions(card, Number(seq), text);
+    }
+    return card;
+  }
+
+  function buildWelcomeCard() {
+    const card = document.createElement('div');
+    card.className = 'welcome-card';
+    const logo = document.createElement('img');
+    logo.className = 'welcome-logo';
+    logo.src = '/logo.jpg';
+    logo.alt = 'openOnyx';
+    logo.width = 68;
+    logo.height = 68;
+    const h2 = document.createElement('h2');
+    h2.textContent = 'openOnyx Ready';
+    const p = document.createElement('p');
+    p.textContent = 'Deterministic coding agent with transparent execution trace, Scent impact analysis, Sprout orchestration, and Session Vault snapshots.';
+    const prompts = document.createElement('div');
+    prompts.className = 'welcome-prompts';
+    for (const sample of ['Summarize this repository architecture', '/services', '/mode plan']) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip-btn';
+      b.textContent = sample;
+      b.addEventListener('click', () => sendCommand(sample).catch(() => {}));
+      prompts.append(b);
+    }
+    card.append(logo, h2, p, prompts);
+    return card;
+  }
+
   function renderMessages(focused, streamPreview, currentTick) {
     const memory = (focused && Array.isArray(focused.memory)) ? focused.memory : [];
     const lastEntry = memory.length > 0 ? memory[memory.length - 1] : null;
@@ -1652,62 +1718,63 @@
 
     if (historyKey !== lastHistoryKey) {
       lastHistoryKey = historyKey;
-      historyContainer.replaceChildren();
 
-      if (!focused || (!memory.length && !focused.goal)) {
-        const card = document.createElement('div');
-        card.className = 'welcome-card';
-        const logo = document.createElement('img');
-        logo.className = 'welcome-logo';
-        logo.src = '/logo.jpg';
-        logo.alt = 'openOnyx';
-        logo.width = 68;
-        logo.height = 68;
-        const h2 = document.createElement('h2');
-        h2.textContent = 'openOnyx Ready';
-        const p = document.createElement('p');
-        p.textContent = 'Deterministic coding agent with transparent execution trace, Scent impact analysis, Sprout orchestration, and Session Vault snapshots.';
-        const prompts = document.createElement('div');
-        prompts.className = 'welcome-prompts';
-        for (const sample of ['Summarize this repository architecture', '/services', '/mode plan']) {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'chip-btn';
-          b.textContent = sample;
-          b.addEventListener('click', () => sendCommand(sample).catch(() => {}));
-          prompts.append(b);
+      const empty = !focused || (memory.length === 0 && !focused.goal);
+      const sameContext =
+        !empty &&
+        renderedEntries.agentId === focused.id &&
+        renderedEntries.goal === (focused.goal || '') &&
+        renderedEntries.mode === traceMode &&
+        renderedEntries.frozen === canEditMem &&
+        renderedEntries.cursor === (td ? td.cursor_tick : 0);
+
+      if (!sameContext) {
+        // Cambio de contexto (agente, goal, modo de trace, freeze, scrub de
+        // tick, estado vacío): rebuild completo.
+        historyContainer.replaceChildren();
+        renderedEntries = {
+          agentId: empty ? null : focused.id,
+          goal: empty ? null : focused.goal || '',
+          mode: traceMode,
+          frozen: canEditMem,
+          cursor: td ? td.cursor_tick : 0,
+          items: [],
+        };
+        if (empty) {
+          historyContainer.append(buildWelcomeCard());
+        } else {
+          if (focused.goal) {
+            historyContainer.append(buildMessageCard('user', 'You', focused.goal, false));
+          }
+          for (let i = 0; i < memory.length; i++) {
+            const node = buildEntryNode(focused, memory[i], i, canEditMem);
+            historyContainer.append(node);
+            renderedEntries.items.push({ sig: entrySig(memory[i], i), node });
+          }
         }
-        card.append(logo, h2, p, prompts);
-        historyContainer.append(card);
       } else {
-        if (focused.goal) {
-          historyContainer.append(buildMessageCard('user', 'You', focused.goal, false));
+        // `FIX-52`: mismo contexto → diff incremental: solo se reconstruye
+        // desde la primera entrada divergente; el prefijo intacto conserva la
+        // selección de texto del usuario.
+        const items = renderedEntries.items;
+        const n = memory.length;
+        let prefix = 0;
+        const minLen = Math.min(n, items.length);
+        while (prefix < minLen && items[prefix].sig === entrySig(memory[prefix], prefix)) {
+          prefix += 1;
         }
-
-        for (let i = 0; i < memory.length; i++) {
-          const entry = memory[i];
-          const kind = entry.kind || 'trace';
-          const text = entry.text || '';
-          const seq = entry.seq != null ? entry.seq : i;
-          const tick = entry.tick != null ? entry.tick : 0;
-
-          let card;
-          if (kind === 'user') {
-            card = buildMessageCard('user', 'You', text, false);
-          } else if (kind === 'say' || kind === 'result') {
-            card = buildMessageCard('assistant', 'openOnyx', text, false);
-          } else if (kind === 'system') {
-            card = buildSystemCard(text, tick);
-          } else {
-            card = buildToolCard(focused.id, seq, kind, text, tick);
+        if (prefix === n && prefix === items.length) {
+          // Sin cambios en las entries (la key cambió por otro motivo): 0 DOM.
+        } else {
+          for (let i = items.length - 1; i >= prefix; i--) {
+            items[i].node.remove();
           }
-
-          // `SDD-07` Fase 4A: memarias del root con `seq >= 0` exponen
-          // ✎/× solo bajo TIME FROZEN (sellado vía `/graph edit-mem|drop-mem`).
-          if (canEditMem && Number(seq) >= 0) {
-            card = attachMemActions(card, Number(seq), text);
+          items.length = prefix;
+          for (let i = prefix; i < n; i++) {
+            const node = buildEntryNode(focused, memory[i], i, canEditMem);
+            historyContainer.append(node);
+            items.push({ sig: entrySig(memory[i], i), node });
           }
-          historyContainer.append(card);
         }
       }
     }

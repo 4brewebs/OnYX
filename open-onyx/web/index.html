@@ -153,7 +153,9 @@
           </div>
         </div>
 
-        <div id="messages" class="messages" aria-live="polite" aria-relevant="additions"></div>
+        <!-- FIX-52: fuera de la live region: el transcript se renderiza
+             incrementalmente y los anuncios puntuales van a #sr-status. -->
+        <div id="messages" class="messages"></div>
 
         <section id="approval-dock" class="approval-dock hidden" aria-label="Pending approval">
           <div class="approval-card">
