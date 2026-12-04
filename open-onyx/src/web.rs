@@ -1056,8 +1056,25 @@ impl WebHub {
             .state
             .lock()
             .map_err(|_| "web hub lock poisoned".to_string())?;
+        // `FIX-21`: validar el id contra el snapshot actual del hub: si no
+        // existe, no hay efecto real y el endpoint responde 404 (antes
+        // `{"ok":true}` con cualquier entero).
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&guard.snapshot_json).unwrap_or(serde_json::Value::Null);
+        let exists = snapshot
+            .get("agents")
+            .and_then(|a| a.as_array())
+            .is_some_and(|agents| {
+                agents
+                    .iter()
+                    .any(|a| a.get("id").and_then(|i| i.as_u64()) == Some(agent_id))
+            });
+        if !exists {
+            return Err(format!("unknown agent_id {agent_id}"));
+        }
         guard.focused_agent_id = Some(agent_id);
         guard.state_dirty = true;
+        drop(guard);
         self.input_cv.notify_all();
         Ok(())
     }
@@ -2338,12 +2355,16 @@ fn dispatch_http_request<W: Write>(
         return Ok(None);
     }
 
-    // Assets estáticos PWA (sin datos sensibles de sesión)
-    if req.method == "GET" {
+    // Assets estáticos PWA (sin datos sensibles de sesión).
+    // `FIX-13`: `HEAD` responde como `GET` con cuerpo vacío (mismas cabeceras y
+    // `Content-Length` real, RFC 9110 §15.4.12), sin autenticar.
+    if req.method == "GET" || req.method == "HEAD" {
+        let is_head = req.method == "HEAD";
         match req.path.as_str() {
             "/" | "/index.html" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "text/html; charset=utf-8",
@@ -2353,8 +2374,9 @@ fn dispatch_http_request<W: Write>(
                 return Ok(None);
             }
             "/styles.css" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "text/css; charset=utf-8",
@@ -2364,8 +2386,9 @@ fn dispatch_http_request<W: Write>(
                 return Ok(None);
             }
             "/app.js" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "application/javascript; charset=utf-8",
@@ -2376,8 +2399,9 @@ fn dispatch_http_request<W: Write>(
             }
             // SDD-12 Fase 3: visor Glass-Box aislado (misma CSP estricta de `/`).
             "/graph" | "/graph.html" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "text/html; charset=utf-8",
@@ -2387,8 +2411,9 @@ fn dispatch_http_request<W: Write>(
                 return Ok(None);
             }
             "/graph.js" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "application/javascript; charset=utf-8",
@@ -2398,8 +2423,9 @@ fn dispatch_http_request<W: Write>(
                 return Ok(None);
             }
             "/graph.css" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "text/css; charset=utf-8",
@@ -2409,8 +2435,9 @@ fn dispatch_http_request<W: Write>(
                 return Ok(None);
             }
             "/manifest.webmanifest" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "application/manifest+json; charset=utf-8",
@@ -2420,8 +2447,9 @@ fn dispatch_http_request<W: Write>(
                 return Ok(None);
             }
             "/icon.svg" => {
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "image/svg+xml; charset=utf-8",
@@ -2431,22 +2459,40 @@ fn dispatch_http_request<W: Write>(
                 return Ok(None);
             }
             "/logo.jpg" => {
-                write_http_response(out, 200, "OK", "image/jpeg", ASSET_LOGO_JPG, &base_extra)?;
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    200,
+                    "OK",
+                    "image/jpeg",
+                    ASSET_LOGO_JPG,
+                    &base_extra,
+                )?;
                 return Ok(None);
             }
             "/favicon.ico" => {
-                write_http_response(out, 204, "No Content", "image/x-icon", b"", &base_extra)?;
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    204,
+                    "No Content",
+                    "image/x-icon",
+                    b"",
+                    &base_extra,
+                )?;
                 return Ok(None);
             }
             "/api/v1/health" => {
+                // `FIX-19`: la ruta pública NO expone la versión del paquete
+                // (fingerprinting en VPS): solo `status` para el liveness check.
                 let body = serde_json::json!({
                     "status": "ok",
-                    "version": env!("CARGO_PKG_VERSION"),
                     "auth_required": true,
                 })
                 .to_string();
-                write_http_response(
+                write_public_asset_response(
                     out,
+                    is_head,
                     200,
                     "OK",
                     "application/json; charset=utf-8",
@@ -2457,6 +2503,24 @@ fn dispatch_http_request<W: Write>(
             }
             _ => {}
         }
+    }
+
+    // `FIX-13`: método no permitido en una ruta pública conocida → 405 + `Allow`
+    // (antes caía en 404 o en la guarda CSRF sin explicación).
+    if !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+        && is_public_route(req.path.as_str())
+    {
+        let mut extra = vec![("Allow", "GET, HEAD, OPTIONS".to_string())];
+        extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+        write_http_response(
+            out,
+            405,
+            "Method Not Allowed",
+            "text/plain; charset=utf-8",
+            b"",
+            &extra,
+        )?;
+        return Ok(None);
     }
 
     // Guardas CSRF/auth de los `POST` mutantes (antes de auth per modern-web-guidance `security`):
@@ -2832,15 +2896,18 @@ fn dispatch_http_request<W: Write>(
                     return Ok(None);
                 }
             };
-            let _ = hub.set_focused_agent(parsed.agent_id);
-            write_http_response(
-                out,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                br#"{"ok":true}"#,
-                &base_extra,
-            )?;
+            // `FIX-21`: `ok: true` solo con efecto real; id inexistente → 404.
+            match hub.set_focused_agent(parsed.agent_id) {
+                Ok(()) => write_http_response(
+                    out,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":true}"#,
+                    &base_extra,
+                )?,
+                Err(msg) => write_json_error(out, 404, "Not Found", &msg, &base_extra)?,
+            }
             Ok(None)
         }
         ("POST", "/api/v1/queue/clear") => {
@@ -2862,6 +2929,34 @@ fn dispatch_http_request<W: Write>(
     }
 }
 
+/// `FIX-15`: ¿sigue vivo el cliente SSE? Un `peek` no bloqueante devuelve
+/// 0 bytes si el peer cerró (FIN) sin esperar a que fallara una escritura:
+/// el cupo se libera en el mismo bucle (≤ ~500 ms) en vez de hasta 15 s.
+/// Ante error de socket se decide por «muerto»; si no se puede ni poner en
+/// no-bloqueante (o el peek no se soporta), se asume «vivo» y decide la
+/// siguiente escritura como antes.
+fn client_still_alive(stream: &mut TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut buf = [0u8; 1];
+    let res = stream.peek(&mut buf);
+    let _ = stream.set_nonblocking(false);
+    match res {
+        Ok(0) => false, // FIN: el cliente cerró.
+        Ok(_) => true,  // Datos en el buffer (cliente bien comportado: no envía nada).
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            true // No hay datos pendientes: normal en un cliente SSE.
+        }
+        Err(_) => false, // RST / error de red.
+    }
+}
+
 fn handle_sse_stream(
     mut stream: TcpStream,
     hub: Arc<WebHub>,
@@ -2870,12 +2965,16 @@ fn handle_sse_stream(
     let active = hub.sse_clients.fetch_add(1, Ordering::AcqRel);
     if active >= MAX_SSE_CLIENTS {
         hub.sse_clients.fetch_sub(1, Ordering::AcqRel);
+        // `FIX-15`: señal de reintento usable para el cliente (reconexión /
+        // polling) en vez de un 503 opaco.
+        let mut extra = extra.to_vec();
+        extra.push(("Retry-After", "5".to_string()));
         return write_json_error(
             &mut stream,
             503,
             "Service Unavailable",
             "too many concurrent SSE subscribers",
-            extra,
+            &extra,
         );
     }
     struct SseGuard(Arc<WebHub>);
@@ -2890,18 +2989,17 @@ fn handle_sse_stream(
     // FIX-66: `X-Accel-Buffering: no` solo en el stream (no en `write_http_response`
     // genérico): nginx/Caddy con ese header no bufferizan el SSE (el «Live»
     // avanzaba a rachas si el proxy bufferizaba).
+    // `FIX-20`: mismo bloque de cabeceras de endurecimiento que
+    // `write_http_response` (CSP, COOP, Permissions-Policy, …); solo quedan
+    // aquí las específicas de SSE (keep-alive, `X-Accel-Buffering`, no-cache).
     let mut head = String::from(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/event-stream; charset=utf-8\r\n\
          Cache-Control: no-cache, no-store\r\n\
          Connection: keep-alive\r\n\
-         X-Accel-Buffering: no\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\n\
-         Referrer-Policy: strict-origin-when-cross-origin\r\n\
-         Cross-Origin-Resource-Policy: same-origin\r\n\
-         Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin\r\n",
+         X-Accel-Buffering: no\r\n",
     );
+    head.push_str(&hardening_headers());
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -2916,6 +3014,12 @@ fn handle_sse_stream(
     // `SDD-04` 4C-audit: `Acquire` emparejado con el `Release` del watcher
     // de apago (`spawn_shutdown_watcher`).
     while !hub.quit.load(Ordering::Acquire) {
+        // `FIX-15`: cliente muerto (FIN ya recibido) libera su cupo de forma
+        // inmediata (peek no bloqueante) en vez de esperar a que falle una
+        // escritura (antes, hasta 15 s sin eventos).
+        if !client_still_alive(&mut stream) {
+            break;
+        }
         let (state_payload, stream_payload) = {
             let Ok(mut guard) = hub.state.lock() else {
                 break;
@@ -2957,12 +3061,14 @@ fn handle_sse_stream(
                 break;
             }
             last_ping = Instant::now();
-        } else if last_ping.elapsed() >= Duration::from_secs(15) {
+        } else if last_ping.elapsed() >= Duration::from_secs(5) {
             // FIX-67: el keep-alive era un comentario SSE (`: ping`), invisible a
             // JavaScript: el cliente no podía distinguir «sigo vivo» de «el proxy
             // me tiene colgado». Ahora es un evento NOMBREADO (`event: ping`)
             // que un watchdog con `addEventListener('ping', …)` puede ver; el
             // comentario se mantiene por compatibilidad con intermediarios.
+            // `FIX-15`: intervalo 5 s (antes 15) como backstop para medios
+            // muertos sin FIN (half-close): el cupo se libera en ≤ ~5 s.
             if stream.write_all(sse_keepalive_frame().as_bytes()).is_err()
                 || stream.flush().is_err()
             {
@@ -2998,28 +3104,30 @@ fn handle_graph_sse(
     let guard = match GraphSubscriberGuard::try_acquire(&hub) {
         Some(g) => g,
         None => {
+            // `FIX-15`: misma señal de reintento usable que el 503 del chat SSE.
+            let mut extra = extra.to_vec();
+            extra.push(("Retry-After", "5".to_string()));
             return write_json_error(
                 &mut stream,
                 429,
                 "Too Many Requests",
                 "graph viewer limit reached (4 concurrent subscribers)",
-                extra,
+                &extra,
             );
         }
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    // `FIX-20`: mismo bloque de cabeceras de endurecimiento que
+    // `write_http_response` (CSP, COOP, Permissions-Policy, …); solo quedan
+    // aquí las específicas de SSE (keep-alive, `X-Accel-Buffering`, no-cache).
     let mut head = String::from(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/event-stream; charset=utf-8\r\n\
          Cache-Control: no-cache, no-store\r\n\
          Connection: keep-alive\r\n\
-         X-Accel-Buffering: no\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\n\
-         Referrer-Policy: strict-origin-when-cross-origin\r\n\
-         Cross-Origin-Resource-Policy: same-origin\r\n\
-         Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin\r\n",
+         X-Accel-Buffering: no\r\n",
     );
+    head.push_str(&hardening_headers());
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -3742,30 +3850,41 @@ fn write_json_error<W: Write>(
     )
 }
 
-fn write_http_response<W: Write>(
-    stream: &mut W,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    body: &[u8],
-    extra: &[(&str, String)],
-) -> io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         Cache-Control: no-store\r\n\
-         Content-Security-Policy: {CSP_HEADER}\r\n\
+/// `FIX-20`: cabeceras de endurecimiento compartidas entre las respuestas HTTP
+/// normales y el handshake de los streams SSE (una sola fuente: antes el SSE no
+/// llevaba CSP/COOP/Permissions-Policy).
+fn hardening_headers() -> String {
+    format!(
+        "Content-Security-Policy: {CSP_HEADER}\r\n\
          X-Frame-Options: DENY\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: strict-origin-when-cross-origin\r\n\
          Permissions-Policy: camera=(), geolocation=(), microphone=(), focus-without-user-activation=()\r\n\
          Cross-Origin-Opener-Policy: same-origin-allow-popups\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
-         Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin\r\n",
-        body.len()
+         Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site, Origin\r\n"
+    )
+}
+
+/// Núcleo de la respuesta: `content_length` puede diferir del `body` enviado
+/// (`FIX-13`: `HEAD` envía el `Content-Length` real de `GET` con cuerpo vacío).
+fn write_http_response_inner<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    content_length: usize,
+    body: &[u8],
+    extra: &[(&str, String)],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {content_length}\r\n\
+         Connection: close\r\n\
+         Cache-Control: no-store\r\n",
     );
+    head.push_str(&hardening_headers());
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -3775,6 +3894,67 @@ fn write_http_response<W: Write>(
         stream.write_all(body)?;
     }
     stream.flush()
+}
+
+fn write_http_response<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    extra: &[(&str, String)],
+) -> io::Result<()> {
+    write_http_response_inner(
+        stream,
+        status,
+        reason,
+        content_type,
+        body.len(),
+        body,
+        extra,
+    )
+}
+
+/// `FIX-13`: respuesta de una ruta pública. En `HEAD` las mismas cabeceras que
+/// `GET` (incluido el `Content-Length` real del cuerpo) pero sin cuerpo.
+fn write_public_asset_response<W: Write>(
+    out: &mut W,
+    is_head: bool,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    extra: &[(&str, String)],
+) -> io::Result<()> {
+    write_http_response_inner(
+        out,
+        status,
+        reason,
+        content_type,
+        body.len(),
+        if is_head { &b""[..] } else { body },
+        extra,
+    )
+}
+
+/// `FIX-13`: rutas públicas (sin autenticación): assets estáticos PWA +
+/// `/api/v1/health`.
+fn is_public_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html"
+            | "/styles.css"
+            | "/app.js"
+            | "/graph"
+            | "/graph.html"
+            | "/graph.js"
+            | "/graph.css"
+            | "/manifest.webmanifest"
+            | "/icon.svg"
+            | "/logo.jpg"
+            | "/favicon.ico"
+            | "/api/v1/health"
+    )
 }
 
 #[cfg(test)]
@@ -5634,5 +5814,126 @@ mod tests {
         assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
         assert!(ok.contains("\"agent.name\":\"reconciled\""), "{ok}");
         drop(guard);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Fixes 0.2 G3: FIX-13 (HEAD + 405), FIX-19 (health sin versión) y
+    // FIX-21 (focus valida el id). FIX-20 y FIX-15 necesitan socket real
+    // (`tests/web_serve_remote_attacker.rs`).
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    fn split_head_body(resp: &str) -> (&str, &str) {
+        let pos = resp
+            .find("\r\n\r\n")
+            .unwrap_or_else(|| panic!("sin separador de cabeceras: {resp}"));
+        (&resp[..pos], &resp[pos + 4..])
+    }
+
+    /// `FIX-13`: `HEAD` en rutas públicas responde como `GET` (mismas
+    /// cabeceras, incluido el `Content-Length` real) con cuerpo vacío y sin
+    /// autenticar.
+    #[test]
+    fn fix13_head_on_public_routes_answers_like_get_without_body() {
+        let hub = unit_hub();
+
+        let (root, sse) = in_memory_exchange(&hub, "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(!sse);
+        assert!(root.starts_with("HTTP/1.1 200 OK"), "{root}");
+        let (head, body) = split_head_body(&root);
+        assert_eq!(body.len(), 0, "HEAD no lleva cuerpo");
+        assert!(
+            head.contains(&format!("Content-Length: {}", ASSET_INDEX_HTML.len())),
+            "el Content-Length debe ser el real de GET: {head}"
+        );
+        assert!(head.contains("Content-Security-Policy:"), "{head}");
+
+        let (health, _) = in_memory_exchange(
+            &hub,
+            "HEAD /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+        let (hhead, hbody) = split_head_body(&health);
+        assert_eq!(hbody.len(), 0, "HEAD de /health no lleva cuerpo");
+        assert!(hhead.contains("Content-Type: application/json"), "{hhead}");
+    }
+
+    /// `FIX-13`: método no permitido en una ruta pública conocida → 405 +
+    /// `Allow` (antes caía en 404 o en la guarda CSRF).
+    #[test]
+    fn fix13_disallowed_method_on_public_route_is_405_with_allow() {
+        let hub = unit_hub();
+        for method in ["DELETE", "PUT", "PATCH"] {
+            let (r, _) = in_memory_exchange(
+                &hub,
+                &format!("{method} / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            );
+            assert!(
+                r.starts_with("HTTP/1.1 405 Method Not Allowed"),
+                "{method}: {r}"
+            );
+            assert!(r.contains("Allow: GET, HEAD, OPTIONS"), "{method}: {r}");
+        }
+        // `POST` en una ruta pública es 405, no 404 (ni 401 de la gate de auth).
+        let (r, _) = in_memory_exchange(
+            &hub,
+            "POST /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(r.starts_with("HTTP/1.1 405"), "{r}");
+        // Ruta desconocida con auth sigue siendo 404 (la gate de auth solo
+        // cubre `/api/v1/*` existentes y las rutas públicas se resuelven antes).
+        let (r, _) = in_memory_exchange(
+            &hub,
+            "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-api-key-1234567890\r\n\r\n",
+        );
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+    }
+
+    /// `FIX-19`: `/api/v1/health` público no expone la versión del paquete
+    /// (fingerprinting en VPS); el liveness sigue con `status: ok`.
+    #[test]
+    fn fix19_public_health_does_not_expose_the_package_version() {
+        let hub = unit_hub();
+        let (r, _) = in_memory_exchange(
+            &hub,
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        let (_, body) = split_head_body(&r);
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["status"], "ok", "{body}");
+        assert!(
+            v.get("version").is_none(),
+            "la versión no debe ser pública: {body}"
+        );
+    }
+
+    /// `FIX-21`: `POST /api/v1/focus` valida el `agent_id` contra el snapshot
+    /// del hub: id inexistente → 404 (antes `{"ok":true}` con cualquier
+    /// entero); id real → `ok: true`.
+    #[test]
+    fn fix21_focus_validates_agent_id_against_the_snapshot() {
+        let hub = unit_hub();
+        {
+            let mut guard = hub.state.lock().unwrap();
+            guard.snapshot_json =
+                r#"{"schema":"onyx.web.state.v1","agents":[{"id":7,"name":"root","is_root":true}]}"#
+                    .to_string();
+        }
+        let post = |agent_id: u64| {
+            let body = format!(r#"{{"agent_id":{agent_id}}}"#);
+            in_memory_exchange(
+                &hub,
+                &format!(
+                    "POST /api/v1/focus HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-api-key-1234567890\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .0
+        };
+        let unknown = post(999);
+        assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+        let known = post(7);
+        assert!(known.starts_with("HTTP/1.1 200 OK"), "{known}");
+        assert!(known.contains(r#"{"ok":true}"#), "{known}");
     }
 }

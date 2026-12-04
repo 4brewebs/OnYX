@@ -641,6 +641,104 @@ fn authenticated_file_listing_hides_control_plane_and_secret_names() {
     });
 }
 
+// ------------------------------------- 8c. SSE: endurecimiento y cupos (FIX-20, FIX-15)
+
+/// Lee las cabeceras de la respuesta (hasta `\r\n\r\n`); los timeouts de
+/// lectura ya los pone [`connect_raw`]. Puede arrastrar el inicio del body
+/// (SSE emite el primer frame de inmediato): las aserciones miran el prefijo.
+fn read_response_head(stream: &mut TcpStream) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let mut chunk = [0u8; 1024];
+        let n = match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => n,
+            _ => break,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Abre una suscripción SSE autenticada y devuelve `(stream, cabeceras)`.
+/// El stream queda ABIERTO: está ocupando su cupo.
+fn raw_sse(srv: &ServeGuard) -> (TcpStream, String) {
+    let mut s = connect_raw(srv);
+    s.write_all(
+        format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {VPS_KEY}\r\n\r\n",
+            srv.addr
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let head = read_response_head(&mut s);
+    (s, head)
+}
+
+fn open_sse(srv: &ServeGuard) -> (TcpStream, String) {
+    let (s, head) = raw_sse(srv);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    (s, head)
+}
+
+/// `FIX-20`: el handshake de `/api/v1/events` lleva el mismo bloque de
+/// cabeceras de endurecimiento que las respuestas normales (CSP, COOP,
+/// Permissions-Policy, …); antes solo llevaba nosniff/DENY/Referrer.
+#[test]
+fn sse_handshake_carries_the_hardening_headers() {
+    hard_timeout(Duration::from_secs(60), || {
+        let srv = vps("vps_sse_csp");
+        let (_, head) = open_sse(&srv);
+        assert!(head.contains("Content-Security-Policy:"), "sin CSP: {head}");
+        assert!(
+            head.contains("Cross-Origin-Opener-Policy:"),
+            "sin COOP: {head}"
+        );
+        assert!(
+            head.contains("Permissions-Policy:"),
+            "sin Permissions-Policy: {head}"
+        );
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert!(head.contains("X-Frame-Options: DENY"), "{head}");
+    });
+}
+
+/// `FIX-15` (repro de `sse.log`: 29×200 + 5×503 por clientes ya cerrados):
+/// - el 503 de cupo lleno incluye `Retry-After` (señal de reintento usable);
+/// - un cliente SSE muerto libera su cupo en poco tiempo (antes, hasta 15 s:
+///   solo lo detectaba la próxima escritura), y con el cupo liberado las
+///   32 suscripciones nuevas son 200.
+#[test]
+fn dead_sse_clients_release_their_slot_and_503_has_retry_after() {
+    hard_timeout(Duration::from_secs(120), || {
+        let srv = vps("vps_sse_slots");
+        // Dejar asentar los eventos de estado del arranque para que el hub
+        // esté en silencio (sin escrituras que enmascaren la detección).
+        std::thread::sleep(Duration::from_secs(2));
+
+        // Llenar el cupo (MAX_SSE_CLIENTS = 32 en `web.rs`).
+        let first: Vec<TcpStream> = (0..32).map(|_| open_sse(&srv).0).collect();
+
+        // La 33.ª → 503 CON `Retry-After` (antes: 503 opaco).
+        let (s33, head33) = raw_sse(&srv);
+        assert!(head33.starts_with("HTTP/1.1 503"), "{head33}");
+        assert!(head33.contains("Retry-After:"), "sin Retry-After: {head33}");
+        drop(s33);
+
+        // Matar las 32: los cupos deben liberarse en ≤ unos segundos.
+        drop(first);
+        std::thread::sleep(Duration::from_secs(2));
+
+        // Si los cupos hubieran quedado retenidos (comportamiento antiguo,
+        // hasta 15 s sin eventos), algunas de estas serían 503.
+        let second: Vec<TcpStream> = (0..32).map(|_| open_sse(&srv).0).collect();
+        drop(second);
+    });
+}
+
 // ----------------------------------------------------------------------- 9. CSRF
 
 #[test]
