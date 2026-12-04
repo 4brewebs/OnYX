@@ -18,6 +18,14 @@
 //! tras `--resume` o hot-swap de proveedor) se omite el parámetro `thinking`
 //! (fallback seguro, sin 400).
 //!
+//! `ISSUE-40`: si la API rechaza con `400` una petición que llevaba el
+//! parámetro `thinking` (p. ej., un modelo que no soporta el formato
+//! `{"type":"enabled","budget_tokens":N}`), el adaptador reintenta **una única
+//! vez** sin ese parámetro (degradado: sin extended thinking, `max_tokens` al
+//! valor por defecto). Si el reintento también falla, se devuelve el error
+//! original: su mensaje incluye el JSON crudo de la API, que indica el
+//! formato que el modelo espera.
+//!
 //! Nota de ids: la API Anthropic exige que cada `tool_result.tool_use_id` coincida
 //! con el `tool_use.id` de la respuesta asistente **previa en la misma historia**.
 //! Como el harness asigna ids propios (`call_N`), ambos campos se proyectan desde
@@ -870,6 +878,25 @@ struct AnthropicHttpError {
     retryable: bool,
     /// Delay mínimo sugerido por el servidor (`Retry-After`, segundos).
     retry_after_ms: Option<u64>,
+    /// Estado HTTP del fallo (`0` en fallos de transporte). `ISSUE-40`.
+    status: u16,
+    /// Cuerpo de error crudo de la API (vacío en fallos de transporte).
+    /// `ISSUE-40`.
+    error_body: String,
+}
+
+impl AnthropicHttpError {
+    /// `ISSUE-40`: si el fallo es un `400` cuya respuesta menciona
+    /// `thinking` (un modelo rechazando el formato/presupuesto enviado) y la
+    /// petición llevaba ese parámetro, devuelve el body de reintento sin
+    /// `thinking`. En cualquier otro caso, `None` (el error se expone tal
+    /// cual).
+    fn thinking_fallback_body(&self, sent_body: &JsonValue) -> Option<JsonValue> {
+        if self.status != 400 || !self.error_body.to_ascii_lowercase().contains("thinking") {
+            return None;
+        }
+        strip_thinking_from_body(sent_body)
+    }
 }
 
 fn parse_retry_after_ms(header: Option<&str>) -> Option<u64> {
@@ -878,7 +905,25 @@ fn parse_retry_after_ms(header: Option<&str>) -> Option<u64> {
         .map(|secs| secs.saturating_mul(1000))
 }
 
-fn post_anthropic_json(
+/// `ISSUE-40`: copia del body sin el parámetro `thinking` ni su presupuesto
+/// (la API solo exige `max_tokens > budget_tokens` cuando `thinking` se
+/// envía, así que `max_tokens` vuelve al valor por defecto). `None` si el
+/// body no llevaba `thinking`.
+pub(crate) fn strip_thinking_from_body(body: &JsonValue) -> Option<JsonValue> {
+    let mut stripped = body.clone();
+    let obj = stripped.as_object_mut()?;
+    if obj.remove("thinking").is_some() {
+        obj.insert(
+            "max_tokens".to_string(),
+            json!(DEFAULT_ANTHROPIC_MAX_TOKENS),
+        );
+        Some(stripped)
+    } else {
+        None
+    }
+}
+
+fn post_anthropic_json_once(
     url: &str,
     api_key: &str,
     body: &JsonValue,
@@ -886,7 +931,7 @@ fn post_anthropic_json(
     agent: ConceptId,
     request: u64,
     timeouts: LlmTimeouts,
-) -> Result<ureq::Response, AnthropicHttpError> {
+) -> Result<ureq::Response, Box<AnthropicHttpError>> {
     // `FIX-02`: timeouts explícitos por petición (connect corto + read por
     // chunk SSE). Sin `timeout_read`, un proveedor mudo bloquea el read
     // eternamente (ureq por defecto: "requests may block forever on reads").
@@ -908,13 +953,15 @@ fn post_anthropic_json(
             let retry_after_ms = parse_retry_after_ms(r.header("retry-after"));
             let err_body = r.into_string().unwrap_or_default();
             let retryable = matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 529);
-            Err(AnthropicHttpError {
+            Err(Box::new(AnthropicHttpError {
                 reply: Reply::fail(agent, request, format!("anthropic HTTP {code}: {err_body}")),
                 retryable,
                 retry_after_ms,
-            })
+                status: code,
+                error_body: err_body,
+            }))
         }
-        Err(ureq::Error::Transport(t)) => Err(AnthropicHttpError {
+        Err(ureq::Error::Transport(t)) => Err(Box::new(AnthropicHttpError {
             reply: Reply::fail(
                 agent,
                 request,
@@ -929,7 +976,39 @@ fn post_anthropic_json(
             // siguen siéndolo.
             retryable: !is_transport_read_timeout(&t),
             retry_after_ms: None,
-        }),
+            status: 0,
+            error_body: String::new(),
+        })),
+    }
+}
+
+/// `ISSUE-40`: envoltorio transparente de [`post_anthropic_json_once`]: si la
+/// API rechaza con `400` una petición que llevaba el parámetro `thinking`, se
+/// reintenta **una única vez** sin el parámetro (degradado: sin extended
+/// thinking). Si el reintento también falla, se devuelve el error **original**
+/// — su mensaje incluye el JSON crudo de la API, que indica el formato que el
+/// modelo espera.
+fn post_anthropic_json(
+    url: &str,
+    api_key: &str,
+    body: &JsonValue,
+    stream: bool,
+    agent: ConceptId,
+    request: u64,
+    timeouts: LlmTimeouts,
+) -> Result<ureq::Response, Box<AnthropicHttpError>> {
+    match post_anthropic_json_once(url, api_key, body, stream, agent, request, timeouts) {
+        Ok(r) => Ok(r),
+        Err(err) => {
+            if let Some(fallback) = err.thinking_fallback_body(body) {
+                if let Ok(r) = post_anthropic_json_once(
+                    url, api_key, &fallback, stream, agent, request, timeouts,
+                ) {
+                    return Ok(r);
+                }
+            }
+            Err(err)
+        }
     }
 }
 
@@ -1206,6 +1285,7 @@ impl Responder for AnthropicResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     fn dummy_agent_view(agent_id: u64, request: u64) -> AgentView {
         AgentView {
@@ -1891,5 +1971,304 @@ mod tests {
             anthropic_messages_url("https://localhost:8080/v1/"),
             "https://localhost:8080/v1/messages"
         );
+    }
+
+    /// `ISSUE-40`: quita el parámetro `thinking` y devuelve `max_tokens` al
+    /// defecto; el resto del body queda intacto. `None` sin `thinking`.
+    #[test]
+    fn strip_thinking_from_body_removes_parameter_and_resets_max_tokens() {
+        let body = json!({
+            "model": "m",
+            "max_tokens": 20480,
+            "thinking": {"type": "enabled", "budget_tokens": 16384},
+            "messages": []
+        });
+        let stripped = strip_thinking_from_body(&body).unwrap();
+        assert!(stripped.get("thinking").is_none());
+        assert_eq!(stripped["max_tokens"], DEFAULT_ANTHROPIC_MAX_TOKENS);
+        assert_eq!(stripped["model"], "m");
+        assert!(strip_thinking_from_body(&json!({"model": "m"})).is_none());
+    }
+
+    /// `ISSUE-40`: el candidato a fallback es un `400` cuya respuesta
+    /// menciona `thinking`; ni otro estado ni otro mensaje lo activan, y
+    /// tampoco un body que no enviaba el parámetro.
+    #[test]
+    fn thinking_fallback_body_only_for_400_mentioning_thinking() {
+        let with_thinking = json!({"thinking": {"type": "enabled", "budget_tokens": 2048}});
+        let without_thinking = json!({"model": "m"});
+
+        let err = |status, error_body| AnthropicHttpError {
+            reply: Reply::fail(ConceptId(1), 1, "err".to_string()),
+            retryable: false,
+            retry_after_ms: None,
+            status,
+            error_body,
+        };
+
+        assert!(
+            err(400, "thinking.budget_tokens is not supported".to_string())
+                .thinking_fallback_body(&with_thinking)
+                .is_some()
+        );
+        // Body sin `thinking`: nada que retirar.
+        assert!(
+            err(400, "thinking.budget_tokens is not supported".to_string())
+                .thinking_fallback_body(&without_thinking)
+                .is_none()
+        );
+        // 400 sin mención a `thinking`: no es el caso de ISSUE-40.
+        assert!(
+            err(400, "max_tokens is too small".to_string())
+                .thinking_fallback_body(&with_thinking)
+                .is_none()
+        );
+        // 429 que menciona `thinking`: reintenable genérico, no fallback.
+        assert!(
+            err(429, "thinking budget exceeded, retry later".to_string())
+                .thinking_fallback_body(&with_thinking)
+                .is_none()
+        );
+    }
+
+    /// `ISSUE-40` (e2e): un modelo que rechaza el formato de `thinking` con
+    /// 400 no debe fallar la llamada: el adaptador reintenta una única vez
+    /// **sin** el parámetro y devuelve la respuesta (degradada).
+    #[test]
+    fn execute_anthropic_http_retries_without_thinking_after_400() {
+        use onyx_soul_agents::Verb;
+
+        const MSG_400: &str = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",
+             \"message\":\"thinking.budget_tokens is not supported by this model\"}}";
+        const MSG_200: &str =
+            "{\"id\":\"msg_1\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",
+             \"usage\":{\"input_tokens\":1,\"output_tokens\":2},
+             \"content\":[{\"type\":\"text\",\"text\":\"ok without thinking\"}]}";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut s = stream.unwrap();
+                let body = read_http_request_body(&mut s).unwrap();
+                let (status, payload) = if body.contains("\"thinking\"") {
+                    ("400 Bad Request", MSG_400)
+                } else {
+                    ("200 OK", MSG_200)
+                };
+                write_http_json(&mut s, status, payload);
+                let sender = tx.clone();
+                sender.send(body).unwrap();
+            }
+        });
+
+        let shared = AnthropicSharedState::default();
+        let req = dummy_agent_view(1, 7);
+        let body = build_anthropic_request_body(
+            &req,
+            "claude-opus-5-5",
+            TieredContextConfig::default(),
+            "",
+            false,
+            &[],
+            &HashMap::new(),
+            Some(16384),
+            &[],
+        );
+        let reply = execute_anthropic_http(
+            &url,
+            "test-key",
+            body,
+            ConceptId(1),
+            7,
+            0,
+            &shared,
+            "claude-opus-5-5",
+            true,
+        );
+        // 1ª petición: con `thinking` (presupuesto 16384 de `--effort high`).
+        let first = rx.recv().unwrap();
+        assert!(first.contains("\"thinking\""), "{first}");
+        // 2ª petición: reintento sin `thinking` y `max_tokens` al defecto.
+        let second = rx.recv().unwrap();
+        assert!(!second.contains("\"thinking\""), "{second}");
+        assert!(
+            second.contains(&format!("\"max_tokens\":{DEFAULT_ANTHROPIC_MAX_TOKENS}")),
+            "{second}"
+        );
+        assert!(matches!(reply.verb, Verb::Done), "{reply:?}");
+        assert!(reply.payload.contains("ok without thinking"), "{reply:?}");
+        let _ = server.join();
+    }
+
+    /// `ISSUE-40`: si el reintento sin `thinking` **también** falla, el error
+    /// devuelto es el **original** (con el mensaje crudo de la API que indica
+    /// el formato que el modelo espera) y solo se hacen 2 peticiones.
+    #[test]
+    fn execute_anthropic_http_persistent_thinking_400_surfaces_original_error() {
+        use onyx_soul_agents::Verb;
+
+        const MSG_400: &str = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",
+             \"message\":\"thinking: expected the model-specific format\"}}";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut s = stream.unwrap();
+                let body = read_http_request_body(&mut s).unwrap();
+                write_http_json(&mut s, "400 Bad Request", MSG_400);
+                let sender = tx.clone();
+                sender.send(body).unwrap();
+            }
+        });
+
+        let shared = AnthropicSharedState::default();
+        let req = dummy_agent_view(1, 7);
+        let body = build_anthropic_request_body(
+            &req,
+            "claude-opus-5-5",
+            TieredContextConfig::default(),
+            "",
+            false,
+            &[],
+            &HashMap::new(),
+            Some(16384),
+            &[],
+        );
+        let reply = execute_anthropic_http(
+            &url,
+            "test-key",
+            body,
+            ConceptId(1),
+            7,
+            0,
+            &shared,
+            "claude-opus-5-5",
+            true,
+        );
+        let _first = rx.recv().unwrap();
+        let _second = rx.recv().unwrap();
+        assert!(matches!(reply.verb, Verb::Fail), "{reply:?}");
+        // Error **original** (no el del reintento sin thinking), con el JSON
+        // crudo de la API expuesto.
+        assert!(
+            reply
+                .payload
+                .contains("thinking: expected the model-specific format"),
+            "{reply:?}"
+        );
+        assert!(reply.payload.starts_with("anthropic HTTP 400"), "{reply:?}");
+        let _ = server.join();
+    }
+
+    /// `ISSUE-40`: sin parámetro `thinking` en el body, un 400 que lo mencione
+    /// **no** activa el fallback (no hay nada que retirar): una sola petición
+    /// y el error expuesto tal cual.
+    #[test]
+    fn execute_anthropic_http_no_thinking_in_body_no_fallback() {
+        use onyx_soul_agents::Verb;
+
+        const MSG_400: &str = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",
+             \"message\":\"thinking is required for this model\"}}";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // `take(1)`: el cliente solo hace **una** petición; si el server
+        // esperara una segunda, `server.join()` se bloquearía para siempre.
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let mut s = stream.unwrap();
+                let body = read_http_request_body(&mut s).unwrap();
+                write_http_json(&mut s, "400 Bad Request", MSG_400);
+                let sender = tx.clone();
+                sender.send(body).unwrap();
+            }
+        });
+
+        let shared = AnthropicSharedState::default();
+        let req = dummy_agent_view(1, 7);
+        let body = build_anthropic_request_body(
+            &req,
+            "claude-opus-5-5",
+            TieredContextConfig::default(),
+            "",
+            false,
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        );
+        assert!(body.get("thinking").is_none());
+        let reply = execute_anthropic_http(
+            &url,
+            "test-key",
+            body,
+            ConceptId(1),
+            7,
+            0,
+            &shared,
+            "claude-opus-5-5",
+            true,
+        );
+        let first = rx.recv().unwrap();
+        assert!(!first.contains("\"thinking\""), "{first}");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "no debe haber segunda petición"
+        );
+        assert!(matches!(reply.verb, Verb::Fail), "{reply:?}");
+        assert!(
+            reply
+                .payload
+                .contains("thinking is required for this model"),
+            "{reply:?}"
+        );
+        let _ = server.join();
+    }
+
+    /// Lee una petición HTTP/1.1 local (cabeceras + body según
+    /// `Content-Length`) y devuelve el body.
+    fn read_http_request_body(s: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        let mut raw: Vec<u8> = Vec::new();
+        loop {
+            let n = s.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..p]).to_ascii_lowercase();
+                let content_length = head.lines().find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })?;
+                let need = p + 4 + content_length;
+                while raw.len() < need {
+                    let n = s.read(&mut buf).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                return Some(String::from_utf8_lossy(&raw[p + 4..need]).to_string());
+            }
+        }
+    }
+
+    /// Responde con un JSON fijo y cierra la conexión.
+    fn write_http_json(s: &mut std::net::TcpStream, status: &str, payload: &str) {
+        use std::io::Write;
+        let resp = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.flush();
     }
 }
