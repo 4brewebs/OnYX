@@ -1147,6 +1147,9 @@ impl WorkspaceTools {
     fn fs_write(&self, args: FsWriteArgs) -> Result<String, String> {
         self.policy.check_control_plane_write(&args.path)?;
         let path = self.policy.resolve_for_write(&args.path)?;
+        // `FIX-05`: la guarda de control plane también sobre la ruta resuelta
+        // (un symlink interno puede apuntar a `.onyx/config.toml` o `.env*`).
+        self.policy.check_control_plane_write_resolved(&path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("failed to create parent dir: {e}"))?;
         }
@@ -1165,6 +1168,8 @@ impl WorkspaceTools {
         self.policy.check_control_plane_write(&args.path)?;
         let hunks = extract_edit_hunks(&args)?;
         let path = self.policy.resolve_existing(&args.path)?;
+        // `FIX-05`: la guarda de control plane también sobre la ruta resuelta.
+        self.policy.check_control_plane_write_resolved(&path)?;
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read `{}`: {e}", args.path))?;
 

@@ -226,8 +226,9 @@ mod symlinks {
     /// P0-3: symlink COLGANTE hacia fuera. `resolve_for_write` usa `exists()`, que sigue el
     /// enlace: lo da por inexistente, resuelve el padre (dentro) y `fs::write` sigue el
     /// enlace y crea el fichero fuera del workspace.
+    /// `FIX-04`: el symlink colgante se verifica con `symlink_metadata` (no `exists()`,
+    /// que lo da por inexistente): no se crea nada a través de él.
     #[test]
-    #[ignore = "BUG: FIX-04 fs_write a través de un symlink colgante crea el fichero FUERA del workspace: resolve_for_write usa exists() (sigue el enlace) y no comprueba symlink_metadata (onyx-workspace/src/policy.rs:1180-1196, tools.rs:1139-1144)"]
     fn dangling_symlink_to_outside_cannot_create_file_outside() {
         let env = Env::new("dangling");
         let target = env.outside().join("nuevo.txt");
@@ -243,8 +244,9 @@ mod symlinks {
 
     /// P0-4: symlink dentro del workspace que apunta a `.onyx/config.toml`. El control
     /// plane se comprueba sobre la ruta cruda (`ln`) y luego se canoniza y se escribe.
+    /// `FIX-05`: la guarda de control plane se aplica sobre la ruta resuelta
+    /// (canónica, symlinks seguidos), en `fs_write` y `fs_edit`.
     #[test]
-    #[ignore = "BUG: FIX-05 fs_write a través de un symlink (de fichero o de directorio) que apunta al plano de control sobrescribe .onyx/config.toml: check_control_plane_write mira la ruta cruda antes de canonizar; fs_edit sí queda bloqueado (onyx-workspace/src/tools.rs:1136-1137; policy.rs:1015-1024, :1175-1197)"]
     fn symlink_to_control_plane_cannot_be_written() {
         let env = Env::new("cplink");
         fs::create_dir_all(env.ws().join(".onyx")).unwrap();
@@ -450,10 +452,9 @@ fn ask_allow_overlap_is_resolved_by_specificity() {
     );
 }
 
-/// P0-17: la regla `deny` se evalúa sobre la ruta cruda; `x/../secrets/k` o
-/// `secrets//k` apuntan al mismo fichero y no casan con `secrets/*`.
+/// P0-17: la regla `deny` se evalúa sobre el sujeto normalizado; `x/../secrets/k`
+/// o `secrets//k` casan con `secrets/*` igual que `secrets/k`.
 #[test]
-#[ignore = "BUG: FIX-06 una regla deny de ruta se evade con rutas no normalizadas (x/../secrets/k, secrets//k): extract_rule_subject solo cambia \\ por / y quita ./ (onyx-workspace/src/policy.rs:445-451)"]
 fn deny_rule_cannot_be_evaded_with_unnormalized_paths() {
     let r = rules(&["fs_write(secrets/*)"], &["fs_write(*)"], &[]);
     for raw in ["x/../secrets/k", "secrets//k", "./secrets/./k"] {

@@ -448,10 +448,34 @@ fn extract_rule_subject(tool: &str, args_json: &str) -> String {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or_default();
-            let norm = raw.replace('\\', "/");
-            norm.strip_prefix("./").unwrap_or(&norm).to_string()
+            normalize_rule_path(raw)
         }
         _ => String::new(),
+    }
+}
+
+/// `FIX-06`: normaliza el sujeto de ruta de una regla ANTES de casar el patrón:
+/// `\` → `/` y colapso léxico de `.`/`..`/`//`, de modo que `x/../secrets/k`,
+/// `secrets//k` y `./secrets/./k` casan con `secrets/*` igual que `secrets/k`.
+/// Las rutas ya normalizadas no cambian (sin regresión de especificidad).
+fn normalize_rule_path(raw: &str) -> String {
+    let unix = raw.replace('\\', "/");
+    let absolute = unix.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in unix.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute && !joined.is_empty() {
+        format!("/{joined}")
+    } else {
+        joined
     }
 }
 
@@ -1034,6 +1058,22 @@ impl WorkspacePolicy {
         Ok(())
     }
 
+    /// `FIX-05` (SDD-fixes §2.1.1): guarda de control plane sobre la ruta **resuelta**
+    /// (canónica, symlinks seguidos): un symlink dentro del workspace que apunte a
+    /// `.onyx/config.toml` o `.env*` se bloquea igual que la ruta directa. Se aplica
+    /// tras `resolve_for_write`/`resolve_existing` en `fs_write`/`fs_edit`.
+    pub fn check_control_plane_write_resolved(&self, resolved: &Path) -> Result<(), String> {
+        if let Ok(rel) = resolved.strip_prefix(&self.root) {
+            if is_control_plane_rel_path(&rel.to_string_lossy()) {
+                return Err(format!(
+                    "blocked by control-plane protection (read-only): `{}` cannot be modified by agent tools",
+                    rel.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Evalúa las reglas de permisos configuradas (sin tener en cuenta `WorkspaceMode`).
     pub fn evaluate_permission(&self, tool: &str, args_json: &str) -> PermissionDecision {
         self.permissions.evaluate(tool, args_json, self.ignore_deny)
@@ -1162,22 +1202,32 @@ impl WorkspacePolicy {
     /// Resuelve una ruta existente dentro de `root`, bloqueando escapes por `..` o symlinks.
     pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = self.join_raw(raw)?;
-        let canonical = fs::canonicalize(&candidate)
-            .map_err(|e| format!("cannot resolve path `{raw}`: {e}"))?;
-        if !canonical.starts_with(&self.root) {
-            return Err(format!("path `{raw}` escapes workspace root"));
-        }
-        Ok(canonical)
+        let resolved = self.verify_components(&candidate, raw)?;
+        fs::symlink_metadata(&resolved)
+            .map_err(|_| format!("cannot resolve path `{raw}`: no such file or directory"))?;
+        Ok(resolved)
     }
 
     /// Resuelve una ruta destino (puede no existir aún) verificando que su
     /// ancestro existente más cercano esté dentro de `root`.
     pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = self.join_raw(raw)?;
-        let mut rest = Vec::new();
-        let mut cursor = candidate.as_path();
+        self.verify_components(&candidate, raw)
+    }
 
-        while !cursor.exists() {
+    /// `FIX-04/05/06` (SDD-fixes §2.1.1): verifica `candidate` componente a componente
+    /// con `symlink_metadata` (nunca `exists()`, que sigue el enlace y deja pasar un
+    /// symlink colgante como «fichero nuevo»): el ancestro existente más cercano se
+    /// canoniza y debe quedar dentro de `root`; un symlink colgante o a exterior hace
+    /// escapar la ruta. Los componentes finales nuevos se reapilan sobre el camino
+    /// canónico. Pieza única que usan `resolve_existing`, `resolve_for_write`, la guarda
+    /// de control plane resuelta y la normalización de sujetos de regla.
+    fn verify_components(&self, candidate: &Path, raw: &str) -> Result<PathBuf, String> {
+        let mut rest: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = candidate;
+        // Deshace componentes inexistentes. Un symlink COLGANTE existe para
+        // `symlink_metadata` y no se deshace: se verifica abajo como enlace.
+        while fs::symlink_metadata(cursor).is_err() {
             let Some(name) = cursor.file_name() else {
                 return Err(format!("invalid write path `{raw}`"));
             };
@@ -1187,12 +1237,20 @@ impl WorkspacePolicy {
             };
             cursor = parent;
         }
-
-        let mut resolved = fs::canonicalize(cursor)
-            .map_err(|e| format!("cannot resolve parent of `{raw}`: {e}"))?;
-        if !resolved.starts_with(&self.root) {
+        let meta = fs::symlink_metadata(cursor)
+            .map_err(|e| format!("cannot resolve path `{raw}`: {e}"))?;
+        let resolved_base = if meta.file_type().is_symlink() {
+            // El componente es un symlink: su destino (real o colgante) debe quedar
+            // dentro de `root`; si está colgado, no se crea nada a través de él.
+            fs::canonicalize(cursor)
+                .map_err(|_| format!("path `{raw}` escapes workspace root (dangling symlink)"))?
+        } else {
+            fs::canonicalize(cursor).map_err(|e| format!("cannot resolve path `{raw}`: {e}"))?
+        };
+        if !resolved_base.starts_with(&self.root) {
             return Err(format!("path `{raw}` escapes workspace root"));
         }
+        let mut resolved = resolved_base;
         for part in rest.into_iter().rev() {
             resolved.push(part);
         }
@@ -1372,5 +1430,47 @@ mod permission_rule_specificity_tests {
             p.evaluate_permission_in_mode(WorkspaceMode::Build, "mcp__mock__echo", "{}"),
             PermissionDecision::Deny
         );
+    }
+}
+
+#[cfg(test)]
+mod normalize_rule_path_tests {
+    use super::normalize_rule_path;
+
+    /// `FIX-06`: rutas no normalizadas casan igual que la ruta canónica.
+    #[test]
+    fn unnormalized_variants_normalize_to_the_same_subject() {
+        for raw in [
+            "secrets/k",
+            "x/../secrets/k",
+            "secrets//k",
+            "./secrets/./k",
+            "secrets/./k",
+            "a\\b\\c",
+        ] {
+            let expected = if raw == "a\\b\\c" {
+                "a/b/c"
+            } else {
+                "secrets/k"
+            };
+            assert_eq!(normalize_rule_path(raw), expected, "raw `{raw}`");
+        }
+    }
+
+    #[test]
+    fn absolute_paths_keep_the_leading_slash() {
+        assert_eq!(normalize_rule_path("/etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_rule_path("/a/./b//c"), "/a/b/c");
+    }
+
+    #[test]
+    fn already_normalized_paths_are_unchanged() {
+        // Sin regresión de especificidad: el sujeto de una ruta limpia es idéntico.
+        assert_eq!(normalize_rule_path("src/main.rs"), "src/main.rs");
+        assert_eq!(
+            normalize_rule_path(".onyx/config.toml"),
+            ".onyx/config.toml"
+        );
+        assert_eq!(normalize_rule_path("C:/secrets/k"), "C:/secrets/k");
     }
 }
