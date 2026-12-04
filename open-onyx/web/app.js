@@ -100,6 +100,7 @@
     quickCompactBtn: document.getElementById('quick-compact-btn'),
     quickForkBtn: document.getElementById('quick-fork-btn'),
     messages: document.getElementById('messages'),
+    srStatus: document.getElementById('sr-status'),
     approvalDock: document.getElementById('approval-dock'),
     approvalCard: document.querySelector('.approval-card'),
     approvalTool: document.getElementById('approval-tool'),
@@ -1340,6 +1341,22 @@
     }
   }
 
+  // `FIX-51`: canal único de anuncios para lectores de pantalla: una región
+  // `aria-live="polite"` central (`#sr-status`) y `announce()` compartido
+  // (51/50/52/53) — el transcript `#messages` ya no es live region.
+  function announce(message) {
+    const el = dom.srStatus;
+    if (!el || !message) return;
+    // Vaciar antes de escribir permite re-anunciar un texto idéntico
+    // (p. ej. dos aprobaciones consecutivas del mismo tool).
+    el.textContent = '';
+    el.textContent = message;
+  }
+
+  // `FIX-51`: cada aprobación se anuncia UNA vez (keyed por la `request`
+  // única del servidor); los ticks de estado repetidos no re-anuncian.
+  let lastAnnouncedApprovalKey = null;
+
   function renderState(s) {
     // Top bar — `SDD-03` Fase 4: botón LLM vivo (etiqueta + modal idempotente)
     renderLlmModal(s);
@@ -1436,6 +1453,17 @@
     // Approval dock
     if (s.pending_approval) {
       const p = s.pending_approval;
+      // `FIX-51`: anuncio único por petición (la `request` del servidor es
+      // distinta por cada aprobación pendiente).
+      const approvalKey = `${p.request}:${p.agent_id}:${p.tool}`;
+      if (approvalKey !== lastAnnouncedApprovalKey) {
+        lastAnnouncedApprovalKey = approvalKey;
+        announce(
+          `Approval required: ${p.tool} requested by agent #${p.agent_id}` +
+            (p.impact && p.impact.summary_line ? ` — ${p.impact.summary_line}` : '') +
+            '.'
+        );
+      }
       dom.approvalTool.textContent = p.tool;
       dom.approvalAgent.textContent = `agent #${p.agent_id} ${p.agent_name || ''}`.trim();
       dom.approvalArgs.textContent = p.args || '';
@@ -1468,6 +1496,7 @@
       dom.approvalDock.classList.remove('hidden');
     } else {
       dom.approvalDock.classList.add('hidden');
+      lastAnnouncedApprovalKey = null; // la próxima pendiente volverá a anunciarse
     }
 
     // Sidebar: Plan & Services

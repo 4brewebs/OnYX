@@ -118,6 +118,9 @@
     </nav>
 
     <main id="workspace-shell" class="workspace-shell" data-active-tab="chat">
+      <!-- FIX-51: región aria-live central y única para anuncios puntuales
+           (aprobaciones, reconexión, errores del composer). -->
+      <div id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <section class="chat-column" aria-label="Conversation and trace">
         <div id="agent-banner" class="agent-banner">
           <div class="agent-banner-main">
