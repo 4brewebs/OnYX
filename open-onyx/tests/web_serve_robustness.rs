@@ -316,7 +316,9 @@ fn hostile_static_paths_never_escape_the_embedded_assets() {
 fn unsupported_methods_never_succeed_or_echo() {
     let srv = ServeGuard::start("methods");
     let bearer = srv.bearer();
-    for method in ["PUT", "DELETE", "PATCH", "TRACE", "CONNECT", "PROPFIND", "FOO"] {
+    for method in [
+        "PUT", "DELETE", "PATCH", "TRACE", "CONNECT", "PROPFIND", "FOO",
+    ] {
         for path in [
             "/",
             "/app.js",
