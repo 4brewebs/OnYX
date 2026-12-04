@@ -1288,6 +1288,9 @@ pub fn prepare_sandboxed_shell_command(
     if config.mode == SandboxMode::Off {
         let mut cmd = plain_shell_command(raw_command);
         cmd.current_dir(clean_process_path(workspace_root));
+        // `FIX-40`: incluso en `Off` el hijo NO hereda el entorno completo del
+        // proceso (claves web/proveedor): misma sanitización que el resto de modos.
+        apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
         apply_resource_limits(&mut cmd, config.limits());
         return Ok(cmd);
     }
