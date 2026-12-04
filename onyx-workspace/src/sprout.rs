@@ -22,9 +22,9 @@ use crate::policy::{
     WorkspacePolicy, array_brackets_closed_pub, parse_toml_string_array_pub, strip_toml_comment_pub,
 };
 use crate::sandbox::{
-    ContainerCli, ProcessJob, SandboxMode, apply_sanitized_env, check_control_plane_shell_write,
-    check_offline_network_command, clean_process_path, configure_process_isolation,
-    detect_container_cli, ensure_sandbox_tmp_dir,
+    ContainerCli, ProcessJob, SandboxMode, apply_resource_limits, apply_sanitized_env,
+    check_control_plane_shell_write, check_offline_network_command, clean_process_path,
+    configure_process_isolation, detect_container_cli, ensure_sandbox_tmp_dir,
 };
 use crate::tools::scrub_secrets;
 use crate::trust::WorkspaceTrustStatus;
@@ -1407,6 +1407,8 @@ impl SproutSupervisor {
             &sandbox_tmp,
         );
         configure_process_isolation(&mut cmd_proc, true);
+        // `FIX-39`: los límites del sandbox se aplican al servicio en el hijo (pre_exec).
+        apply_resource_limits(&mut cmd_proc, self.inner.policy.sandbox.limits());
 
         let mut child = match cmd_proc.spawn() {
             Ok(c) => c,
@@ -1473,6 +1475,8 @@ impl SproutSupervisor {
                 &sandbox_tmp,
             );
             configure_process_isolation(&mut lcmd, true);
+            // `FIX-39`: mismos límites para el lector de logs del servicio.
+            apply_resource_limits(&mut lcmd, self.inner.policy.sandbox.limits());
             if let Ok(mut lchild) = lcmd.spawn() {
                 let ljob = ProcessJob::assign(&lchild, self.inner.policy.sandbox.limits());
                 if let Ok(mut guard) = self.inner.state.lock() {
@@ -2035,6 +2039,8 @@ fn run_command_bounded(
     limits: crate::sandbox::ProcessLimits,
     label: &str,
 ) -> Result<(i32, String, String), String> {
+    // `FIX-39`: los procesos auxiliares (`stop_cmd`, probes, …) heredan los mismos límites.
+    apply_resource_limits(&mut cmd, limits);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {label}: {e}"))?;

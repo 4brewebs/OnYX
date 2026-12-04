@@ -199,12 +199,10 @@ fn child_limits_probe_reads_proc_self_limits() {
     assert!(out.contains("CG_PIDS=") && out.contains("CG_MEM="), "{out}");
 }
 
-/// FIX-39: con `max_pids = 30_011` ([`PIDS`]) y `max_memory_mb = 300` ([`MEM_MB`]), el hijo de `shell_exec` no ve
-/// ninguno de los dos límites (ni rlimit ni cgroup). En Unix `ProcessJob::assign` ignora
-/// `ProcessLimits`.
+/// FIX-39: con `max_pids = 30_011` ([`PIDS`]) y `max_memory_mb = 300` ([`MEM_MB`]), el hijo
+/// de `shell_exec` ve los dos límites aplicados (`setrlimit` en `pre_exec`, `FIX-39`).
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "BUG: FIX-39 en Unix max_pids y max_memory_mb no se aplican al hijo de shell_exec: ProcessJob::assign ignora ProcessLimits (solo crea el grupo de procesos) (onyx-workspace/src/sandbox.rs:1824-1834)"]
 fn sandbox_limits_are_applied_to_child_process() {
     let env = Env::new("limits");
     let mut missing = Vec::new();
