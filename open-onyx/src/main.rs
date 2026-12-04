@@ -25,6 +25,7 @@ mod web;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1338,6 +1339,14 @@ fn launch_interactive_chat(
     mcp_schemas: &Arc<Vec<ToolSchema>>,
     mcp_tool_names: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // `FIX-93`: sin TTY (pipe, CI, `chat < file`) fallar enseguida con un
+    // mensaje accionable, no con el `Os { code: 6, .. }` opaco de raw mode.
+    if !std::io::stdout().is_terminal() {
+        let msg = "`openonyx chat` requires an interactive terminal (TTY); run it from a real \
+                   terminal, or use `openonyx run \"<goal>\"` (headless) / `openonyx serve` \
+                   (web UI) for non-interactive use";
+        return Err(msg.to_string().into());
+    }
     let llm = resolve_llm_config(cli, &cli.workspace)?;
     // `SDD-03` Fase 2: registro de perfiles + objetivo LLM dinámico (hot-swap en
     // caliente). La telemetría se conmuta con `set_active_model` en cada cambio.

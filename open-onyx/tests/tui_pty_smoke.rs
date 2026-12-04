@@ -338,11 +338,9 @@ mod pty {
     }
 }
 
-/// Mismo origen que el hallazgo de `cli_blackbox`: `main` imprime el `io::Error` con
-/// `Debug` (`Error: Os { code: 6, kind: Uncategorized, message: "No such device or
-/// address" }`) y el usuario no sabe que falta un terminal interactivo.
+/// `FIX-93`: `chat` sin TTY imprime un error accionable (terminal interactivo +
+/// alternativas `run`/`serve`), no un `Os { code: 6, .. }` opaco de raw mode.
 #[test]
-#[ignore = "BUG: FIX-93 chat sin TTY imprime `Os { code: 6, .. }` en vez de pedir un terminal interactivo"]
 fn chat_without_a_tty_explains_that_a_terminal_is_required() {
     let ws = TempWorkspace::new("tui_notty_msg");
     let mut cmd = hermetic_command(&ws.home);
