@@ -35,6 +35,24 @@ impl Drop for TempDir {
     }
 }
 
+/// Ejecuta un `shell_exec` sandboxed y reintenta si `bwrap` falla **en el spawn**
+/// con `Creating new namespace failed: Resource temporarily unavailable`
+/// (EAGAIN de `unshare(CLONE_NEWUSER)`): bajo la carga del `cargo test
+/// --workspace` paralelo (CI), la creación concurrente de user-namespaces puede
+/// superar transitoriamente el tope del runner. `bwrap` falla *antes* de `exec`
+/// el comando, así que re-ejecutar la orden es seguro (no hay doble ejecución).
+fn run_sandboxed_shell(tools: &WorkspaceTools, cmd: &str) -> String {
+    let mut out = tools.execute("shell_exec", cmd).unwrap();
+    for attempt in 1..=3 {
+        if !out.contains("Creating new namespace failed: Resource temporarily unavailable") {
+            return out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
+        out = tools.execute("shell_exec", cmd).unwrap();
+    }
+    out
+}
+
 #[test]
 fn policy_blocks_path_traversal_for_read_and_write() {
     let dir = TempDir::new("traversal");
@@ -299,7 +317,7 @@ fn shell_exec_drains_large_output_without_deadlock() {
         r#"{"command":"i=0; while [ $i -lt 2000 ]; do echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA; echo BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB >&2; i=$((i+1)); done"}"#
     };
 
-    let out = tools.execute("shell_exec", cmd).unwrap();
+    let out = run_sandboxed_shell(&tools, cmd);
     assert!(out.contains("exit_code: 0"), "{out}");
     assert!(out.len() <= 4096 + 64, "output len was {}", out.len());
 }
@@ -1470,7 +1488,7 @@ fn sandbox_sanitizes_env_hiding_api_keys_and_honoring_passthrough() {
     } else {
         r#"{"command":"env"}"#
     };
-    let out = tools.execute("shell_exec", cmd).unwrap();
+    let out = run_sandboxed_shell(&tools, cmd);
 
     unsafe {
         std::env::remove_var("ONYX_TEST_SECRET_API_KEY");
@@ -1543,7 +1561,7 @@ max_pids = 64
     } else {
         r#"{"command":"printf 'ok-in-ws' > inside_ok.txt"}"#
     };
-    let out = tools.execute("shell_exec", write_cmd).unwrap();
+    let out = run_sandboxed_shell(&tools, write_cmd);
     assert!(out.contains("exit_code: 0"), "{out}");
     assert!(
         fs::read_to_string(dir.0.join("inside_ok.txt"))
