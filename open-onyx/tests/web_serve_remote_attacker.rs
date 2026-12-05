@@ -575,6 +575,170 @@ fn file_search_survives_double_encoding_and_overlong_utf8() {
     });
 }
 
+/// `FIX-18` (SDD-fixes §2.1.8): el listado de archivos de la PWA **ni siquiera a una
+/// sesión autenticada** expone control plane ni nombres clásicos de secreto
+/// (`.env*`, `id_rsa`, …), ni con búsqueda vacía ni con `q=`: la enumeración de
+/// `q=env` no debe devolver `.env`. Ficheros de código normales siguen saliendo.
+#[test]
+fn authenticated_file_listing_hides_control_plane_and_secret_names() {
+    hard_timeout(Duration::from_secs(60), || {
+        let srv = track(ServeGuard::start_with(
+            "vps_files_secret",
+            ServeOpts {
+                bind: Some("0.0.0.0:0"),
+                api_key: Some(VPS_KEY),
+                prepare: Some(&|ws: &std::path::Path| {
+                    std::fs::write(ws.join("main.rs"), "fn main() {}").unwrap();
+                    std::fs::write(ws.join("config.rs"), "// app config").unwrap();
+                    std::fs::write(ws.join(".env"), "API_KEY=top").unwrap();
+                    std::fs::write(ws.join(".env.production"), "X=1").unwrap();
+                    std::fs::write(ws.join("id_rsa"), "fake-private-key").unwrap();
+                    std::fs::create_dir_all(ws.join(".ssh")).unwrap();
+                    std::fs::write(ws.join(".ssh/id_ed25519"), "fake-key").unwrap();
+                    std::fs::write(ws.join("server.pem"), "fake-cert").unwrap();
+                }),
+                ..ServeOpts::default()
+            },
+        ));
+        let bearer = format!("Bearer {VPS_KEY}");
+        for q in ["", "env", "id_", "rsa", "main"] {
+            let r = srv.get(
+                &format!("/api/v1/files?q={q}"),
+                &[("Authorization", &bearer)],
+            );
+            assert_eq!(r.status, 200, "q={q}");
+            let files: Vec<String> = r.json()["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            for f in &files {
+                let low = f.to_ascii_lowercase().replace('\\', "/");
+                let hidden = low == ".env"
+                    || low.starts_with(".env.")
+                    || low.rsplit('/').next().is_some_and(|b| b == "id_rsa")
+                    || low.contains("id_ed25519")
+                    || low.ends_with(".pem")
+                    || low.starts_with(".onyx/")
+                    || low.starts_with(".git/");
+                assert!(!hidden, "q={q}: el listado expone `{f}`");
+            }
+            // Los ficheros de código normales siguen apareciendo.
+            if q.is_empty() || q == "main" {
+                assert!(
+                    files.iter().any(|f| f == "main.rs"),
+                    "q={q}: faltan los ficheros normales: {files:?}"
+                );
+            }
+            if q.is_empty() {
+                assert!(
+                    files.iter().any(|f| f == "config.rs"),
+                    "q={q}: faltan los ficheros normales: {files:?}"
+                );
+            }
+        }
+    });
+}
+
+// ------------------------------------- 8c. SSE: endurecimiento y cupos (FIX-20, FIX-15)
+
+/// Lee las cabeceras de la respuesta (hasta `\r\n\r\n`); los timeouts de
+/// lectura ya los pone [`connect_raw`]. Puede arrastrar el inicio del body
+/// (SSE emite el primer frame de inmediato): las aserciones miran el prefijo.
+fn read_response_head(stream: &mut TcpStream) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let mut chunk = [0u8; 1024];
+        let n = match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => n,
+            _ => break,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Abre una suscripción SSE autenticada y devuelve `(stream, cabeceras)`.
+/// El stream queda ABIERTO: está ocupando su cupo.
+fn raw_sse(srv: &ServeGuard) -> (TcpStream, String) {
+    let mut s = connect_raw(srv);
+    s.write_all(
+        format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {VPS_KEY}\r\n\r\n",
+            srv.addr
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let head = read_response_head(&mut s);
+    (s, head)
+}
+
+fn open_sse(srv: &ServeGuard) -> (TcpStream, String) {
+    let (s, head) = raw_sse(srv);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    (s, head)
+}
+
+/// `FIX-20`: el handshake de `/api/v1/events` lleva el mismo bloque de
+/// cabeceras de endurecimiento que las respuestas normales (CSP, COOP,
+/// Permissions-Policy, …); antes solo llevaba nosniff/DENY/Referrer.
+#[test]
+fn sse_handshake_carries_the_hardening_headers() {
+    hard_timeout(Duration::from_secs(60), || {
+        let srv = vps("vps_sse_csp");
+        let (_, head) = open_sse(&srv);
+        assert!(head.contains("Content-Security-Policy:"), "sin CSP: {head}");
+        assert!(
+            head.contains("Cross-Origin-Opener-Policy:"),
+            "sin COOP: {head}"
+        );
+        assert!(
+            head.contains("Permissions-Policy:"),
+            "sin Permissions-Policy: {head}"
+        );
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert!(head.contains("X-Frame-Options: DENY"), "{head}");
+    });
+}
+
+/// `FIX-15` (repro de `sse.log`: 29×200 + 5×503 por clientes ya cerrados):
+/// - el 503 de cupo lleno incluye `Retry-After` (señal de reintento usable);
+/// - un cliente SSE muerto libera su cupo en poco tiempo (antes, hasta 15 s:
+///   solo lo detectaba la próxima escritura), y con el cupo liberado las
+///   32 suscripciones nuevas son 200.
+#[test]
+fn dead_sse_clients_release_their_slot_and_503_has_retry_after() {
+    hard_timeout(Duration::from_secs(120), || {
+        let srv = vps("vps_sse_slots");
+        // Dejar asentar los eventos de estado del arranque para que el hub
+        // esté en silencio (sin escrituras que enmascaren la detección).
+        std::thread::sleep(Duration::from_secs(2));
+
+        // Llenar el cupo (MAX_SSE_CLIENTS = 32 en `web.rs`).
+        let first: Vec<TcpStream> = (0..32).map(|_| open_sse(&srv).0).collect();
+
+        // La 33.ª → 503 CON `Retry-After` (antes: 503 opaco).
+        let (s33, head33) = raw_sse(&srv);
+        assert!(head33.starts_with("HTTP/1.1 503"), "{head33}");
+        assert!(head33.contains("Retry-After:"), "sin Retry-After: {head33}");
+        drop(s33);
+
+        // Matar las 32: los cupos deben liberarse en ≤ unos segundos.
+        drop(first);
+        std::thread::sleep(Duration::from_secs(2));
+
+        // Si los cupos hubieran quedado retenidos (comportamiento antiguo,
+        // hasta 15 s sin eventos), algunas de estas serían 503.
+        let second: Vec<TcpStream> = (0..32).map(|_| open_sse(&srv).0).collect();
+        drop(second);
+    });
+}
+
 // ----------------------------------------------------------------------- 9. CSRF
 
 #[test]

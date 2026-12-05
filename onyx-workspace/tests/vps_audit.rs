@@ -74,11 +74,11 @@ fn fs_write_and_edit_regular_file_inside_workspace() {
 }
 
 /// FIX-38: `ws/link` es un hardlink a `outside/secret.txt`. La ruta canónica está dentro del
-/// workspace, así que `resolve_*` la acepta, pero escribir modifica el inodo compartido: el
-/// fichero de fuera cambia.
+/// workspace, así que `resolve_*` la acepta; la escritura atómica (temporal + `rename`)
+/// sustituye la entrada de directorio sin truncar el inodo compartido: el fichero de
+/// fuera no cambia.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-38 fs_write y fs_edit escriben a través de un hardlink a un fichero de fuera del workspace: la comprobación es por ruta canónica, no por inodo/nlink, y fs::write trunca el inodo compartido (onyx-workspace/src/tools.rs:1135-1157)"]
 fn writes_through_hardlink_do_not_modify_file_outside_workspace() {
     let env = Env::new("hardlink");
     let outside = env.outside().join("secret.txt");
@@ -199,12 +199,10 @@ fn child_limits_probe_reads_proc_self_limits() {
     assert!(out.contains("CG_PIDS=") && out.contains("CG_MEM="), "{out}");
 }
 
-/// FIX-39: con `max_pids = 30_011` ([`PIDS`]) y `max_memory_mb = 300` ([`MEM_MB`]), el hijo de `shell_exec` no ve
-/// ninguno de los dos límites (ni rlimit ni cgroup). En Unix `ProcessJob::assign` ignora
-/// `ProcessLimits`.
+/// FIX-39: con `max_pids = 30_011` ([`PIDS`]) y `max_memory_mb = 300` ([`MEM_MB`]), el hijo
+/// de `shell_exec` ve los dos límites aplicados (`setrlimit` en `pre_exec`, `FIX-39`).
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "BUG: FIX-39 en Unix max_pids y max_memory_mb no se aplican al hijo de shell_exec: ProcessJob::assign ignora ProcessLimits (solo crea el grupo de procesos) (onyx-workspace/src/sandbox.rs:1824-1834)"]
 fn sandbox_limits_are_applied_to_child_process() {
     let env = Env::new("limits");
     let mut missing = Vec::new();

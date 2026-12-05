@@ -43,7 +43,6 @@ impl Drop for TempWs {
 /// ids duplicados en `[[service]]` («duplicate service id»), pero dos `[services.api]`
 /// se fusionan en silencio y la segunda sobrescribe `cmd` de la primera.
 #[test]
-#[ignore = "BUG: FIX-32 dos secciones [services.<id>] con el mismo id se fusionan en silencio (named_svcs.entry(id).or_default(), sprout.rs:268) en vez de dar error de id duplicado"]
 fn duplicate_named_service_tables_are_rejected() {
     let ws = TempWs::new("dup_table");
     let result = SproutConfig::parse_toml(
@@ -85,7 +84,6 @@ fn toon_columns(row: &str) -> usize {
 /// cuenta) o sustituirlo por otro carácter (como ya hace `as_toon_cell` con `/`: entonces la
 /// fila simplemente no contiene ningún `|` extra).
 #[test]
-#[ignore = "BUG: FIX-33 los ids de servicio no se validan (sprout.rs:262 y :339-358); un id con `|` rompe las columnas de la tabla TOON de status_toon"]
 fn service_ids_cannot_break_the_toon_table() {
     let ws = TempWs::new("ids");
     let toml = "[services.\"api|evil\"]\ncmd = \"echo a\"\n";
@@ -111,7 +109,6 @@ fn service_ids_cannot_break_the_toon_table() {
 /// marca el supervisor como confiado aunque la política diga lo contrario.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-34 SproutSupervisor::from_config fija sprout_trusted=true y Trusted ignorando policy.trust (sprout.rs:912-913); un sprout.toml no confiado puede ejecutar servicios"]
 fn from_config_respects_untrusted_policy() {
     use onyx_workspace::{WorkspaceTrustReport, WorkspaceTrustStatus};
 

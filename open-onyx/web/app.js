@@ -100,6 +100,7 @@
     quickCompactBtn: document.getElementById('quick-compact-btn'),
     quickForkBtn: document.getElementById('quick-fork-btn'),
     messages: document.getElementById('messages'),
+    srStatus: document.getElementById('sr-status'),
     approvalDock: document.getElementById('approval-dock'),
     approvalCard: document.querySelector('.approval-card'),
     approvalTool: document.getElementById('approval-tool'),
@@ -113,6 +114,7 @@
     queueLabel: document.getElementById('queue-label'),
     queueClearBtn: document.getElementById('queue-clear-btn'),
     autocomplete: document.getElementById('autocomplete'),
+    composerStatus: document.getElementById('composer-status'),
     composerForm: document.getElementById('composer-form'),
     driverSelect: document.getElementById('driver-select'),
     promptInput: document.getElementById('prompt-input'),
@@ -134,6 +136,7 @@
     loginForm: document.getElementById('login-form'),
     apiKeyInput: document.getElementById('api-key-input'),
     loginError: document.getElementById('login-error'),
+    loginSubmit: document.getElementById('login-submit'),
     agentDialog: document.getElementById('agent-dialog'),
     agentDialogClose: document.getElementById('agent-dialog-close'),
     agentList: document.getElementById('agent-list'),
@@ -157,6 +160,10 @@
   let traceMode = 'compact'; // 'compact' (default: crisp tags, no thought wall) | 'full' (all expanded + live thoughts)
   let lastHistoryKey = '';
   const traceOpenOverrides = new Map(); // key `${agentId}:${seq}` -> boolean
+  // `FIX-52`: transcript ya renderizado (render incremental): nodo por entry
+  // + su firma; solo se toca el prefijo divergente, la selección de texto
+  // sobrevive a los ticks de estado.
+  let renderedEntries = { agentId: null, goal: null, mode: null, frozen: false, cursor: null, items: [] };
 
   const historyContainer = document.createElement('div');
   historyContainer.className = 'messages-history';
@@ -305,10 +312,9 @@
   }
 
   function openLoginModal() {
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
-    }
+    // `FIX-50`: al bloquear la sesión se cancela también la reconexión
+    // programada (no re-poll detrás del diálogo de login).
+    stopSse();
     setConnPill('Locked', false);
     if (!dom.loginDialog.open) {
       dom.loginError.textContent = '';
@@ -323,14 +329,61 @@
     dom.connPill.classList.toggle('pill-muted', !isLive);
   }
 
+  // `FIX-50`: la UI posee la reconexión SSE con backoff propio (1 s → 30 s):
+  // el retry nativo de `EventSource` no basta cuando el servidor responde 503
+  // (cupos, ahora con `Retry-After`) o la red cae a mitad de sesión. El ping
+  // nombrado `event: ping` (FIX-67; el servidor lo envía cada 5 s desde
+  // FIX-15) alimenta un watchdog que reconecta en firme un stream que sigue
+  // «Live» sin latido. `visibilitychange`/`online` reanudan de inmediato.
+  let sseReconnectTimer = null;
+  let sseReconnectDelay = 1000;
+  let lastSsePingAt = 0;
+
+  function sseIsDead() {
+    return !eventSource || eventSource.readyState !== EventSource.OPEN;
+  }
+
+  function stopSse() {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+  }
+
+  function scheduleSseReconnect(immediate = false) {
+    if (sseReconnectTimer || !sseIsDead()) return;
+    if (dom.loginDialog.open) return; // bloqueado: no re-poll detrás del diálogo
+    const delay = immediate ? 0 : sseReconnectDelay;
+    sseReconnectDelay = Math.min(sseReconnectDelay * 2, 30000);
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      connectSse();
+    }, delay);
+  }
+
   function connectSse() {
-    if (eventSource) eventSource.close();
+    stopSse();
+    if (dom.loginDialog.open) {
+      setConnPill('Locked', false);
+      return;
+    }
     setConnPill('Connecting', false);
     const es = new EventSource('/api/v1/events');
     eventSource = es;
 
     es.addEventListener('open', () => {
+      sseReconnectDelay = 1000;
+      lastSsePingAt = Date.now();
       setConnPill('Live', true);
+    });
+
+    // Latido de vida: actualiza el watchdog (ver setInterval de abajo).
+    es.addEventListener('ping', () => {
+      lastSsePingAt = Date.now();
     });
 
     es.addEventListener('state', (evt) => {
@@ -357,15 +410,50 @@
     });
 
     es.addEventListener('error', async () => {
-      setConnPill('Reconnecting', false);
+      // Stream caído (503, red, EOF): la UI cierra y reconecta con su propio
+      // backoff en vez de dejarse en las manos del retry del navegador.
+      const offline = navigator.onLine === false;
+      setConnPill(offline ? 'Offline' : 'Reconnecting', false);
       try {
         const probe = await fetch('/api/v1/state', { credentials: 'same-origin' });
         if (probe.status === 401) {
           openLoginModal();
+          return;
         }
       } catch (_) {}
+      if (eventSource === es) {
+        stopSse();
+        scheduleSseReconnect();
+      }
     });
   }
+
+  // Watchdog: un stream «Live» sin `ping` en ~20 s está colgado (proxy que
+  // retiene la conexión sin FIN): reconexión en firme.
+  setInterval(() => {
+    if (
+      eventSource &&
+      eventSource.readyState === EventSource.OPEN &&
+      lastSsePingAt > 0 &&
+      Date.now() - lastSsePingAt > 20000
+    ) {
+      setConnPill('Reconnecting', false);
+      stopSse();
+      scheduleSseReconnect(true);
+    }
+  }, 5000);
+
+  // Reanudación inmediata al volver a primer plano o al volver la red.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scheduleSseReconnect(true);
+  });
+  window.addEventListener('online', () => {
+    setConnPill('Reconnecting', false);
+    scheduleSseReconnect(true);
+  });
+  window.addEventListener('offline', () => {
+    if (sseIsDead()) setConnPill('Offline', false);
+  });
 
   // `SDD-07` Fase 4A: Time Debugger (TimeFreeze) — paridad con el TUI.
   // Scrubs efímeros vía `POST /api/v1/time/scrub` (0 ticks, 0 `ONYXTR2`);
@@ -621,11 +709,50 @@
     }
   }
 
+  // `FIX-48`: el servidor ya limita intentos (FIX-14: 429 + `Retry-After`);
+  // el cliente lo espeja: el 429 deshabilita el envío con cuenta atrás del
+  // servidor, y tras 3 fallos entra un backoff local 2 s → 60 s (×2).
+  let loginFailures = 0;
+  let loginBackoffMs = 2000;
+  let loginLockTimer = null;
+
+  function clearLoginLock() {
+    if (loginLockTimer) {
+      clearInterval(loginLockTimer);
+      loginLockTimer = null;
+    }
+    dom.loginSubmit.disabled = false;
+  }
+
+  function lockLogin(ms, label) {
+    let remaining = Math.max(1, Math.ceil(ms / 1000));
+    dom.loginSubmit.disabled = true;
+    const paint = () => {
+      dom.loginError.textContent = `${label} — retry in ${remaining}s`;
+    };
+    paint();
+    if (loginLockTimer) clearInterval(loginLockTimer);
+    loginLockTimer = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) clearLoginLock();
+      else paint();
+    }, 1000);
+  }
+
   dom.loginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (dom.loginSubmit.disabled) return; // en cuenta atrás / backoff
     dom.loginError.textContent = '';
     const key = dom.apiKeyInput.value.trim();
     if (!key) return;
+    const fail = (message) => {
+      dom.loginError.textContent = message;
+      loginFailures += 1;
+      if (loginFailures >= 3) {
+        lockLogin(loginBackoffMs, 'Too many failed attempts');
+        loginBackoffMs = Math.min(loginBackoffMs * 2, 60000);
+      }
+    };
     try {
       const res = await fetch('/api/v1/auth/login', {
         method: 'POST',
@@ -633,17 +760,29 @@
         credentials: 'same-origin',
         body: JSON.stringify({ api_key: key }),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        dom.loginError.textContent = err.error || 'Invalid API key';
+      if (res.status === 429) {
+        // Rate-limit del servidor: respeta su cuenta atrás, sin contarlo
+        // como fallo de clave.
+        const retryAfter = Number(res.headers.get('Retry-After') || 0);
         dom.apiKeyInput.select();
+        lockLogin(retryAfter > 0 ? retryAfter * 1000 : loginBackoffMs, 'Too many attempts');
         return;
       }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        dom.apiKeyInput.select();
+        fail(err.error || 'Invalid API key');
+        return;
+      }
+      loginFailures = 0;
+      loginBackoffMs = 2000;
+      clearLoginLock();
       dom.apiKeyInput.value = '';
       dom.loginDialog.close();
       await bootstrap();
     } catch (err) {
-      dom.loginError.textContent = `Connection failed: ${err.message}`;
+      // Fallo de red: mismo backoff local que un intento inválido.
+      fail(`Connection failed: ${err.message}`);
     }
   });
 
@@ -661,6 +800,34 @@
       method: 'POST',
       body: JSON.stringify({ command: trimmed }),
     });
+  }
+
+  // `FIX-53`: canal de error común del composer (`#composer-status`,
+  // `role="status"`): envío, stop, undo, trust, queue… — en vez de tragar
+  // el fallo en silencio. Se autocierra a los 8 s.
+  let composerStatusTimer = null;
+  function reportError(message) {
+    const el = dom.composerStatus;
+    if (!el) return;
+    el.textContent = String(message || 'Something went wrong');
+    el.classList.remove('hidden');
+    if (composerStatusTimer) clearTimeout(composerStatusTimer);
+    composerStatusTimer = setTimeout(() => {
+      el.textContent = '';
+      el.classList.add('hidden');
+      composerStatusTimer = null;
+    }, 8000);
+  }
+
+  function clearComposerStatus() {
+    if (composerStatusTimer) {
+      clearTimeout(composerStatusTimer);
+      composerStatusTimer = null;
+    }
+    if (dom.composerStatus) {
+      dom.composerStatus.textContent = '';
+      dom.composerStatus.classList.add('hidden');
+    }
   }
 
   // `SDD-10` Fase 4: el composer refleja el driver seleccionado: `native` → "Send" (turno
@@ -703,17 +870,20 @@
     const command =
       driver !== 'native' && !text.startsWith('/') ? `/spawn --driver ${driver} ${text}` : text;
     closeAutocomplete();
-    dom.promptInput.value = '';
-    autoResizeTextarea();
-    let sent = false;
     try {
       await sendCommand(command);
-      sent = true;
-    } catch (_) {}
-    if (sent) {
+      // `FIX-53`: el texto solo se limpia con envío exitoso; tras un fallo se
+      // conserva en el textarea (reenvío sin reescribir) y el error se ve en
+      // #composer-status.
+      dom.promptInput.value = '';
+      autoResizeTextarea();
+      clearComposerStatus();
       // La selección de driver es de un solo uso: tras el envío exitoso vuelve a `native`.
       dom.driverSelect.value = 'native';
       updateComposerDriverUI();
+    } catch (err) {
+      reportError(`Send failed: ${err.message || err}`);
+      dom.promptInput.focus();
     }
   });
 
@@ -735,21 +905,23 @@
     updateComposerDriverUI();
   }
 
+  // `FIX-53`: todas las acciones del composer comparten el canal de error
+  // `#composer-status` (antes: `.catch(() => {})` silencioso).
   dom.modeBtn.addEventListener('click', () => {
     if (!state) return;
     const next = state.mode === 'BUILD' ? '/mode plan' : '/mode build';
-    sendCommand(next).catch(() => {});
+    sendCommand(next).catch((err) => reportError(err.message));
   });
 
-  dom.stopBtn.addEventListener('click', () => sendCommand('/cancel').catch(() => {}));
-  dom.quickUndoBtn.addEventListener('click', () => sendCommand('/undo').catch(() => {}));
-  dom.quickCompactBtn.addEventListener('click', () => sendCommand('/compact').catch(() => {}));
-  dom.quickForkBtn.addEventListener('click', () => sendCommand('/fork').catch(() => {}));
-  dom.svcStartAll.addEventListener('click', () => sendCommand('/service start all').catch(() => {}));
-  dom.svcStopAll.addEventListener('click', () => sendCommand('/service stop all').catch(() => {}));
+  dom.stopBtn.addEventListener('click', () => sendCommand('/cancel').catch((err) => reportError(err.message)));
+  dom.quickUndoBtn.addEventListener('click', () => sendCommand('/undo').catch((err) => reportError(err.message)));
+  dom.quickCompactBtn.addEventListener('click', () => sendCommand('/compact').catch((err) => reportError(err.message)));
+  dom.quickForkBtn.addEventListener('click', () => sendCommand('/fork').catch((err) => reportError(err.message)));
+  dom.svcStartAll.addEventListener('click', () => sendCommand('/service start all').catch((err) => reportError(err.message)));
+  dom.svcStopAll.addEventListener('click', () => sendCommand('/service stop all').catch((err) => reportError(err.message)));
 
   dom.queueClearBtn.addEventListener('click', () => {
-    apiJson('/api/v1/queue/clear', { method: 'POST', body: '{}' }).catch(() => {});
+    apiJson('/api/v1/queue/clear', { method: 'POST', body: '{}' }).catch((err) => reportError(err.message));
   });
 
   dom.approveBtn.addEventListener('click', () => submitApproval(true));
@@ -766,7 +938,7 @@
         approve,
         reason: approve ? '' : 'denied by user in Web UI',
       }),
-    }).catch(() => {});
+    }).catch((err) => reportError(err.message));
   }
 
   // Agent Selector Dialog
@@ -919,7 +1091,7 @@
   dom.trustCancelBtn.addEventListener('click', () => dom.trustDialog.close());
   dom.trustApproveBtn.addEventListener('click', () => {
     dom.trustDialog.close();
-    sendCommand('/trust').catch(() => {});
+    sendCommand('/trust').catch((err) => reportError(err.message));
   });
 
   // Full Goal Inspection Dialog (strict 1-line banner, expands only on intentional click)
@@ -1207,6 +1379,22 @@
     }
   }
 
+  // `FIX-51`: canal único de anuncios para lectores de pantalla: una región
+  // `aria-live="polite"` central (`#sr-status`) y `announce()` compartido
+  // (51/50/52/53) — el transcript `#messages` ya no es live region.
+  function announce(message) {
+    const el = dom.srStatus;
+    if (!el || !message) return;
+    // Vaciar antes de escribir permite re-anunciar un texto idéntico
+    // (p. ej. dos aprobaciones consecutivas del mismo tool).
+    el.textContent = '';
+    el.textContent = message;
+  }
+
+  // `FIX-51`: cada aprobación se anuncia UNA vez (keyed por la `request`
+  // única del servidor); los ticks de estado repetidos no re-anuncian.
+  let lastAnnouncedApprovalKey = null;
+
   function renderState(s) {
     // Top bar — `SDD-03` Fase 4: botón LLM vivo (etiqueta + modal idempotente)
     renderLlmModal(s);
@@ -1303,6 +1491,17 @@
     // Approval dock
     if (s.pending_approval) {
       const p = s.pending_approval;
+      // `FIX-51`: anuncio único por petición (la `request` del servidor es
+      // distinta por cada aprobación pendiente).
+      const approvalKey = `${p.request}:${p.agent_id}:${p.tool}`;
+      if (approvalKey !== lastAnnouncedApprovalKey) {
+        lastAnnouncedApprovalKey = approvalKey;
+        announce(
+          `Approval required: ${p.tool} requested by agent #${p.agent_id}` +
+            (p.impact && p.impact.summary_line ? ` — ${p.impact.summary_line}` : '') +
+            '.'
+        );
+      }
       dom.approvalTool.textContent = p.tool;
       dom.approvalAgent.textContent = `agent #${p.agent_id} ${p.agent_name || ''}`.trim();
       dom.approvalArgs.textContent = p.args || '';
@@ -1335,6 +1534,7 @@
       dom.approvalDock.classList.remove('hidden');
     } else {
       dom.approvalDock.classList.add('hidden');
+      lastAnnouncedApprovalKey = null; // la próxima pendiente volverá a anunciarse
     }
 
     // Sidebar: Plan & Services
@@ -1471,6 +1671,68 @@
     };
   }
 
+  // `FIX-52`: firma de una entry del transcript (kind/seq/tick + contenido
+  // completo: detecta edición in-place aunque conserve la longitud).
+  function entrySig(entry, i) {
+    const kind = entry.kind || 'trace';
+    const text = entry.text || '';
+    const seq = entry.seq != null ? entry.seq : i;
+    const tick = entry.tick != null ? entry.tick : 0;
+    return `${kind}|${seq}|${tick}|${text}`;
+  }
+
+  function buildEntryNode(focused, entry, i, canEditMem) {
+    const kind = entry.kind || 'trace';
+    const text = entry.text || '';
+    const seq = entry.seq != null ? entry.seq : i;
+    const tick = entry.tick != null ? entry.tick : 0;
+
+    let card;
+    if (kind === 'user') {
+      card = buildMessageCard('user', 'You', text, false);
+    } else if (kind === 'say' || kind === 'result') {
+      card = buildMessageCard('assistant', 'openOnyx', text, false);
+    } else if (kind === 'system') {
+      card = buildSystemCard(text, tick);
+    } else {
+      card = buildToolCard(focused.id, seq, kind, text, tick);
+    }
+
+    // `SDD-07` Fase 4A: memorias del root con `seq >= 0` exponen
+    // ✎/× solo bajo TIME FROZEN (sellado vía `/graph edit-mem|drop-mem`).
+    if (canEditMem && Number(seq) >= 0) {
+      card = attachMemActions(card, Number(seq), text);
+    }
+    return card;
+  }
+
+  function buildWelcomeCard() {
+    const card = document.createElement('div');
+    card.className = 'welcome-card';
+    const logo = document.createElement('img');
+    logo.className = 'welcome-logo';
+    logo.src = '/logo.jpg';
+    logo.alt = 'openOnyx';
+    logo.width = 68;
+    logo.height = 68;
+    const h2 = document.createElement('h2');
+    h2.textContent = 'openOnyx Ready';
+    const p = document.createElement('p');
+    p.textContent = 'Deterministic coding agent with transparent execution trace, Scent impact analysis, Sprout orchestration, and Session Vault snapshots.';
+    const prompts = document.createElement('div');
+    prompts.className = 'welcome-prompts';
+    for (const sample of ['Summarize this repository architecture', '/services', '/mode plan']) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip-btn';
+      b.textContent = sample;
+      b.addEventListener('click', () => sendCommand(sample).catch((err) => reportError(err.message)));
+      prompts.append(b);
+    }
+    card.append(logo, h2, p, prompts);
+    return card;
+  }
+
   function renderMessages(focused, streamPreview, currentTick) {
     const memory = (focused && Array.isArray(focused.memory)) ? focused.memory : [];
     const lastEntry = memory.length > 0 ? memory[memory.length - 1] : null;
@@ -1490,62 +1752,63 @@
 
     if (historyKey !== lastHistoryKey) {
       lastHistoryKey = historyKey;
-      historyContainer.replaceChildren();
 
-      if (!focused || (!memory.length && !focused.goal)) {
-        const card = document.createElement('div');
-        card.className = 'welcome-card';
-        const logo = document.createElement('img');
-        logo.className = 'welcome-logo';
-        logo.src = '/logo.jpg';
-        logo.alt = 'openOnyx';
-        logo.width = 68;
-        logo.height = 68;
-        const h2 = document.createElement('h2');
-        h2.textContent = 'openOnyx Ready';
-        const p = document.createElement('p');
-        p.textContent = 'Deterministic coding agent with transparent execution trace, Scent impact analysis, Sprout orchestration, and Session Vault snapshots.';
-        const prompts = document.createElement('div');
-        prompts.className = 'welcome-prompts';
-        for (const sample of ['Summarize this repository architecture', '/services', '/mode plan']) {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'chip-btn';
-          b.textContent = sample;
-          b.addEventListener('click', () => sendCommand(sample).catch(() => {}));
-          prompts.append(b);
+      const empty = !focused || (memory.length === 0 && !focused.goal);
+      const sameContext =
+        !empty &&
+        renderedEntries.agentId === focused.id &&
+        renderedEntries.goal === (focused.goal || '') &&
+        renderedEntries.mode === traceMode &&
+        renderedEntries.frozen === canEditMem &&
+        renderedEntries.cursor === (td ? td.cursor_tick : 0);
+
+      if (!sameContext) {
+        // Cambio de contexto (agente, goal, modo de trace, freeze, scrub de
+        // tick, estado vacío): rebuild completo.
+        historyContainer.replaceChildren();
+        renderedEntries = {
+          agentId: empty ? null : focused.id,
+          goal: empty ? null : focused.goal || '',
+          mode: traceMode,
+          frozen: canEditMem,
+          cursor: td ? td.cursor_tick : 0,
+          items: [],
+        };
+        if (empty) {
+          historyContainer.append(buildWelcomeCard());
+        } else {
+          if (focused.goal) {
+            historyContainer.append(buildMessageCard('user', 'You', focused.goal, false));
+          }
+          for (let i = 0; i < memory.length; i++) {
+            const node = buildEntryNode(focused, memory[i], i, canEditMem);
+            historyContainer.append(node);
+            renderedEntries.items.push({ sig: entrySig(memory[i], i), node });
+          }
         }
-        card.append(logo, h2, p, prompts);
-        historyContainer.append(card);
       } else {
-        if (focused.goal) {
-          historyContainer.append(buildMessageCard('user', 'You', focused.goal, false));
+        // `FIX-52`: mismo contexto → diff incremental: solo se reconstruye
+        // desde la primera entrada divergente; el prefijo intacto conserva la
+        // selección de texto del usuario.
+        const items = renderedEntries.items;
+        const n = memory.length;
+        let prefix = 0;
+        const minLen = Math.min(n, items.length);
+        while (prefix < minLen && items[prefix].sig === entrySig(memory[prefix], prefix)) {
+          prefix += 1;
         }
-
-        for (let i = 0; i < memory.length; i++) {
-          const entry = memory[i];
-          const kind = entry.kind || 'trace';
-          const text = entry.text || '';
-          const seq = entry.seq != null ? entry.seq : i;
-          const tick = entry.tick != null ? entry.tick : 0;
-
-          let card;
-          if (kind === 'user') {
-            card = buildMessageCard('user', 'You', text, false);
-          } else if (kind === 'say' || kind === 'result') {
-            card = buildMessageCard('assistant', 'openOnyx', text, false);
-          } else if (kind === 'system') {
-            card = buildSystemCard(text, tick);
-          } else {
-            card = buildToolCard(focused.id, seq, kind, text, tick);
+        if (prefix === n && prefix === items.length) {
+          // Sin cambios en las entries (la key cambió por otro motivo): 0 DOM.
+        } else {
+          for (let i = items.length - 1; i >= prefix; i--) {
+            items[i].node.remove();
           }
-
-          // `SDD-07` Fase 4A: memarias del root con `seq >= 0` exponen
-          // ✎/× solo bajo TIME FROZEN (sellado vía `/graph edit-mem|drop-mem`).
-          if (canEditMem && Number(seq) >= 0) {
-            card = attachMemActions(card, Number(seq), text);
+          items.length = prefix;
+          for (let i = prefix; i < n; i++) {
+            const node = buildEntryNode(focused, memory[i], i, canEditMem);
+            historyContainer.append(node);
+            items.push({ sig: entrySig(memory[i], i), node });
           }
-          historyContainer.append(card);
         }
       }
     }

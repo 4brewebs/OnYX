@@ -1288,6 +1288,10 @@ pub fn prepare_sandboxed_shell_command(
     if config.mode == SandboxMode::Off {
         let mut cmd = plain_shell_command(raw_command);
         cmd.current_dir(clean_process_path(workspace_root));
+        // `FIX-40`: incluso en `Off` el hijo NO hereda el entorno completo del
+        // proceso (claves web/proveedor): misma sanitización que el resto de modos.
+        apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
+        apply_resource_limits(&mut cmd, config.limits());
         return Ok(cmd);
     }
 
@@ -1310,6 +1314,7 @@ pub fn prepare_sandboxed_shell_command(
         let mut cmd = plain_shell_command(raw_command);
         cmd.current_dir(clean_process_path(workspace_root));
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
+        apply_resource_limits(&mut cmd, config.limits());
         Ok(cmd)
     }
 
@@ -1321,6 +1326,7 @@ pub fn prepare_sandboxed_shell_command(
         let mut cmd = plain_shell_command(raw_command);
         cmd.current_dir(clean_process_path(workspace_root));
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
+        apply_resource_limits(&mut cmd, config.limits());
         Ok(cmd)
     }
 
@@ -1337,6 +1343,7 @@ pub fn prepare_sandboxed_shell_command(
         let mut cmd = plain_shell_command(raw_command);
         cmd.current_dir(clean_process_path(workspace_root));
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
+        apply_resource_limits(&mut cmd, config.limits());
         Ok(cmd)
     }
 }
@@ -1517,6 +1524,8 @@ fn build_bwrap_command(
     cmd.args(["--chdir", ws.as_str(), "sh", "-c", raw_command]);
     cmd.current_dir(workspace_root);
     apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
+    // Los rlimit del runner `bwrap` heredan al shell sandboxeado (`FIX-39`).
+    apply_resource_limits(&mut cmd, config.limits());
     Ok(cmd)
 }
 
@@ -1562,6 +1571,8 @@ fn build_seatbelt_command(
     cmd.args(["-p", &profile, "sh", "-c", raw_command]);
     cmd.current_dir(workspace_root);
     apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
+    // Los rlimit del runner `sandbox-exec` heredan al shell sandboxeado (`FIX-39`).
+    apply_resource_limits(&mut cmd, config.limits());
     Ok(cmd)
 }
 
@@ -1805,7 +1816,7 @@ mod win {
 
 #[cfg(not(windows))]
 mod unix_job {
-    use std::process::Child;
+    use std::process::{Child, Command};
 
     use super::ProcessLimits;
 
@@ -1852,6 +1863,90 @@ mod unix_job {
             self.terminate();
         }
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod rlimits {
+        #[cfg(target_os = "linux")]
+        pub(super) const RLIMIT_NPROC: i32 = 6;
+        #[cfg(target_os = "macos")]
+        pub(super) const RLIMIT_NPROC: i32 = 3;
+        #[cfg(target_os = "linux")]
+        pub(super) const RLIMIT_AS: i32 = 9;
+        #[cfg(target_os = "macos")]
+        pub(super) const RLIMIT_AS: i32 = 5;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Rlimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+
+        unsafe extern "C" {
+            fn setrlimit(resource: i32, limit: *const Rlimit) -> i32;
+            fn getrlimit(resource: i32, limit: *mut Rlimit) -> i32;
+        }
+
+        /// Fija el soft a `min(target, hard)` sin elevar el hard (nunca se eleva un
+        /// límite duro desde un sandbox); si no puede, lo ignora (mejor sin límite
+        /// que romper el `spawn`).
+        pub(super) fn set_limit(resource: i32, target: u64) {
+            unsafe {
+                let mut cur = Rlimit {
+                    rlim_cur: 0,
+                    rlim_max: u64::MAX,
+                };
+                if getrlimit(resource, &mut cur) == 0 {
+                    let target = target.min(cur.rlim_max);
+                    if cur.rlim_cur == target {
+                        return;
+                    }
+                    let lim = Rlimit {
+                        rlim_cur: target,
+                        rlim_max: cur.rlim_max,
+                    };
+                    if setrlimit(resource, &lim) == 0 {
+                        return;
+                    }
+                }
+                let lim = Rlimit {
+                    rlim_cur: target,
+                    rlim_max: target,
+                };
+                let _ = setrlimit(resource, &lim);
+            }
+        }
+    }
+
+    /// `FIX-39` (SDD-fixes §2.1.6): aplica [`ProcessLimits`] al hijo **antes de
+    /// `exec`** (`setrlimit` en el proceso forkado, vía `pre_exec`);
+    /// [`Self::assign`] post-`spawn` no puede aplicarlo (un rlimit solo lo fija el
+    /// proceso que lo ejecuta). `soft = min(target, hard)`. No hace nada sin límites
+    /// configurados o en SO sin soporte.
+    pub fn apply_resource_limits(cmd: &mut Command, limits: ProcessLimits) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::process::CommandExt;
+            if limits.max_pids.is_none() && limits.max_memory_mb.is_none() {
+                return;
+            }
+            unsafe {
+                cmd.pre_exec(move || {
+                    if let Some(pids) = limits.max_pids {
+                        rlimits::set_limit(rlimits::RLIMIT_NPROC, u64::from(pids));
+                    }
+                    if let Some(mb) = limits.max_memory_mb {
+                        rlimits::set_limit(rlimits::RLIMIT_AS, mb.saturating_mul(1024 * 1024));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (cmd, limits);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1859,6 +1954,17 @@ pub use win::ProcessJob;
 
 #[cfg(not(windows))]
 pub use unix_job::ProcessJob;
+
+/// `FIX-39` (SDD-fixes §2.1.6): aplica los límites de recursos ([`ProcessLimits`]) al
+/// hijo antes de `exec`. [`ProcessJob::assign`] post-`spawn` no puede aplicarlos.
+/// No hace nada en Windows (no hay concepto de rlimit).
+#[cfg(not(windows))]
+pub fn apply_resource_limits(cmd: &mut Command, limits: ProcessLimits) {
+    unix_job::apply_resource_limits(cmd, limits)
+}
+
+#[cfg(windows)]
+pub fn apply_resource_limits(_cmd: &mut Command, _limits: ProcessLimits) {}
 
 #[cfg(test)]
 mod tests {

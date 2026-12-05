@@ -159,6 +159,53 @@ pub struct DetShellExecResult {
     pub stderr: String,
 }
 
+/// `FIX-38` (SDD-fixes REQ-38): escribe `bytes` a un **temporal en el mismo
+/// directorio** y lo `rename` a `path`.
+///
+/// `rename` sustituye la *entrada de directorio* sin truncar el inodo existente,
+/// de modo que una escritura a `fs_write`/`fs_edit`:
+/// - **no** modifica un inodo compartido con un hardlink de fuera del workspace
+///   (el hardlink de fuera conserva su contenido), y
+/// - **no** escribe a través del symlink del último componente (sustituye el
+///   enlace, no su destino).
+///
+/// Si `path` existe y es un directorio, se rechaza (equivale al fallo que
+/// `fs::write` daría al intentar escribir un fichero sobre un directorio).
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.is_dir() {
+            return Err(Error::new(
+                ErrorKind::IsADirectory,
+                format!("`{}` is a directory", path.display()),
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
+    let tmp = parent.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Secuencial para nombrar los temporales de [`atomic_write`] sin colisiones
+/// entre escrituras concurrentes dentro del mismo proceso.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 impl WorkspaceTools {
     pub fn new(policy: WorkspacePolicy) -> Self {
         let sprout = SproutSupervisor::new(policy.clone());
@@ -949,6 +996,9 @@ impl WorkspaceTools {
         }
     }
 
+    /// `FIX-38` (SDD-fixes REQ-38): la LECTURA a través de un hardlink se permite
+    /// (leer no modifica el inodo compartido); las ESCRITURAS no pasan por hardlinks
+    /// ni por el symlink del último componente (ver [`atomic_write`]).
     fn fs_read(&self, args: FsReadArgs, tick_hint: Option<u64>) -> Result<String, String> {
         let path = self.policy.resolve_existing(&args.path)?;
         let rel = path
@@ -1054,6 +1104,10 @@ impl WorkspaceTools {
             return Ok(reply);
         }
 
+        // `FIX-07`: el tope `max_read_bytes` se aplica al ACUMULAR (corte en carácter
+        // UTF-8 válido + marcador), no tras añadir la línea completa: una única línea
+        // de 1 MiB salía entera con `max_read_bytes = 1024`.
+        let cap = self.policy.max_read_bytes;
         let mut out = String::new();
         for (idx, line) in lines
             .iter()
@@ -1061,11 +1115,18 @@ impl WorkspaceTools {
             .skip(start.saturating_sub(1))
             .take(end.saturating_sub(start.saturating_sub(1)))
         {
-            out.push_str(&format!("{}: {line}\n", idx + 1));
-            if out.len() >= self.policy.max_read_bytes {
+            let entry = format!("{}: {line}\n", idx + 1);
+            if out.len().saturating_add(entry.len()) > cap {
+                let room = cap.saturating_sub(out.len());
+                let mut cut = room;
+                while cut > 0 && !entry.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&entry[..cut]);
                 out.push_str("\n...[truncated by max_read_bytes]");
                 break;
             }
+            out.push_str(&entry);
         }
         Ok(out)
     }
@@ -1147,10 +1208,15 @@ impl WorkspaceTools {
     fn fs_write(&self, args: FsWriteArgs) -> Result<String, String> {
         self.policy.check_control_plane_write(&args.path)?;
         let path = self.policy.resolve_for_write(&args.path)?;
+        // `FIX-05`: la guarda de control plane también sobre la ruta resuelta
+        // (un symlink interno puede apuntar a `.onyx/config.toml` o `.env*`).
+        self.policy.check_control_plane_write_resolved(&path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("failed to create parent dir: {e}"))?;
         }
-        fs::write(&path, args.content.as_bytes())
+        // `FIX-38`: escritura atómica (temporal + `rename`) para no escribir a
+        // través de hardlinks ni del symlink del último componente.
+        atomic_write(&path, args.content.as_bytes())
             .map_err(|e| format!("failed to write `{}`: {e}", args.path))?;
         self.invalidate_seen_file(&path);
         let mut obs = format!("wrote {} bytes to {}", args.content.len(), args.path);
@@ -1165,6 +1231,8 @@ impl WorkspaceTools {
         self.policy.check_control_plane_write(&args.path)?;
         let hunks = extract_edit_hunks(&args)?;
         let path = self.policy.resolve_existing(&args.path)?;
+        // `FIX-05`: la guarda de control plane también sobre la ruta resuelta.
+        self.policy.check_control_plane_write_resolved(&path)?;
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read `{}`: {e}", args.path))?;
 
@@ -1194,7 +1262,9 @@ impl WorkspaceTools {
             working = updated;
         }
 
-        fs::write(&path, working.as_bytes())
+        // `FIX-38`: escritura atómica (temporal + `rename`) para no escribir a
+        // través de hardlinks ni del symlink del último componente.
+        atomic_write(&path, working.as_bytes())
             .map_err(|e| format!("failed to write `{}`: {e}", args.path))?;
         self.invalidate_seen_file(&path);
         let mut obs = if trimmed_count > 0 {

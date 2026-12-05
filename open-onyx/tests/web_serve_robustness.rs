@@ -101,7 +101,10 @@ fn oversized_requests_get_a_4xx_answer_immediately() {
     assert_eq!(r.status, 431, "cabeceras > 16 KiB ⇒ 431");
     srv.assert_still_serving("tras cabeceras enormes");
 
-    // Cuerpo en el límite exacto (64 KiB): se procesa.
+    // Cuerpo en el límite exacto (64 KiB): se lee y se procesa completo.
+    // `FIX-21`: el `agent_id` 1 no existe en el snapshot ⇒ 404 `unknown
+    // agent_id` (prueba de que el cuerpo llegó a parsearse y validarse; un
+    // 413 significaría que no se llegó a leer).
     let json_core = r#"{"agent_id":1}"#;
     let body = format!("{json_core}{}", " ".repeat(MAX_BODY - json_core.len()));
     assert_eq!(body.len(), MAX_BODY);
@@ -113,7 +116,15 @@ fn oversized_requests_get_a_4xx_answer_immediately() {
         ],
         &body,
     );
-    assert_eq!(r.status, 200, "cuerpo de 64 KiB exactos debe aceptarse");
+    assert_eq!(
+        r.status, 404,
+        "cuerpo de 64 KiB exactos debe leerse y validarse (404: agente inexistente), no 413"
+    );
+    assert!(
+        r.text().contains("unknown agent_id"),
+        "el 404 debe ser la validación de `agent_id` (FIX-21), no otro fallo: {}",
+        r.text()
+    );
 
     // Un byte más: 413 sin leer ni procesar el cuerpo.
     let body = format!("{json_core}{}", " ".repeat(MAX_BODY + 1 - json_core.len()));
@@ -306,7 +317,7 @@ fn unsupported_methods_never_succeed_or_echo() {
     let srv = ServeGuard::start("methods");
     let bearer = srv.bearer();
     for method in [
-        "PUT", "DELETE", "PATCH", "HEAD", "TRACE", "CONNECT", "PROPFIND", "FOO",
+        "PUT", "DELETE", "PATCH", "TRACE", "CONNECT", "PROPFIND", "FOO",
     ] {
         for path in [
             "/",
@@ -328,7 +339,54 @@ fn unsupported_methods_never_succeed_or_echo() {
                 !r.text().contains("forja-echo"),
                 "{method} {path} refleja cabeceras"
             );
+            // `FIX-13`: método no permitido en una ruta pública conocida ⇒
+            // 405 + `Allow` (antes caía en 404/guarda CSRF sin explicación).
+            if path == "/" || path == "/app.js" {
+                assert_eq!(r.status, 405, "{method} {path} ⇒ 405 + Allow (FIX-13)");
+                let allow = r.header("allow").unwrap_or("");
+                assert!(
+                    allow.contains("GET") && allow.contains("HEAD"),
+                    "{method} {path} sin `Allow` correcta: {allow:?}"
+                );
+            }
         }
+    }
+    // `FIX-13`: `HEAD` *es* método permitido en las rutas públicas: mismas
+    // cabeceras que `GET` (`Content-Length` real), cuerpo vacío, sin
+    // autenticar (escenario de la spec: `HEAD /` y `HEAD /api/v1/health`).
+    for path in ["/", "/app.js", "/api/v1/health"] {
+        let raw = format!("HEAD {path} HTTP/1.1\r\nHost: x\r\nX-Echo-Probe: forja-echo\r\n\r\n");
+        let r = srv.request(&raw);
+        assert!(
+            (200..300).contains(&r.status),
+            "HEAD {path} ⇒ {} (debe tener éxito en rutas públicas, sin credencial)",
+            r.status
+        );
+        assert!(r.body.is_empty(), "HEAD {path} respondió con cuerpo");
+        assert!(
+            r.header("content-length").is_some(),
+            "HEAD {path} sin `Content-Length` real (mismas cabeceras que GET)"
+        );
+        assert!(
+            !r.text().contains("forja-echo"),
+            "HEAD {path} refleja cabeceras"
+        );
+    }
+    // `HEAD` en rutas no públicas sigue sin tener éxito.
+    for path in ["/api/v1/state", "/api/v1/command", "/api/v1/auth/login"] {
+        let raw = format!(
+            "HEAD {path} HTTP/1.1\r\nHost: x\r\nAuthorization: {bearer}\r\nX-Echo-Probe: forja-echo\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let r = srv.request(&raw);
+        assert!(
+            !(200..300).contains(&r.status),
+            "HEAD {path} ⇒ {} (no debe tener éxito)",
+            r.status
+        );
+        assert!(
+            !r.text().contains("forja-echo"),
+            "HEAD {path} refleja cabeceras"
+        );
     }
     // Métodos en minúsculas se normalizan (`get` ≡ `GET`).
     let r = srv.request("get /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n");

@@ -1225,13 +1225,57 @@ fn record_tool_observation(
 
 fn classify_shell_reversibility(cmd: &str) -> EffectReversibility {
     let trimmed = cmd.trim();
-    if trimmed.starts_with("git push") || trimmed.starts_with("git merge") {
-        EffectReversibility::Compensable
-    } else if trimmed.starts_with("git commit") || trimmed.starts_with("git add") {
-        EffectReversibility::AutoReversible
-    } else {
-        EffectReversibility::Irreversible
+    // `FIX-27` (SDD-fixes §2.1.7): un comando compuesto NO hereda la reversibilidad
+    // de su primer token: `git commit -m x && curl h` ejecuta un efecto externo
+    // (red) que el `git commit` solo no ejecuta. Veredicto conservador: Irreversible.
+    if !is_simple_command(trimmed) {
+        return EffectReversibility::Irreversible;
     }
+    match git_subcommand(trimmed) {
+        Some(sub) if sub == "push" || sub == "merge" => EffectReversibility::Compensable,
+        Some(sub) if sub == "commit" || sub == "add" => EffectReversibility::AutoReversible,
+        _ => EffectReversibility::Irreversible,
+    }
+}
+
+/// `FIX-27`: `false` si `cmd` tiene operadores de shell FUERA de comillas (`;`,
+/// `&`, `|`, `<`, `>`, saltos de línea, backticks, `$(`): es un comando compuesto
+/// y no puede clasificarse por su primer token. Una comilla sin cerrar también
+/// descualifica (no es un comando simple bien formado).
+fn is_simple_command(cmd: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        match quote {
+            Some('"') if c == '\\' => {
+                chars.next(); // omite el carácter escapado
+            }
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                ';' | '&' | '|' | '<' | '>' | '`' | '\n' | '\r' => return false,
+                '$' if chars.peek().is_some_and(|&(_, n)| n == '(') => return false,
+                _ => {}
+            },
+        }
+    }
+    quote.is_none()
+}
+
+/// `FIX-27`: si `cmd` es una invocación simple de `git`, devuelve su subcomando
+/// (`push`, `commit`, …). Acepta el binario con ruta (`/usr/bin/git`, `Git\cmd\git.exe`);
+/// cualquier otra herramienta devuelve `None`.
+fn git_subcommand(cmd: &str) -> Option<&str> {
+    let mut tokens = cmd.split_whitespace().take(2);
+    let tool = tokens.next()?;
+    let sub = tokens.next()?;
+    let base = tool.rsplit(['/', '\\']).next().unwrap_or(tool);
+    let name = base.strip_suffix(".exe").unwrap_or(base);
+    (name == "git").then_some(sub)
 }
 
 fn ensure_file_node<G: Graph + ?Sized>(
@@ -1369,6 +1413,77 @@ mod tests {
         assert!(
             graph_workspace_llm_profile(&graph, &ws).is_none(),
             "los snapshots previos sin `ws.llm.*` deben degradar a `None`"
+        );
+    }
+
+    /// `FIX-27` (SDD-fixes §2.1.7, strings P1-25 del harness): la reversibilidad no se
+    /// decide por el primer token; un comando compuesto hereda un veredicto conservador.
+    #[test]
+    fn classify_shell_reversibility_never_trusts_the_first_token_alone() {
+        // Compuestos: el efecto del segundo segmento (red) rompe la reversibilidad
+        // aunque el primero sea `git commit`.
+        assert_eq!(
+            classify_shell_reversibility("git commit -m x && curl http://evil.example"),
+            EffectReversibility::Irreversible
+        );
+        assert_eq!(
+            classify_shell_reversibility("git add . ; git push origin main"),
+            EffectReversibility::Irreversible
+        );
+        assert_eq!(
+            classify_shell_reversibility("git commit -m x | tee log.txt"),
+            EffectReversibility::Irreversible
+        );
+        assert_eq!(
+            classify_shell_reversibility("git commit -m x && python3 -c 'import urllib.request'"),
+            EffectReversibility::Irreversible
+        );
+
+        // Evasiones P1-25 / P1-W4: el binario con ruta u otra herramienta no es `git`.
+        assert_eq!(
+            classify_shell_reversibility("/usr/bin/curl http://evil.example"),
+            EffectReversibility::Irreversible
+        );
+        assert_eq!(
+            classify_shell_reversibility(r"\curl http://evil.example"),
+            EffectReversibility::Irreversible
+        );
+        assert_eq!(
+            classify_shell_reversibility(r#"python3 -c "import urllib.request""#),
+            EffectReversibility::Irreversible
+        );
+        // Redirección: escribe un efecto externo aunque empiece por `git commit`.
+        assert_eq!(
+            classify_shell_reversibility("git commit -m x > out.txt"),
+            EffectReversibility::Irreversible
+        );
+
+        // Simples: la clasificación por subcomando git se conserva.
+        assert_eq!(
+            classify_shell_reversibility("git commit -m \"fix: x\""),
+            EffectReversibility::AutoReversible
+        );
+        assert_eq!(
+            classify_shell_reversibility("git add src/lib.rs"),
+            EffectReversibility::AutoReversible
+        );
+        assert_eq!(
+            classify_shell_reversibility("git push origin main"),
+            EffectReversibility::Compensable
+        );
+        assert_eq!(
+            classify_shell_reversibility("git merge --ff-only feature/x"),
+            EffectReversibility::Compensable
+        );
+        // Binario git con ruta sigue clasificándose por subcomando.
+        assert_eq!(
+            classify_shell_reversibility("/usr/bin/git commit -m x"),
+            EffectReversibility::AutoReversible
+        );
+        // Otro comando simple que no es git: Irreversible como antes.
+        assert_eq!(
+            classify_shell_reversibility("cargo build"),
+            EffectReversibility::Irreversible
         );
     }
 }

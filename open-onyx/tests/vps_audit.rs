@@ -477,22 +477,19 @@ fn workspace_write_sandbox_does_not_leak_web_or_provider_keys() {
     );
 }
 
-/// FIX-40: con `--sandbox off`, el hijo de `shell_exec` hereda el entorno completo de
-/// `serve`, incluida la API key de la PWA. Un agente (o un prompt inyectado) la lee.
+/// FIX-40: con `--sandbox off` el hijo de `shell_exec` NO hereda la API key de la PWA
+/// (misma sanitización de entorno que el resto de modos).
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-40 con --sandbox off, shell_exec hereda ONYX_WEB_API_KEY del proceso serve (no hay env_clear ni filtro de claves sensibles en el modo Off) (onyx-workspace/src/sandbox.rs:1363)"]
 fn sandbox_off_does_not_leak_web_api_key() {
     let seen = child_env("off");
     assert!(!seen.contains(KEY), "child saw the web API key: {seen:?}");
 }
 
-/// FIX-40 (misma causa, otra clave): con `--sandbox off` el hijo también hereda
-/// `OPENAI_API_KEY` y el resto de claves de proveedor. Su ficha pide que ninguna llegue al
-/// hijo; quitar solo `ONYX_WEB_API_KEY` no cierra FIX-40.
+/// FIX-40 (misma causa, otra clave): con `--sandbox off` ninguna clave de proveedor
+/// (`OPENAI_API_KEY`, etc.) llega al hijo.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-40 con --sandbox off, shell_exec hereda también OPENAI_API_KEY y demás claves de proveedor (sandbox.rs:1363, plain_shell_command sin env_clear)"]
 fn sandbox_off_does_not_leak_provider_api_keys() {
     let seen = child_env("off");
     assert!(

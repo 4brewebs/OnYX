@@ -118,6 +118,9 @@
     </nav>
 
     <main id="workspace-shell" class="workspace-shell" data-active-tab="chat">
+      <!-- FIX-51: región aria-live central y única para anuncios puntuales
+           (aprobaciones, reconexión, errores del composer). -->
+      <div id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <section class="chat-column" aria-label="Conversation and trace">
         <div id="agent-banner" class="agent-banner">
           <div class="agent-banner-main">
@@ -150,7 +153,9 @@
           </div>
         </div>
 
-        <div id="messages" class="messages" aria-live="polite" aria-relevant="additions"></div>
+        <!-- FIX-52: fuera de la live region: el transcript se renderiza
+             incrementalmente y los anuncios puntuales van a #sr-status. -->
+        <div id="messages" class="messages"></div>
 
         <section id="approval-dock" class="approval-dock hidden" aria-label="Pending approval">
           <div class="approval-card">
@@ -176,6 +181,10 @@
             <span id="queue-label" class="queue-label">queued: 0</span>
             <button id="queue-clear-btn" type="button" class="chip-btn">Clear queue</button>
           </div>
+
+          <!-- FIX-53: canal de error del composer (envío, stop, undo, trust,
+               queue…); visible solo con error. -->
+          <p id="composer-status" class="form-error hidden" role="status" aria-live="polite"></p>
 
           <div id="autocomplete" class="autocomplete hidden" role="listbox" aria-label="Autocomplete suggestions"></div>
 
