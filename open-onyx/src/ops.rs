@@ -608,10 +608,17 @@ pub fn run_doctor(
     } else if active_sandbox.mode == SandboxMode::WorkspaceWrite
         && sandbox_caps.native_driver == SandboxDriverKind::Win32Job
     {
-        report.warnings.push(
-            "Windows `workspace-write` runs as `env+job` (env_clear + Win32 Job Objects + best-effort network filter, no kernel FS/network namespace isolation); use `--sandbox strict-container` for untrusted workloads"
-                .to_string(),
+        // `issue-43`: aviso honesto del badge `env+job (no-FS)` + la puerta
+        // dura de `--auto-approve` + hint accionable si hay CLI de contenedor.
+        let mut warning = String::from(
+            "Windows `workspace-write` runs as `env+job (no-FS)` (env_clear + Win32 Job Objects + best-effort network filter, no kernel FS/network namespace isolation); `--auto-approve` is refused on this combination unless `--allow-unconfined-auto-approve`; use `--sandbox strict-container` for untrusted workloads",
         );
+        if let Some(cli) = sandbox_caps.container_cli {
+            warning.push_str(&format!(
+                " (`{cli}` detected on PATH: `--sandbox strict-container` is available)"
+            ));
+        }
+        report.warnings.push(warning);
     } else if sandbox_caps.native_driver == SandboxDriverKind::None {
         report.warnings.push(
             "no native OS sandbox driver detected on host (only env_clear and timeout apply)"
