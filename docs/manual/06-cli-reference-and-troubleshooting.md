@@ -28,35 +28,35 @@ openonyx [--help | -h | --version | -V]
 | Flag | Applies To | Description / Default |
 | --- | --- | --- |
 | `-w, --workspace <dir>` | All | Target workspace directory (default: current working directory). |
-| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind` | LLM backend (`gemini` default; `openai` for OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` for the native Messages API). |
-| `--model <name>` | `chat`, `run`, `rewind` | Model name (defaults: `gemini-4-hydrogen` on Gemini, `gpt-4o` on OpenAI, `claude-sonnet-4-5` on Anthropic). |
-| `--effort <low\|medium\|high>` | `chat`, `run`, `rewind` | Reasoning/thinking effort (`thinkingLevel` / `reasoning_effort`; on `anthropic` it maps to a thinking budget of 2048/8192/16384 unless an explicit budget is set). |
-| `--thinking-budget <n>` | `chat`, `run`, `rewind` | Anthropic extended-thinking budget in tokens (`0` = off, or `1024..=60000`; or `ANTHROPIC_THINKING_BUDGET`). Raises `max_tokens` above the budget. |
-| `--api-base <url>` | `chat`, `run`, `rewind` | Custom API base URL (`http://` allowed only on loopback `localhost`/`127.0.0.1`/`[::1]`; remote hosts require `https://`). |
-| `--allow-custom-auth-host` | `chat`, `run`, `rewind` | Explicit opt-in to send API keys to non-official remote HTTPS endpoints (or `ONYX_ALLOW_CUSTOM_AUTH_HOST=1`). |
-| `--trust-workspace` | `chat`, `run`, `rewind`, `serve` | Trust the current workspace in memory for this run (without writing `~/.onyx/trusted_workspaces.toml`). |
+| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind`, `serve` | LLM backend (`gemini` default; `openai` for OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` for the native Messages API). |
+| `--model <name>` | `chat`, `run`, `rewind`, `serve` | Model name (defaults: `gemini-4-hydrogen` on Gemini, `gpt-4o` on OpenAI, `claude-sonnet-4-5` on Anthropic). |
+| `--effort <low\|medium\|high>` | `chat`, `run`, `rewind`, `serve` | Reasoning/thinking effort (`thinkingLevel` / `reasoning_effort`; on `anthropic` it maps to a thinking budget of 2048/8192/16384 unless an explicit budget is set). |
+| `--thinking-budget <n>` | `chat`, `run`, `rewind`, `serve` | Anthropic extended-thinking budget in tokens (`0` = off, or `1024..=60000`; or `ANTHROPIC_THINKING_BUDGET`). Raises `max_tokens` above the budget. |
+| `--api-base <url>` | `chat`, `run`, `rewind`, `serve` | Custom API base URL (`http://` allowed only on loopback `localhost`/`127.0.0.1`/`[::1]`; remote hosts require `https://`). |
+| `--allow-custom-auth-host` | `chat`, `run`, `rewind`, `serve` | Explicit opt-in to send API keys to non-official remote HTTPS endpoints (or `ONYX_ALLOW_CUSTOM_AUTH_HOST=1`). |
+| `--trust-workspace` | `chat`, `run`, `rewind`, `bench`, `serve` | Trust the current workspace in memory for this run (without writing `~/.onyx/trusted_workspaces.toml`). |
 | `--bind <ip:port>` | `serve` | HTTP/SSE bind address (default: `127.0.0.1:8787`; a non-loopback bind requires an explicit `--api-key` `>= 16` chars and enables exposed/secure mode, as does `--behind-tls`). |
 | `--api-key <key>` | `serve` | API key for authentication (`HttpOnly` cookie or `Authorization: Bearer`; randomly generated on loopback if omitted; required, `>= 16` chars, for non-loopback binds). |
 | `--cors-origin <url>` | `serve` | Explicit allowed browser origin for external SPAs (e.g. Svelte dev server `http://localhost:5173`; never `*`; exposed mode accepts `https://` only). |
 | `--behind-tls` | `serve` | A TLS-terminating reverse proxy sits in front: enables exposed/secure mode (HSTS, `__Host-`/`Secure` cookies, `https` links) without trusting `X-Forwarded-Proto`. |
 | `--allowed-hosts <a,b>` | `serve` | Strict allowlist (opt-in) of accepted `Host` header values; a missing or foreign `Host` is rejected with `421 Misdirected Request`. |
-| `--sandbox <off\|workspace-write\|strict-container>` | `chat`, `run`, `rewind` | OS sandbox profile for `shell_exec` (default: `workspace-write`). |
-| `--sandbox-net <offline\|localhost\|unrestricted>` | `chat`, `run`, `rewind` | Sandbox network policy (default: `offline`). |
-| `--auto-approve` | `chat`, `run`, `rewind` | Skip interactive approvals for mutating tools (`deny` rules still apply; sandbox elevates `off` → `workspace-write` + `offline` unless `--sandbox off`). **Refused at startup when the effective sandbox does not isolate FS/network (Windows `win32-job` driver, `issue-43`), unless `--allow-unconfined-auto-approve` is passed.** |
-| `--allow-unconfined-auto-approve` | `chat`, `run`, `rewind` | Explicit opt-out: allow `--auto-approve` even though the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write`, badge `env+job (no-FS)`). |
-| `--ignore-deny` | `chat`, `run`, `rewind` | Explicitly bypass `[permissions].deny` rules from `.onyx/config.toml`. |
-| `--max-steps <n>` | `chat`, `run` | Max root agent steps per turn (default: `128` in `chat`, `64` in `run`; subagents capped at `32` by default). |
-| `--max-subagents <n>` | `chat`, `run`, `serve`, `rewind --interactive` | Max parallel async subagent Git worktrees (default: `3`, or `ONYX_MAX_SUBAGENTS`). |
-| `--shell-timeout <secs>` | `chat`, `run` | Timeout in seconds per `shell_exec` command (default: `30s`). |
+| `--sandbox <off\|workspace-write\|strict-container>` | `chat`, `run`, `rewind`, `bench`, `serve` | OS sandbox profile for `shell_exec` (default: `workspace-write`). |
+| `--sandbox-net <offline\|localhost\|unrestricted>` | `chat`, `run`, `rewind`, `bench`, `serve` | Sandbox network policy (default: `offline`). |
+| `--auto-approve` | `chat`, `run`, `rewind`, `bench`, `serve` | Skip interactive approvals for mutating tools (`deny` rules still apply; sandbox elevates `off` → `workspace-write` + `offline` unless `--sandbox off`). **Refused at startup when the effective sandbox does not isolate FS/network (Windows `win32-job` driver, `issue-43`), unless `--allow-unconfined-auto-approve` is passed.** |
+| `--allow-unconfined-auto-approve` | `chat`, `run`, `rewind`, `bench`, `serve` | Explicit opt-out: allow `--auto-approve` even though the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write`, badge `env+job (no-FS)`). |
+| `--ignore-deny` | `chat`, `run`, `rewind`, `serve` | Explicitly bypass `[permissions].deny` rules from `.onyx/config.toml`. |
+| `--max-steps <n>` | `chat`, `run`, `bench`, `serve` | Max root agent steps per turn (default: `128` in `chat`, `64` in `run`; subagents capped at `32` by default). |
+| `--max-subagents <n>` | `chat`, `run`, `serve` | Max parallel async subagent Git worktrees (default: `3`, or `ONYX_MAX_SUBAGENTS`). |
+| `--shell-timeout <secs>` | `chat`, `run`, `bench`, `serve` | Timeout in seconds per `shell_exec` command (default: `30s`). |
 | `--llm-timeout-connect <secs>` | `chat`, `run`, `rewind`, `bench`, `serve` | LLM HTTP connect (TCP/TLS) timeout in seconds (default: `30s`; or `ONYX_LLM_TIMEOUT_CONNECT_SECS`). |
 | `--llm-timeout-read <secs>` | `chat`, `run`, `rewind`, `bench`, `serve` | LLM HTTP read timeout in seconds between bytes/SSE chunks (default: `120s`; or `ONYX_LLM_TIMEOUT_READ_SECS`). A hung provider fails the turn in bounded time instead of blocking the session forever. |
-| `--auto-save` | `chat`, `run` | Auto-create `.onyx/vault/<YYYYMMDD-HHMMSS>_<model>[_<branch\|goal>]/` storing both `snapshots.onyxpack` and `<id>.tr` together (or `ONYX_AUTO_SAVE=1`). |
-| `--record <f>`, `--save-transcript <f>` | `chat`, `run` | Save deterministic `ONYXTR2` transcript (short names go inside `--snapshot-dir`, or `.onyx/vault/unassigned/` if no snapshot dir). |
-| `--snapshot-dir <dir>` | `chat`, `run`, `replay`, `doctor` | Snapshot directory for `snapshots.onyxpack` (short names resolve under `.onyx/vault/<dir>/`). |
+| `--auto-save` | `chat`, `run`, `serve` | Auto-create `.onyx/vault/<YYYYMMDD-HHMMSS>_<model>[_<branch\|goal>]/` storing both `snapshots.onyxpack` and `<id>.tr` together (or `ONYX_AUTO_SAVE=1`). |
+| `--record <f>`, `--save-transcript <f>` | `chat`, `run`, `serve` | Save deterministic `ONYXTR2` transcript (short names go inside `--snapshot-dir`, or `.onyx/vault/unassigned/` if no snapshot dir). |
+| `--snapshot-dir <dir>` | `chat`, `run`, `replay`, `serve`, `doctor` | Snapshot directory for `snapshots.onyxpack` (short names resolve under `.onyx/vault/<dir>/`). |
 | `--snapshot-every <n>` | `chat`, `run`, `replay` | Also capture periodic `periodic` milestones every `<n>` ticks. |
 | `--max-snapshots <n>` | `chat`, `run`, `replay` | Opt-in sliding-window retention (keeps `init` + latest `n - 1` milestones). |
-| `-r, --resume <dir>` | `chat` | Resume from latest milestone (or `--tick <n>`) in `<dir>` (resolves short names in `.onyx/vault/`). |
-| `--tick <n>` | `inspect`, `chat --resume` | Specific tick to inspect or resume/fork from. |
+| `-r, --resume <dir>` | `chat`, `serve` | Resume from latest milestone (or `--tick <n>`) in `<dir>` (resolves short names in `.onyx/vault/`). |
+| `--tick <n>` | `inspect`, `chat --resume`, `serve --resume` | Specific tick to inspect or resume/fork from. |
 | `--fork-dir <dir>` | `chat --resume --tick`, `rewind --interactive` | Destination directory for forked snapshots (short names resolve under `.onyx/vault/`). |
 | `--truncate-future` | `chat --resume --tick`, `rewind` | Opt-in destructive truncation: overwrite source pack in place instead of creating a sibling fork. |
 | `--interactive`, `--tui` | `rewind` | Open interactive TUI at the restored tick instead of running headless. |

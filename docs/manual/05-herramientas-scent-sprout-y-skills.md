@@ -6,7 +6,7 @@ Este capítulo recoge el catálogo completo de las **24 herramientas** disponibl
 
 ---
 
-## 1. Catálogo Completo de las 23 Herramientas
+## 1. Catálogo Completo de las 24 Herramientas
 
 ### Herramientas de solo lectura y coordinación (sin aprobación)
 

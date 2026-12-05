@@ -41,8 +41,9 @@ The timeline is the product:
 ## Quick start
 
 ```bash
-# Build & install (requires Rust ≥ 1.85 and git on PATH)
-cargo install --path open-onyx
+# Install (requires Rust ≥ 1.85 and git on PATH)
+cargo install open-onyx
+# From source (repo root): cargo install --path open-onyx
 
 # Pick any provider
 $env:GEMINI_API_KEY  = "..."    # Google AI Studio        (PowerShell)

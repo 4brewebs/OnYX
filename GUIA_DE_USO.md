@@ -8,14 +8,14 @@ Guía práctica y de referencia rápida para instalar, configurar y utilizar **o
 
 ## 1. Instalación y arranque rápido
 
-Desde la raíz del repositorio OnYX puedes compilar o instalar el binario `openonyx`:
+Instala el binario `openonyx` (publicado en crates.io; requiere Rust ≥ 1.85 y Git en `PATH`):
 
 ```sh
-# Compilar en modo release
-cargo build --release -p open-onyx
+# Instalar globalmente en ~/.cargo/bin
+cargo install open-onyx
 
-# O instalar globalmente en ~/.cargo/bin
-cargo install --path open-onyx
+# O, desde la raíz del repositorio OnYX, compilar en modo release
+cargo build --release -p open-onyx
 ```
 
 Comprueba la instalación y el estado del entorno:
@@ -184,7 +184,7 @@ Por defecto `shell_exec` se ejecuta con `--sandbox workspace-write` y `--sandbox
 
 - `--sandbox <off|workspace-write|strict-container>`
 - `--sandbox-net <offline|localhost|unrestricted>`
-- `--auto-approve`: omite aprobaciones interactivas en `BUILD` (las reglas `deny` siguen vigentes y, si el *sandbox* estaba en `off`, sube automáticamente a `workspace-write` + `offline`).
+- `--auto-approve`: omite aprobaciones interactivas en `BUILD` (las reglas `deny` siguen vigentes y, si el *sandbox* estaba en `off`, sube automáticamente a `workspace-write` + `offline`). En **Windows**, `workspace-write` no aísla el filesystem a nivel kernel (badge `[SANDBOX:env+job (no-FS)]`): `openonyx` **rechaza el arranque** en esa combinación salvo que pases `--allow-unconfined-auto-approve` (aceptar el riesgo explícitamente) o uses `--sandbox strict-container` con `docker`/`podman` en `PATH` (`openonyx doctor` lo avisa).
 
 ---
 
@@ -250,7 +250,7 @@ Para ahorrar tokens al explorar repositorios grandes, openOnyx combina tres herr
 
 ### Orquestación de servicios (`sprout.toml`)
 
-Declara procesos locales y contenedores en `sprout.toml` (tienes una plantilla en `example-sprout.toml`) con dependencias `depends_on` y sondas reales (`ready_port`, `ready_log`, `ready_cmd`). El agente y tú podéis consultar `F3 Sprout`, `/services`, `/service <id>` o usar `service_start`, `service_stop`, `service_status`, `service_logs` y `service_exec`.
+Declara procesos locales y contenedores en `sprout.toml` (en la raíz del workspace; formato y ejemplos en el [capítulo 05 del manual](docs/manual/05-herramientas-scent-sprout-y-skills.md)) con dependencias `depends_on` y sondas reales (`ready_port`, `ready_log`, `ready_cmd`). El agente y tú podéis consultar `F3 Sprout`, `/services`, `/service <id>` o usar `service_start`, `service_stop`, `service_status`, `service_logs` y `service_exec`.
 
 ### Servidores MCP (`[mcp.servers.<name>]`)
 
