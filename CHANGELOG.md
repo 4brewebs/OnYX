@@ -4,6 +4,24 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+### Fixed (`open-onyx` — Glass-Box Graph viewer: empty-state overlay stayed visible over the graph (commit `3dc4adc`))
+
+- **Hide the "No topology yet" overlay once the first nodes arrive (`open-onyx/web/graph.css`)**: the JS already toggled `hidden` correctly on every frame (`graph.js`), but `.gb-empty { display: flex }` (author stylesheet) overrode the user-agent rule `[hidden] { display: none }`, so the empty-state overlay remained painted over the rendered graph after the SSE stream started delivering topology. Fix: a single rule `.gb-empty[hidden] { display: none; }` — pure display, zero logic. Scope audited: the graph viewer's 5 `hidden`-toggled elements are the only ones in the PWA, and only `.gb-empty` carried a `display` override.
+
+### Fixed (docs — `[[llm_profiles]]` supported-field list (commit `7eaaf77`))
+
+- **Corrected the supported fields in the EN/ES guides**: they listed `thinking_budget` and `allow_custom_auth_host`, but the parser (`onyx-workspace/src/llm_profile.rs`) rejects both as unknown keys (parse error → warning + zero profiles loaded). The real fields are `id`, `provider`, `model`, `effort`, `api_base`, `api_key_env`. Added note: the remote non-official-host opt-in is CLI-only by design (anti-exfiltration — `validate_api_base` never grants it from `config.toml`): pass `--allow-custom-auth-host` or `ONYX_ALLOW_CUSTOM_AUTH_HOST=1` at startup.
+
+### Changed (workspace — release 0.2.0 prep)
+
+- **Version bump**: `onyx-soul-agents`, `onyx-scent`, `onyx-workspace`, and `open-onyx` → `0.2.0` (the four crates with changes since the 0.1.1 release); `onyx-core` and `onyx-soul` stay at `0.1.0` (no changes — not republished).
+- **License attribution**: `LICENSE-MIT` copyright line (root + 6 crates) now reads `Lucas Serrano Pérez <lm.serrano.p@gmail.com>`; new `NOTICE` files (Apache 2.0 §4(d) mechanism, canonical license texts untouched) in the root + 6 crates.
+- **Product-oriented `open-onyx/README.md` rewrite** (crates.io landing) with the subcommand reference verified against the real binary `--help`; root READMEs (EN/ES) quickstart now `cargo install open-onyx` from crates.io (`--path` as from-source note).
+- **Docs audit vs real state**: manual 06 flag-table "applies to" column (ES+EN) corrected against the real `--help` of all 10 subcommands; manual 05 (ES) tool count 23 → 24; Windows `--auto-approve` hard gate + `--allow-unconfined-auto-approve` opt-out documented in the EN/ES user guides and the operational SKILL; dangling `example-sprout.toml` references replaced with the manual chapter 05 link.
+- **Repo layout**: `TRACEABILITY-MATRIX.md` moved to the repository root; `roadmapSDD/SDD-12-glass-box-graph.md` removed (no broken references).
+
 ### Security (`onyx-workspace` & `open-onyx` — ISSUE-43: Windows `workspace-write` does not confine the filesystem — honest badge, hard `--auto-approve` gate, startup banner)
 
 - **Honest `env+job (no-FS)` badge & `auto_approve_requires_opt_out` predicate (`onyx-workspace/src/sandbox.rs`, commit `844a885`)**: `SandboxMode::effective_badge(Win32Job)` now renders `env+job (no-FS)` (was `env+job`) so the TUI top bar, `doctor`, and approval surfaces state plainly that `workspace-write` on the Windows `Win32Job` driver provides `env_clear` + Job Objects **without kernel filesystem/network isolation**. New pure predicate `SandboxCapabilities::auto_approve_requires_opt_out(mode)` — `true` only for the degraded combination `WorkspaceWrite` + `Win32Job` (explicit `--sandbox off` promises no confinement and does not trigger; `strict-container` with docker/podman present does isolate and does not trigger; Linux/macOS with `bwrap`/`sandbox-exec` do not trigger). Unit tests pin both (`effective_badge_win32_job_marks_no_fs_isolation`, `auto_approve_gate_only_fires_on_degraded_workspace_write`) and a `#[cfg(windows)]` integration test **pins the current escape as a known limitation** (`issue43_windows_workspace_write_escape_to_user_profile_is_pinned_known_limitation`: a sandboxed `shell_exec` `Set-Content` to `%USERPROFILE%` outside the workspace succeeds today — that test is meant to go **red** when real kernel FS isolation lands, not to be "fixed" the other way).
