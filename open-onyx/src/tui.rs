@@ -1872,6 +1872,19 @@ impl TuiInner {
             .as_ref()
             .map(|p| p.sandbox.mode.effective_badge(native_driver))
             .unwrap_or("workspace");
+        // `issue-43`: si se aprueba un `shell_exec` y el sandbox efectivo no
+        // aísla FS/red, se muestra la nota en el prompt de aprobación.
+        let approval_sandbox_note = if approval_snapshot
+            .as_ref()
+            .is_some_and(|(_, _, tool, _)| tool == "shell_exec")
+            && sandbox_badge.starts_with("env+")
+        {
+            Some(format!(
+                "[SANDBOX:{sandbox_badge}] no kernel FS/network isolation — the command runs with your user permissions"
+            ))
+        } else {
+            None
+        };
         let untrusted = self
             .policy
             .as_ref()
@@ -2026,6 +2039,7 @@ impl TuiInner {
                         args,
                         diff_snapshot.as_deref(),
                         impact_snapshot.as_ref(),
+                        approval_sandbox_note.as_deref(),
                     );
                     let agent_tag = approval_agent_label
                         .as_deref()
@@ -2354,8 +2368,19 @@ pub(crate) fn build_approval_lines(
     args: &str,
     diff: Option<&str>,
     impact: Option<&ImpactAssessment>,
+    sandbox_note: Option<&str>,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    // `issue-43`: advertencia en el momento de la decisión cuando el sandbox
+    // efectivo no aísla filesystem/red (badges `env+job (no-FS)` / `env+pgid`).
+    if let Some(note) = sandbox_note {
+        lines.push(Line::from(Span::styled(
+            note.to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     if let Some(imp) = impact {
         let style = if imp.hard_threshold_hit {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
@@ -3337,6 +3362,7 @@ mod tests {
             r#"{"path":"src/engine.rs"}"#,
             Some(diff),
             Some(&impact),
+            None,
         );
 
         let backend = ratatui::backend::TestBackend::new(100, 10);
@@ -3364,6 +3390,32 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("+new"), "{rendered}");
+    }
+
+    /// `issue-43`: la nota de sandbox no-FS aparece como primera línea del
+    /// prompt de aprobación de `shell_exec` cuando el badge efectivo es
+    /// `env+*` (sin aislamiento kernel de FS/red); sin nota, la primera línea
+    /// es el impacto o el tool.
+    #[test]
+    fn approval_banner_shows_no_fs_sandbox_note_for_shell_exec_when_provided() {
+        let note = "[SANDBOX:env+job (no-FS)] no kernel FS/network isolation";
+        let lines = build_approval_lines(
+            "shell_exec",
+            r#"{"command":"pwsh -c x"}"#,
+            None,
+            None,
+            Some(note),
+        );
+        assert_eq!(lines.len(), 2);
+        let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(first.contains(note), "{first}");
+        let second: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(second.starts_with("shell_exec: "), "{second}");
+
+        let plain =
+            build_approval_lines("shell_exec", r#"{"command":"pwsh -c x"}"#, None, None, None);
+        let first_plain: String = plain[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(first_plain.starts_with("shell_exec: "), "{first_plain}");
     }
 
     // ============================================================

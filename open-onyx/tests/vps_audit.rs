@@ -91,6 +91,10 @@ fn launch(prefix: &[&str], extra: &[&str], api_base: &str, key_via_env: bool) ->
             api_base,
             "--trust-workspace",
             "--auto-approve",
+            // `issue-43`: el test opta explícitamente al auto-approve sin
+            // aislamiento duro (audita HTTP, no el sandbox); en Windows evita
+            // la puerta dura de arranque. En Linux/macOS la flag es un no-op.
+            "--allow-unconfined-auto-approve",
         ])
         .args(extra);
     if key_via_env {

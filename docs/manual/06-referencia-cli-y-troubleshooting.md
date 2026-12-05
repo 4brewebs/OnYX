@@ -42,7 +42,8 @@ openonyx [--help | -h | --version | -V]
 | `--allowed-hosts <a,b>` | `serve` | Allowlist estricta (opt-in) de valores de cabecera `Host` aceptados; un `Host` ausente o ajeno se rechaza con `421 Misdirected Request`. |
 | `--sandbox <off\|workspace-write\|strict-container>` | `chat`, `run`, `rewind` | Perfil de sandbox OS para `shell_exec` (default: `workspace-write`). |
 | `--sandbox-net <offline\|localhost\|unrestricted>` | `chat`, `run`, `rewind` | Política de red del sandbox (default: `offline`). |
-| `--auto-approve` | `chat`, `run`, `rewind` | Omite confirmaciones interactivas para herramientas mutantes (`deny` sigue aplicando y eleva sandbox `off` → `workspace-write` + `offline` salvo `--sandbox off`). |
+| `--auto-approve` | `chat`, `run`, `rewind` | Omite confirmaciones interactivas para herramientas mutantes (`deny` sigue aplicando y eleva sandbox `off` → `workspace-write` + `offline` salvo `--sandbox off`). **Se rechaza en el arranque si el sandbox efectivo no aísla FS/red (driver `win32-job` en Windows, `issue-43`), salvo que pases `--allow-unconfined-auto-approve`.** |
+| `--allow-unconfined-auto-approve` | `chat`, `run`, `rewind` | Opt-out explícito: permite `--auto-approve` aunque el sandbox efectivo no proporcione aislamiento kernel de FS/red (p. ej. `workspace-write` en Windows, badge `env+job (no-FS)`). |
 | `--ignore-deny` | `chat`, `run`, `rewind` | Desactiva explícitamente las reglas `[permissions].deny` de `.onyx/config.toml`. |
 | `--max-steps <n>` | `chat`, `run` | Límite de pasos por turno del agente raíz (default: `128` en `chat`, `64` en `run`; subagentes `32` por defecto). |
 | `--max-subagents <n>` | `chat`, `run`, `serve`, `rewind --interactive` | Máximo de worktrees Git en paralelo para subagentes asíncronos (default: `3`, o `ONYX_MAX_SUBAGENTS`). |
