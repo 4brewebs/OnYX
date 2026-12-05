@@ -41,8 +41,9 @@ La línea de tiempo es el producto:
 ## Primeros pasos
 
 ```bash
-# Compila e instala (requiere Rust ≥ 1.85 y git en PATH)
-cargo install --path open-onyx
+# Instala (requiere Rust ≥ 1.85 y git en PATH)
+cargo install open-onyx
+# Desde fuentes (raíz del repo): cargo install --path open-onyx
 
 # Elige cualquier proveedor
 $env:GEMINI_API_KEY  = "..."    # Google AI Studio        (PowerShell)
