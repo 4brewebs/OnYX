@@ -32,12 +32,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, test: false }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, test: false }
-          # OnYX nunca se ha probado en macOS ni en Windows: la suite debe
-          # pasar en esa misma plataforma o ese binario no se publica.
-          - { os: macos-14, target: aarch64-apple-darwin, test: true }
-          - { os: windows-2022, target: x86_64-pc-windows-msvc, test: true }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -48,8 +46,10 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
+      # La suite debe pasar en esta misma plataforma (OnYX nunca se ha
+      # probado en macOS ni en Windows); si falla, el job se corta aquí y
+      # este binario no se sube.
       - name: Tests en la plataforma de destino
-        if: matrix.test
         shell: bash
         run: cargo test --workspace --locked
       - name: Compilar openonyx
