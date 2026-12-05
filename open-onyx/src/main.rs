@@ -46,10 +46,11 @@ use onyx_soul_agents::{
     Transcript, Verb,
 };
 use onyx_workspace::{
-    McpRegistry, McpServerStatus, NetworkPolicy, PendingCheckpoints, SandboxMode, ToolSchema,
-    WorkspaceMode, WorkspaceModeHandle, WorkspacePolicy, WorkspaceToolBridge, WorkspaceTools,
-    evaluate_workspace_trust, graph_workspace_mode, list_trusted_workspaces, load_mcp_config,
-    revoke_workspace_trust, trust_workspace,
+    McpRegistry, McpServerStatus, NetworkPolicy, PendingCheckpoints, SandboxDriverKind,
+    SandboxMode, ToolSchema, WorkspaceMode, WorkspaceModeHandle, WorkspacePolicy,
+    WorkspaceToolBridge, WorkspaceTools, detect_sandbox_capabilities, evaluate_workspace_trust,
+    graph_workspace_mode, list_trusted_workspaces, load_mcp_config, revoke_workspace_trust,
+    trust_workspace,
 };
 use openai::{DEFAULT_OPENAI_MODEL, OpenAiResponder};
 use ops::{reconcile_rewind_effects, run_doctor, run_inspect};
@@ -89,6 +90,9 @@ struct CliArgs {
     allow_custom_auth_host: bool,
     trust_workspace: bool,
     auto_approve: bool,
+    /// `issue-43`: opt-out explícito del gate de `--auto-approve` en hosts donde
+    /// `workspace-write` no aísla el filesystem (Windows `Win32Job`).
+    allow_unconfined_auto_approve: bool,
     ignore_deny: bool,
     sandbox_mode: Option<SandboxMode>,
     sandbox_network: Option<NetworkPolicy>,
@@ -133,6 +137,7 @@ impl CliArgs {
             allow_custom_auth_host: false,
             trust_workspace: false,
             auto_approve: false,
+            allow_unconfined_auto_approve: false,
             ignore_deny: false,
             sandbox_mode: None,
             sandbox_network: None,
@@ -226,6 +231,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
     let mut allow_custom_auth_host = false;
     let mut trust_workspace_flag = false;
     let mut auto_approve = false;
+    let mut allow_unconfined_auto_approve = false;
     let mut ignore_deny = false;
     let mut sandbox_mode: Option<SandboxMode> = None;
     let mut sandbox_network: Option<NetworkPolicy> = None;
@@ -344,6 +350,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
                 web_allowed_hosts = items;
             }
             "--auto-approve" => auto_approve = true,
+            "--allow-unconfined-auto-approve" => allow_unconfined_auto_approve = true,
             "--ignore-deny" => ignore_deny = true,
             "--sandbox" => {
                 let s = args
@@ -622,6 +629,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
         allow_custom_auth_host,
         trust_workspace: trust_workspace_flag,
         auto_approve,
+        allow_unconfined_auto_approve,
         ignore_deny,
         sandbox_mode,
         sandbox_network,
@@ -649,7 +657,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
 }
 
 fn usage() -> String {
-    "Usage:\n  openonyx chat [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx run <goal> [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]\n  openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--ignore-deny] [--dry-run]\n  openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [--workspace <dir>] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-approve] [--trust-workspace] [--api-base <url>] [--allow-custom-auth-host] [--effort <low|medium|high>] [--thinking-budget <tokens>]\n  openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]\n  openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]\n  openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx [--help | -h | --version | -V]".to_string()
+    "Usage:\n  openonyx chat [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx run <goal> [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]\n  openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--dry-run]\n  openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [--workspace <dir>] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-approve] [--allow-unconfined-auto-approve] [--trust-workspace] [--api-base <url>] [--allow-custom-auth-host] [--effort <low|medium|high>] [--thinking-budget <tokens>]\n  openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]\n  openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]\n  openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx [--help | -h | --version | -V]".to_string()
 }
 
 fn help_text() -> String {
@@ -683,7 +691,9 @@ OPTIONS:
       --behind-tls         A TLS-terminating reverse proxy sits in front: enables exposed/secure mode (HSTS, `__Host-`/`Secure` cookies, `https` links) without trusting `X-Forwarded-Proto`
       --allowed-hosts <a,b>
                            Strict allowlist (opt-in) of accepted `Host` header values; a missing or foreign `Host` is rejected with `421 Misdirected Request`
-      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `shell_exec`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`)
+      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `shell_exec`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
+      --allow-unconfined-auto-approve
+                           Explicit opt-out (issue-43): allow `--auto-approve` even when the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write` with `win32-job`, badge `env+job (no-FS)`). Without it, startup is refused on that combination
       --ignore-deny        Explicitly bypass `[permissions].deny` rules loaded from `.onyx/config.toml`
       --sandbox <mode>     OS sandbox profile for `shell_exec`: `workspace-write` (default), `strict-container`, or `off`
       --sandbox-net <pol>  Network policy inside sandbox: `offline` (default), `localhost`, or `unrestricted`
@@ -2121,6 +2131,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy
             .sandbox
             .elevate_for_auto_approve(cli.sandbox_mode.is_some());
+    }
+    // `issue-43`: en Windows el driver `Win32Job` degrada `workspace-write`
+    // (el modo por defecto) a `env_clear` + Job Objects **sin** aislamiento de
+    // filesystem/red a nivel kernel (badge `env+job (no-FS)`). Con esa
+    // combinación, un `--auto-approve` sin supervisión permite que una
+    // inyección de prompt ejecute `shell_exec` fuera del workspace con los
+    // permisos de usuario, así que se rechaza el arranque salvo
+    // `--allow-unconfined-auto-approve` explícito. Un `--sandbox off`
+    // explícito no promete confinamiento (no dispara); `strict-container` con
+    // docker/podman presente sí aísla (no dispara).
+    let sandbox_caps = detect_sandbox_capabilities();
+    if cli.auto_approve
+        && !cli.allow_unconfined_auto_approve
+        && sandbox_caps.auto_approve_requires_opt_out(policy.sandbox.mode)
+    {
+        eprintln!(
+            "error: refusing to start: `--auto-approve` with sandbox `{mode}` on driver `{drv}` does not isolate filesystem or network (badge `{badge}`).\n\
+             A prompt injection could run `shell_exec` outside the workspace with your user permissions.\n\
+             Alternatives:\n\
+             - run without `--auto-approve` (interactive approvals), or\n\
+             - use hard isolation: `--sandbox strict-container` (docker/podman in PATH), or\n\
+             - explicitly accept the risk: `--allow-unconfined-auto-approve`",
+            mode = policy.sandbox.mode.as_str(),
+            drv = sandbox_caps.native_driver.as_str(),
+            badge = policy
+                .sandbox
+                .mode
+                .effective_badge(sandbox_caps.native_driver),
+        );
+        std::process::exit(2);
+    }
+    // `issue-43`: banner de arranque honesto — en cualquier modo que puede
+    // ejecutar `shell_exec`, deja explícito que en Windows la garantía
+    // efectiva del sandbox no incluye aislamiento de filesystem.
+    let offline_mode = matches!(
+        &cli.mode,
+        Mode::Doctor { .. } | Mode::Replay(_) | Mode::Inspect { .. }
+    ) || (matches!(
+        &cli.mode,
+        Mode::Rewind {
+            transcript: Some(_),
+            ..
+        }
+    ) && !cli.interactive)
+        || cli.dry_run;
+    if !offline_mode
+        && policy.sandbox.mode == SandboxMode::WorkspaceWrite
+        && sandbox_caps.native_driver == SandboxDriverKind::Win32Job
+    {
+        eprintln!(
+            "[openOnyx sandbox] Windows driver `win32-job`: `workspace-write` gives env_clear + Job Objects but NO kernel filesystem/network isolation (badge `env+job (no-FS)`). Use `--sandbox strict-container` (docker/podman) for hard isolation."
+        );
     }
     // `SDD-04 REQ-04.3`: descubrimiento MCP vivo solo en modos interactivos/en
     // vivo; `doctor` (auditoría propia) y los modos offline no lo cargan.
