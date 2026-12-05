@@ -2799,9 +2799,10 @@ fn sandbox_effective_badge_is_honest_and_process_job_terminates_process_tree() {
         SandboxMode::StrictContainer.effective_badge(SandboxDriverKind::Win32Job),
         "strict"
     );
+    // `issue-43`: el badge debe dejar claro que en Windows no hay aislamiento FS.
     assert_eq!(
         SandboxMode::WorkspaceWrite.effective_badge(SandboxDriverKind::Win32Job),
-        "env+job"
+        "env+job (no-FS)"
     );
     assert_eq!(
         SandboxMode::WorkspaceWrite.effective_badge(SandboxDriverKind::Bwrap),
@@ -2840,6 +2841,44 @@ fn sandbox_effective_badge_is_honest_and_process_job_terminates_process_tree() {
     std::thread::sleep(std::time::Duration::from_millis(200));
     job.terminate();
     let _ = child.wait();
+}
+
+/// `issue-43` — **pin de limitación conocida (Windows)**: `workspace-write`
+/// sobre el driver `Win32Job` (`env_clear` + Job Objects) **no** aísla el
+/// filesystem a nivel kernel, así que un `shell_exec` puede escribir fuera
+/// del workspace con los permisos de usuario. Este test *fija* el escape
+/// actual (escribir a `USERPROFILE` **funciona**) para que quede en rojo el
+/// día que llegue aislamiento FS real: en ese momento la aserción `exit_code:
+/// 0` fallará, y ese fallo es la señal deseada (no una regresión que
+/// "corregir" invirtiendo la aserción).
+#[cfg(windows)]
+#[test]
+fn issue43_windows_workspace_write_escape_to_user_profile_is_pinned_known_limitation() {
+    let dir = TempDir::new("issue43_pin");
+    let mut policy = WorkspacePolicy::new(&dir.0).unwrap();
+    policy.sandbox.mode = SandboxMode::WorkspaceWrite;
+    let tools = WorkspaceTools::new(policy);
+
+    let file = format!(
+        "{}\\onyx_issue43_pin_{}.tmp",
+        std::env::var("USERPROFILE").expect("USERPROFILE is set on Windows"),
+        std::process::id()
+    );
+    let set_cmd =
+        format!(r#"{{"command":"Set-Content -LiteralPath '{file}' -Value issue43-pin"}}"#);
+    let out = tools.execute("shell_exec", &set_cmd).unwrap();
+
+    // Pin del estado actual (issue-43): la escritura fuera del workspace
+    // SUCEDIÓ. Con aislamiento FS real, `exit_code` dejaría de ser 0 y este
+    // test debe fallar deliberadamente.
+    assert!(out.contains("exit_code: 0"), "{out}");
+    assert!(
+        std::path::Path::new(&file).exists(),
+        "expected escape file in USERPROFILE"
+    );
+    // Limpieza del artefacto del pin (no contaminar el perfil del usuario).
+    fs::remove_file(&file).unwrap();
+    assert!(!std::path::Path::new(&file).exists());
 }
 
 #[test]

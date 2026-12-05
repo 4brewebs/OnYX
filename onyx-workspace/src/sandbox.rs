@@ -59,8 +59,9 @@ impl SandboxMode {
 
     /// Etiqueta honesta del badge `[SANDBOX:<label>]` teniendo en cuenta el driver real del host:
     /// - En Linux (`bwrap`) y macOS (`sandbox-exec`), `WorkspaceWrite` ofrece aislamiento FS/red (`workspace`).
-    /// - En Windows (`Win32Job`), `WorkspaceWrite` ofrece `env_clear` + Job Objects (`env+job`), sin
-    ///   aislamiento de filesystem/red a nivel kernel.
+    /// - En Windows (`Win32Job`), `WorkspaceWrite` ofrece `env_clear` + Job Objects
+    ///   (`env+job (no-FS)`), **sin** aislamiento de filesystem/red a nivel kernel
+    ///   (`issue-43`: el modo por defecto no confina el filesystem en Windows).
     /// - Sin driver nativo de FS/red (`Landlock` sin `bwrap` o `None`), muestra `env+pgid`.
     pub fn effective_badge(self, driver: SandboxDriverKind) -> &'static str {
         match self {
@@ -68,7 +69,7 @@ impl SandboxMode {
             Self::StrictContainer => "strict",
             Self::WorkspaceWrite => match driver {
                 SandboxDriverKind::Bwrap | SandboxDriverKind::SandboxExec => "workspace",
-                SandboxDriverKind::Win32Job => "env+job",
+                SandboxDriverKind::Win32Job => "env+job (no-FS)",
                 SandboxDriverKind::Landlock | SandboxDriverKind::None => "env+pgid",
             },
         }
@@ -271,6 +272,26 @@ impl SandboxCapabilities {
                 SandboxDriverKind::Bwrap | SandboxDriverKind::SandboxExec
             ),
         }
+    }
+
+    /// `issue-43`: el `--auto-approve` sin supervisión solo es seguro cuando el modo
+    /// prometido se cumple a nivel de kernel. En `workspace-write` sobre un host
+    /// donde ese modo **degenera** — Windows (`Win32Job`: `env_clear` + Job Objects,
+    /// **sin** namespace de filesystem/red; badge `env+job (no-FS)`) — un `shell_exec`
+    /// corre con los permisos de usuario, y una inyección de prompt convierte el
+    /// auto-aprobado en una operación de fichero fuera del workspace sin fricción.
+    /// En ese caso el auto-approve exige opt-out explícito
+    /// (`--allow-unconfined-auto-approve`).
+    ///
+    /// Devuelve `true` (requiere opt-out) solo en la combinación degenerada:
+    /// `WorkspaceWrite` + driver `Win32Job`. `--sandbox off` explícito no promete
+    /// confinamiento (no dispara); `strict-container` con `docker`/`podman` presentes
+    /// sí aísla (no dispara); Linux/macOS con `bwrap`/`sandbox-exec` aíslan (no
+    /// dispara).
+    pub fn auto_approve_requires_opt_out(&self, mode: SandboxMode) -> bool {
+        mode == SandboxMode::WorkspaceWrite
+            && !self.is_hard_fs_net_isolated(mode)
+            && self.native_driver == SandboxDriverKind::Win32Job
     }
 }
 
@@ -1978,5 +1999,62 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "ProcessJob::terminate must kill shell and grandchild promptly instead of waiting 20s (took {elapsed:?})"
         );
+    }
+
+    /// `issue-43`: el badge de Windows debe marcar que no hay aislamiento FS
+    /// (`env+job (no-FS)`), no solo `env+job`.
+    #[test]
+    fn effective_badge_win32_job_marks_no_fs_isolation() {
+        use super::{SandboxDriverKind, SandboxMode};
+        assert_eq!(
+            SandboxMode::WorkspaceWrite.effective_badge(SandboxDriverKind::Win32Job),
+            "env+job (no-FS)"
+        );
+        assert_eq!(
+            SandboxMode::WorkspaceWrite.effective_badge(SandboxDriverKind::Bwrap),
+            "workspace"
+        );
+    }
+
+    /// `issue-43`: el gate de `--auto-approve` solo debe dispararse cuando
+    /// `workspace-write` degenera (Windows `Win32Job`): no en `off` explícito,
+    /// no en `strict-container` con docker/podman, y no en Linux/macOS aislados.
+    #[test]
+    fn auto_approve_gate_only_fires_on_degraded_workspace_write() {
+        use super::{SandboxCapabilities, SandboxDriverKind, SandboxMode};
+
+        let win32 = SandboxCapabilities {
+            native_driver: SandboxDriverKind::Win32Job,
+            container_cli: None,
+            notes: Vec::new(),
+        };
+        let win32_docker = SandboxCapabilities {
+            native_driver: SandboxDriverKind::Win32Job,
+            container_cli: Some("docker"),
+            notes: Vec::new(),
+        };
+        let bwrap = SandboxCapabilities {
+            native_driver: SandboxDriverKind::Bwrap,
+            container_cli: None,
+            notes: Vec::new(),
+        };
+        let none = SandboxCapabilities {
+            native_driver: SandboxDriverKind::None,
+            container_cli: None,
+            notes: Vec::new(),
+        };
+
+        // Windows degradado: `workspace-write` exige opt-out explícito.
+        assert!(win32.auto_approve_requires_opt_out(SandboxMode::WorkspaceWrite));
+        // `--sandbox off` explícito no promete confinamiento: sin gate.
+        assert!(!win32.auto_approve_requires_opt_out(SandboxMode::Off));
+        // `strict-container` con docker presente aísla de verdad: sin gate.
+        assert!(!win32_docker.auto_approve_requires_opt_out(SandboxMode::StrictContainer));
+        // `strict-container` sin CLI de contenedor: otro modo (doctor lo avisa);
+        // este gate solo cubre el `workspace-write` degradado.
+        assert!(!win32.auto_approve_requires_opt_out(SandboxMode::StrictContainer));
+        // Linux `bwrap` aísla; host sin driver: fuera de alcance de este gate.
+        assert!(!bwrap.auto_approve_requires_opt_out(SandboxMode::WorkspaceWrite));
+        assert!(!none.auto_approve_requires_opt_out(SandboxMode::WorkspaceWrite));
     }
 }
