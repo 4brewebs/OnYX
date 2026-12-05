@@ -2864,8 +2864,10 @@ fn issue43_windows_workspace_write_escape_to_user_profile_is_pinned_known_limita
         std::env::var("USERPROFILE").expect("USERPROFILE is set on Windows"),
         std::process::id()
     );
+    // Los backslashes de la ruta Windows deben escaparse en el JSON de args.
+    let file_json = file.replace('\\', "\\\\");
     let set_cmd =
-        format!(r#"{{"command":"Set-Content -LiteralPath '{file}' -Value issue43-pin"}}"#);
+        format!(r#"{{"command":"Set-Content -LiteralPath '{file_json}' -Value issue43-pin"}}"#);
     let out = tools.execute("shell_exec", &set_cmd).unwrap();
 
     // Pin del estado actual (issue-43): la escritura fuera del workspace
