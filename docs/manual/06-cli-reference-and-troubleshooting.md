@@ -42,7 +42,8 @@ openonyx [--help | -h | --version | -V]
 | `--allowed-hosts <a,b>` | `serve` | Strict allowlist (opt-in) of accepted `Host` header values; a missing or foreign `Host` is rejected with `421 Misdirected Request`. |
 | `--sandbox <off\|workspace-write\|strict-container>` | `chat`, `run`, `rewind` | OS sandbox profile for `shell_exec` (default: `workspace-write`). |
 | `--sandbox-net <offline\|localhost\|unrestricted>` | `chat`, `run`, `rewind` | Sandbox network policy (default: `offline`). |
-| `--auto-approve` | `chat`, `run`, `rewind` | Skip interactive approvals for mutating tools (`deny` rules still apply; sandbox elevates `off` → `workspace-write` + `offline` unless `--sandbox off`). |
+| `--auto-approve` | `chat`, `run`, `rewind` | Skip interactive approvals for mutating tools (`deny` rules still apply; sandbox elevates `off` → `workspace-write` + `offline` unless `--sandbox off`). **Refused at startup when the effective sandbox does not isolate FS/network (Windows `win32-job` driver, `issue-43`), unless `--allow-unconfined-auto-approve` is passed.** |
+| `--allow-unconfined-auto-approve` | `chat`, `run`, `rewind` | Explicit opt-out: allow `--auto-approve` even though the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write`, badge `env+job (no-FS)`). |
 | `--ignore-deny` | `chat`, `run`, `rewind` | Explicitly bypass `[permissions].deny` rules from `.onyx/config.toml`. |
 | `--max-steps <n>` | `chat`, `run` | Max root agent steps per turn (default: `128` in `chat`, `64` in `run`; subagents capped at `32` by default). |
 | `--max-subagents <n>` | `chat`, `run`, `serve`, `rewind --interactive` | Max parallel async subagent Git worktrees (default: `3`, or `ONYX_MAX_SUBAGENTS`). |

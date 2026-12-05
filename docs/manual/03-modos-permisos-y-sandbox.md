@@ -254,7 +254,7 @@ Toda ejecución de `shell_exec` (y los procesos locales de Sprout) pasa por la i
 ### Perfiles de sandbox (`--sandbox`)
 | Modo | Badge TUI | Comportamiento |
 | --- | --- | --- |
-| `workspace-write` *(default)* | `[SANDBOX:workspace]` (Linux `bwrap` / macOS `sandbox-exec`), `[SANDBOX:env+job]` (Windows) o `[SANDBOX:env+pgid]` | `env_clear()`, aislamiento nativo de escritura (en Linux/macOS), Win32 Job Objects / PGID, límites de memoria/PIDs y red `offline` por defecto. En Windows, usa `strict-container` para aislamiento fuerte de FS/red. |
+| `workspace-write` *(default)* | `[SANDBOX:workspace]` (Linux `bwrap` / macOS `sandbox-exec`), `[SANDBOX:env+job (no-FS)]` (Windows) o `[SANDBOX:env+pgid]` | `env_clear()`, aislamiento nativo de escritura (en Linux/macOS), Win32 Job Objects / PGID, límites de memoria/PIDs y red `offline` por defecto. **Windows: sin aislamiento kernel de FS/red** (`issue-43`) — usa `strict-container` para aislamiento fuerte. |
 | `strict-container` | `[SANDBOX:strict]` | Ejecuta el comando dentro de un contenedor OCI (`docker`, `nerdctl` o `podman`) montando el workspace. Ideal para automatización desatendida. |
 | `off` | `[SANDBOX:off]` | Desactiva el wrapper de sandbox OS (siguen activos `WorkspacePolicy`, timeout, limpieza de procesos y Control Plane RO). |
 
@@ -267,6 +267,8 @@ Toda ejecución de `shell_exec` (y los procesos locales de Sprout) pasa por la i
 
 ### Elevación automática con `--auto-approve`
 Si pasas `--auto-approve` y tu configuración tenía `mode = "off"`, `openonyx` **eleva automáticamente** el sandbox a `workspace-write` + `offline` para reducir el radio de impacto, salvo que pases explícitamente `--sandbox off` en la línea de comandos.
+
+**Puerta dura en Windows (`issue-43`):** como `workspace-write` con el driver `win32-job` **no** aísla el filesystem ni la red, `openonyx` **rechaza el arranque** con `--auto-approve` en esa combinación — una inyección de prompt podría ejecutar `shell_exec` fuera del workspace con tus permisos de usuario. Opciones: ejecutar sin `--auto-approve`, usar `--sandbox strict-container` (docker/podman en PATH) o aceptar el riesgo explícitamente con `--allow-unconfined-auto-approve`.
 
 ### Sanitización de entorno (`env_clear()`)
 Antes de arrancar un subproceso:

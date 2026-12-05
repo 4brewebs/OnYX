@@ -254,7 +254,7 @@ Every `shell_exec` call (and Sprout local process) runs on top of the shared `on
 ### Sandbox Profiles (`--sandbox`)
 | Mode | TUI Badge | Behavior |
 | --- | --- | --- |
-| `workspace-write` *(default)* | `[SANDBOX:workspace]` (Linux `bwrap` / macOS `sandbox-exec`), `[SANDBOX:env+job]` (Windows), or `[SANDBOX:env+pgid]` | `env_clear()`, OS write confinement (Linux/macOS), Win32 Job Objects / PGID, memory/PID limits, and `offline` network by default. On Windows, use `strict-container` for hard kernel FS/network isolation. |
+| `workspace-write` *(default)* | `[SANDBOX:workspace]` (Linux `bwrap` / macOS `sandbox-exec`), `[SANDBOX:env+job (no-FS)]` (Windows), or `[SANDBOX:env+pgid]` | `env_clear()`, OS write confinement (Linux/macOS), Win32 Job Objects / PGID, memory/PID limits, and `offline` network by default. **Windows: no kernel FS/network isolation** (`issue-43`) — use `strict-container` for hard isolation. |
 | `strict-container` | `[SANDBOX:strict]` | Executes commands inside an OCI container (`docker`, `nerdctl`, or `podman`) mounting the workspace. Ideal for unattended automation. |
 | `off` | `[SANDBOX:off]` | Disables OS sandbox wrapper (`WorkspacePolicy`, timeout, process cleanup, and Control Plane RO remain active). |
 
@@ -267,6 +267,8 @@ Every `shell_exec` call (and Sprout local process) runs on top of the shared `on
 
 ### Automatic Elevation Under `--auto-approve`
 When `--auto-approve` is passed and config had `mode = "off"`, `openonyx` **automatically elevates** the sandbox to `workspace-write` + `offline` unless you explicitly pass `--sandbox off` on the CLI.
+
+**Hard gate on Windows (`issue-43`):** because `workspace-write` on the `win32-job` driver does **not** isolate the filesystem or network, `openonyx` **refuses to start** with `--auto-approve` on that combination — a prompt injection could otherwise run `shell_exec` outside the workspace with your user permissions. Options: run without `--auto-approve`, use `--sandbox strict-container` (docker/podman in PATH), or explicitly accept the risk with `--allow-unconfined-auto-approve`.
 
 ### Strict Environment Sanitization (`env_clear()`)
 Before spawning any child process:
