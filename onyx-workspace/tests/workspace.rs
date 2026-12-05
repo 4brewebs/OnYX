@@ -35,19 +35,22 @@ impl Drop for TempDir {
     }
 }
 
-/// Ejecuta un `shell_exec` sandboxed y reintenta si `bwrap` falla **en el spawn**
-/// con `Creating new namespace failed: Resource temporarily unavailable`
-/// (EAGAIN de `unshare(CLONE_NEWUSER)`): bajo la carga del `cargo test
-/// --workspace` paralelo (CI), la creación concurrente de user-namespaces puede
-/// superar transitoriamente el tope del runner. `bwrap` falla *antes* de `exec`
-/// el comando, así que re-ejecutar la orden es seguro (no hay doble ejecución).
+/// Ejecuta un `shell_exec` sandboxed y reintenta si `bwrap` falla **en el
+/// spawn** con un EAGAIN transitorio. Firmas observadas en CI:
+/// `bwrap: Creating new namespace failed: Resource temporarily unavailable`
+/// (EAGAIN de `unshare(CLONE_NEWUSER)`: el tope de user-namespaces se supera
+/// transitoriamente bajo la carga del `cargo test --workspace` paralelo) y
+/// `bwrap: Can't fork for pid 1: Resource temporarily unavailable` (EAGAIN del
+/// `fork` de init dentro del namespace ya creado). `bwrap` falla *antes* de
+/// `exec` el comando, así que re-ejecutar la orden es seguro (no hay doble
+/// ejecución). El matcher cubre cualquier variante EAGAIN de `bwrap:`.
 fn run_sandboxed_shell(tools: &WorkspaceTools, cmd: &str) -> String {
     let mut out = tools.execute("shell_exec", cmd).unwrap();
-    for attempt in 1..=3 {
-        if !out.contains("Creating new namespace failed: Resource temporarily unavailable") {
+    for attempt in 1..=4 {
+        if !(out.contains("bwrap:") && out.contains("Resource temporarily unavailable")) {
             return out;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
+        std::thread::sleep(std::time::Duration::from_millis(300 * attempt as u64));
         out = tools.execute("shell_exec", cmd).unwrap();
     }
     out
