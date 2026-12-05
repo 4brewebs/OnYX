@@ -8,14 +8,14 @@ A practical quick-start and daily-workflow guide to installing, configuring, and
 
 ## 1. Installation & Quick Start
 
-Build or install the `openonyx` binary from the OnYX repository root:
+Install the `openonyx` binary (published on crates.io; requires Rust ≥ 1.85 and Git on `PATH`):
 
 ```sh
-# Build in release mode
-cargo build --release -p open-onyx
+# Install globally into ~/.cargo/bin
+cargo install open-onyx
 
-# Or install globally into ~/.cargo/bin
-cargo install --path open-onyx
+# Or, from the OnYX repository root, build in release mode
+cargo build --release -p open-onyx
 ```
 
 Verify your installation and workspace health:
@@ -184,7 +184,7 @@ By default, `shell_exec` runs under `--sandbox workspace-write` and `--sandbox-n
 
 - `--sandbox <off|workspace-write|strict-container>`
 - `--sandbox-net <offline|localhost|unrestricted>`
-- `--auto-approve`: skips interactive approvals in `BUILD` (`deny` rules still apply, and if the sandbox was `off`, it automatically upgrades to `workspace-write` + `offline`).
+- `--auto-approve`: skips interactive approvals in `BUILD` (`deny` rules still apply, and if the sandbox was `off`, it automatically upgrades to `workspace-write` + `offline`). On **Windows**, `workspace-write` does not isolate the filesystem at kernel level (badge `[SANDBOX:env+job (no-FS)]`): `openonyx` **refuses to start** on that combination unless you pass `--allow-unconfined-auto-approve` (explicitly accepting the risk) or use `--sandbox strict-container` with `docker`/`podman` in `PATH` (`openonyx doctor` tells you).
 
 ---
 
@@ -250,7 +250,7 @@ To save tokens on large codebases, openOnyx uses AST-powered navigation (`Rust`,
 
 ### Local Service & Container Orchestration (`sprout.toml`)
 
-Define local processes and containers in `sprout.toml` (see `example-sprout.toml` for a template) with `depends_on` ordering and real readiness probes (`ready_port`, `ready_log`, `ready_cmd`). Monitor them in `F3 Sprout`, via `/services` and `/service <id>`, or through `service_start`, `service_stop`, `service_status`, `service_logs`, and `service_exec`.
+Define local processes and containers in `sprout.toml` (at the workspace root; format and examples in [manual chapter 05](docs/manual/05-tools-scent-sprout-and-skills.md)) with `depends_on` ordering and real readiness probes (`ready_port`, `ready_log`, `ready_cmd`). Monitor them in `F3 Sprout`, via `/services` and `/service <id>`, or through `service_start`, `service_stop`, `service_status`, `service_logs`, and `service_exec`.
 
 ### MCP Servers (`[mcp.servers.<name>]`)
 
