@@ -97,7 +97,9 @@ api_base = "http://localhost:11434/v1"
 effort = "low"
 ```
 
-Supported `[[llm_profiles]]` fields: `id`, `provider`, `model`, `api_base`, `api_key_env`, `effort`, `thinking_budget`, `allow_custom_auth_host`. Inside a session, switch with `/profile <id>`, `/provider <gemini|openai|anthropic>`, `/model <name>`, or `/effort <auto|low|medium|high>`.
+Supported `[[llm_profiles]]` fields: `id`, `provider`, `model`, `effort`, `api_base`, `api_key_env`. Inside a session, switch with `/profile <id>`, `/provider <gemini|openai|anthropic>`, `/model <name>`, or `/effort <auto|low|medium|high>`.
+
+> **Remote non-official host opt-in:** the `allow_custom_auth_host` for sending your API key to a non-official HTTPS endpoint **is not declared in `config.toml`** (anti-exfiltration design: the parser rejects it as an unknown key). It is always passed at startup, via `--allow-custom-auth-host` or `ONYX_ALLOW_CUSTOM_AUTH_HOST=1`.
 
 ---
 
