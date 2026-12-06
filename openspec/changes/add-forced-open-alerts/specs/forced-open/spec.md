@@ -54,3 +54,10 @@ The counter SHALL be plain text ("· 1 alert", "· 2 alerts") with a visible bor
 #### Scenario: Protanopia
 - **WHEN** a capture is taken in protanopia with one alert
 - **THEN** "· 1 alert" is legible next to "Panels"
+
+### Requirement: Announcement texts
+Each trigger in `openspec/changes/add-forced-open-alerts/announcements.md` SHALL produce the stated effect and, when a text is given, SHALL announce that English literal once per deduplication key, to the region named there. Plan and Services MUST NOT be forced open.
+
+#### Scenario: Connection lost and restored
+- **WHEN** the SSE stream stays down for more than 30 s and later reopens
+- **THEN** `#sr-alert` receives "Connection lost — retrying." once, and after restore `#sr-status` receives "Connection restored."

@@ -21,7 +21,7 @@ Each item button SHALL have the same accessible name as the matching grid cell (
 - **THEN** every item shows glyph and state word and the selected item shows a non-colour marker (outline plus `aria-current`)
 
 ### Requirement: List movement keys
-The list SHALL be one Tab stop with roving focus among visible buttons and run summaries. ArrowUp and ArrowDown SHALL move to the previous or next visible item and MUST NOT call `preventDefault` when there is no target; Home and End SHALL go to the first and last item; PageUp and PageDown SHALL move by one viewport; Enter and Space SHALL activate natively.
+The list SHALL be one Tab stop with roving focus among visible buttons and run summaries. Keys, entry, geometry, interception and the render-window rule SHALL follow `openspec/changes/add-graph-list-view/keyboard.md`. When a key has no destination the viewer MUST NOT call `preventDefault`.
 
 #### Scenario: Enter the list
 - **GIVEN** no selection
@@ -34,7 +34,7 @@ The list SHALL be one Tab stop with roving focus among visible buttons and run s
 - **THEN** the event is not `defaultPrevented`
 
 ### Requirement: List run keys and interception limits
-ArrowRight on a closed run summary SHALL open it and focus its first member; ArrowLeft on a member SHALL focus its summary; Escape inside a run SHALL close it and focus the summary, otherwise it SHALL clear the selection. Keys with modifiers and keys from form controls MUST NOT be intercepted.
+ArrowRight, ArrowLeft and Escape SHALL follow `openspec/changes/add-graph-list-view/keyboard.md`. Keys with modifiers and keys from form controls MUST NOT be intercepted.
 
 #### Scenario: Run navigation
 - **GIVEN** focus on a closed run summary

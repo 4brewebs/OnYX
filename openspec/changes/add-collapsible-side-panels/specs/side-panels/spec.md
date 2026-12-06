@@ -50,7 +50,7 @@ When the sidebar is closed on a wide screen, the script SHALL mark `#side-host` 
 - **THEN** the app keeps working and the sidebar stays closed
 
 ### Requirement: No feature removed
-Every control listed in the SDD-P §2 inventory SHALL stay reachable with at most two activations from the initial state, on E and on M, and SHALL perform its action.
+Every control listed in the inventory at `openspec/changes/add-collapsible-side-panels/inventory.md` SHALL stay reachable with at most two activations from the initial state, on E and on M, and SHALL perform its action. Row 16 (`nav.mobile-tabs`) is removed in 0.2.1 (its function moves to the Panels drawer) and is not required to remain as a control.
 
 #### Scenario: Inventory walk
 - **GIVEN** the inventory encoded as rows of selector, path, action and observable result

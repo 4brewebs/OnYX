@@ -39,9 +39,26 @@ Changes without their own mocks link to the closest one from their `proposal.md`
 
 The repository limit is 1 MB per file inside `design/`. Checked on every file, including `_mock-src/pwa-0.2.1/assets/` and `before/`: the largest is `add-collapsible-side-panels/01-escritorio-plegado.png` at 815152 bytes (796.0 KiB); 37 files, 5314481 bytes in total (5.07 MiB). No file exceeds 1 MB, so no recompression was needed.
 
-## Regenerating the mocks
+## Mock tooling (not part of the product)
 
-`_mock-src/pwa-0.2.1/shoot.js` renders every mock PNG from the HTML sources and writes each one into the folder of its owning change (the `OWNER` map at the top of the script). It is a **designer tool**; it is not part of the product, CI or the front test chain (product front tests use only Chrome headless from Rust, see the change `add-front-chrome-headless-tests`).
+The files under `_mock-src/pwa-0.2.1/` listed below are designer tools. They exist only to regenerate the mock PNGs and, in `before/`, the two real v0.2.0 captures. Nothing in the project compiles or executes them. They are not product, CI or test-chain dependencies, and they add no package to the repository.
+
+| File | Role |
+|---|---|
+| `shoot.js` | Renders every mock PNG from the HTML sources and writes each one into the folder of its owning change (the `OWNER` map at the top of the script). |
+| `before/capture.js` | Drives a local Chrome to produce `real-before-graph.png` against a local `openonyx serve`. |
+| `before/zoom.js` | Same stack, produces `real-before-zoom.png`. |
+| `before/fake.py` | Scripted OpenAI-compatible model server (Python 3, standard library only) used for those real captures. |
+| `before/setup.sh` | Builds the scratch git workspace and config under `/tmp` that the real capture uses. |
+
+They need:
+
+- Node.js, to run `shoot.js`, `before/capture.js` and `before/zoom.js`.
+- The `puppeteer-core` package installed **outside** the repo. The scripts do `require(process.env.PUPPETEER_CORE || 'puppeteer-core')`.
+- A local Chrome binary. The scripts read `CHROME_BIN` and default to `/usr/bin/google-chrome`.
+- Python 3 for `fake.py` (stdlib only: `http.server`, `json`, `sys`, `time`). No pip package.
+
+How they are launched (read from the scripts themselves):
 
 ```
 cd design/_mock-src/pwa-0.2.1
@@ -49,9 +66,15 @@ PUPPETEER_CORE=/path/to/node_modules/puppeteer-core CHROME_BIN=/usr/bin/google-c
 PUPPETEER_CORE=... node shoot.js 04                                                                           # only names starting with 04
 ```
 
-Notes:
-- Needs Node and `puppeteer-core` outside the repo (nothing is added to the project) and a Chrome binary; the PNGs were generated with Chrome 156 headless at 1440x900 @2x (desktop), 360x740 @3x touch (phone) and 1160x900 / 2200x900 @2x for the chat-on-disk and before/after pages.
+`before/capture.js` and `before/zoom.js` use the same `PUPPETEER_CORE` / `CHROME_BIN` variables and talk to `http://127.0.0.1:18788` (a local `openonyx serve`). Launch them as `node capture.js` and `node zoom.js` from `before/`, with that server already running. `fake.py` takes the listen port as `sys.argv[1]`: `python3 fake.py <port>`.
+
+The PNGs were generated with Chrome 156 headless at 1440x900 @2x (desktop), 360x740 @3x touch (phone) and 1160x900 / 2200x900 @2x for the chat-on-disk and before/after pages. Product front tests use only Chrome headless from Rust (see the change `add-front-test-fixtures`); they do not run these scripts.
+
+## Regenerating the mocks
+
+Further notes for `shoot.js` (launch command is in the section above):
+
 - `05` embeds `../../add-graph-lanes-grid/04-grafo-carriles.png`, so regenerate `04` first (the script does it in order).
 - Regeneration was verified byte-identical for all ten PNGs on 2026-12-06.
 - `assets/` holds copies of `open-onyx/web/styles.css`, `graph.css` and `logo.jpg` at `add4345` (the design tokens the mocks use). Refresh them from the repo when the tokens change.
-- `before/` holds the two real v0.2.0 captures and the scripts that produced them (`setup.sh` builds a scratch workspace under `/tmp`, `fake.py` is a stdlib scripted model, `capture.js` and `zoom.js` drive Chrome against a local `openonyx serve` built at `add4345`). The credentials in them are throwaway mock values.
+- The credentials in `before/capture.js` and `before/zoom.js` are throwaway mock values.

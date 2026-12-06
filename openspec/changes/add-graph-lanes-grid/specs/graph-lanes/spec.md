@@ -35,7 +35,7 @@ Above the timeline the viewer SHALL show a shelf with categories Agents, Tools, 
 - **THEN** `fs_write` cells have `data-dim`, the summary reads "Filter: fs_read ✕", and pressing the chip again clears it with focus still on the chip
 
 ### Requirement: Grid keyboard model
-The grid SHALL be a single Tab stop with roving `tabindex`. Arrow keys, Home, End, Ctrl+Home, Ctrl+End, PageUp and PageDown SHALL move focus as in SDD-G §9.1; Enter or Space SHALL activate the cell; Escape SHALL collapse the current group or clear the selection. When a key has no destination the viewer MUST NOT call `preventDefault`. Keys with modifiers (except Ctrl+Home/End) and keys typed in form controls MUST NOT be intercepted, and there SHALL be no single-letter shortcuts.
+The grid SHALL be a single Tab stop with roving `tabindex`. Keys, entry, geometry, candidates, focus, interception and the render-window rule SHALL follow `openspec/changes/add-graph-lanes-grid/keyboard.md`. When a key has no destination the viewer MUST NOT call `preventDefault`. There SHALL be no single-letter shortcuts.
 
 #### Scenario: Edge of the grid
 - **GIVEN** focus on the last cell of the last row
@@ -54,7 +54,7 @@ The grid SHALL expose `aria-rowcount` (rows plus header), `aria-colcount` (colum
 - **THEN** it finds `grid` → `row` → `rowheader`/`gridcell` → `button`, and no `img` ancestor around the view
 
 ### Requirement: Targeted announcements
-`#gb-sr-status` SHALL be the only live region of the graph page, SHALL announce exactly the events of SDD-G §9.3 (stream lost and restored, new approval, new tool error with a 2 s rate limit and "N new tool errors" summary, enter and leave historical mode, command queued, timeline rebuilt, group expanded or collapsed), and MUST NOT announce normal tick advance or new `ok` cells. The header MUST NOT be `aria-live`.
+`#gb-sr-status` SHALL be the only live region of the graph page and SHALL announce exactly the events and English literals in `openspec/changes/add-graph-lanes-grid/announcements.md`. It MUST NOT announce normal tick advance or new `ok` cells. The header MUST NOT be `aria-live`.
 
 #### Scenario: Quiet stream
 - **WHEN** 60 normal frames arrive
@@ -74,11 +74,11 @@ At 360x740 touch the viewer SHALL open on Lanes with horizontal finger scroll an
 - _Reference mock: [07-movil-grafo.png](../../../../../design/add-graph-lanes-grid/07-movil-grafo.png)_
 
 ### Requirement: Contrast, motion and security
-Text in cells SHALL use `--ink-primary` at >= 4.5:1 on its background and borders and focus >= 3:1 in both themes; `--gb-ink-3` MUST NOT be used as text on the dark card. With `prefers-reduced-motion: reduce` no transition or animation runs. Labels are text only.
+Text in cells SHALL use `--ink-primary` at >= 4.5:1 on its background and borders and focus >= 3:1 in both themes; `--gb-ink-3` MUST NOT be used as text on the dark card. Contrast pairs SHALL follow `openspec/changes/add-graph-lanes-grid/contrast.md`. With `prefers-reduced-motion: reduce` no transition or animation runs. Labels are text only.
 
 #### Scenario: Token contrast test
-- **WHEN** a test reads computed tokens in both themes and applies the WCAG formula to each pair of SDD-G §10.3
-- **THEN** every pair marked allowed meets its ratio
+- **WHEN** a test reads computed tokens in both themes and applies the WCAG formula to each required pair in `openspec/changes/add-graph-lanes-grid/contrast.md`
+- **THEN** every required pair meets its minimum, and no forbidden pair is used in the role listed
 
 #### Scenario: Reduced motion
 - **WHEN** reduced motion is emulated and the view changes

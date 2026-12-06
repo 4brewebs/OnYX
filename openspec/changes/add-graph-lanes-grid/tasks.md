@@ -7,7 +7,7 @@
 
 - [ ] 2.1 `open-onyx/web/graph.js`: render lanes from `OnyxGraphLayout` model; per-zone signatures; no per-frame inspector repaint.
 - [ ] 2.2 `open-onyx/web/graph.js`: shelf chips as `<button aria-pressed>`, single active filter, "Filter: tool ✕" summary text, `data-dim` plus "(filtered)" in the region's accessible name.
-- [ ] 2.3 `open-onyx/web/graph.js`: roving-focus keyboard model, `aria-*` semantics, announcements via `#gb-sr-status` (texts of SDD-G §9.3).
+- [ ] 2.3 `open-onyx/web/graph.js`: roving-focus keyboard model, `aria-*` semantics, announcements via `#gb-sr-status` with the event table and literals of `openspec/changes/add-graph-lanes-grid/announcements.md`.
 - [ ] 2.4 `open-onyx/web/graph.js`: mobile touch scroll; initial scroll to the most recent column only on the first frame.
 
 ## 3. Tests (Chrome headless)
