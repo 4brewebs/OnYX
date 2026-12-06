@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Shared fixtures, scenarios, profiles and checks for front tests
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-P rev 4 §15; SDD-G rev 4 §18

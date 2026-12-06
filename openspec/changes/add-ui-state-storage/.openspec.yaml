@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Versioned onyx.ui.v1 localStorage record with read-modify-write
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-P rev 4 §5; SDD-G rev 4 §16; P-U3

@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Default Lanes view: keyboard- and screen-reader-operable 2D timeline
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §4, §8-§10, §12; G-U4, G-U5, G-U11

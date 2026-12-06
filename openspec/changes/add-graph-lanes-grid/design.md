@@ -1,0 +1,11 @@
+Design mocks: [04](../../../design/add-graph-lanes-grid/04-grafo-carriles.png), [07](../../../design/add-graph-lanes-grid/07-movil-grafo.png), [08](../../../design/add-graph-lanes-grid/08-grafo-protanopia.png).
+
+## Decisions
+
+- **DOM, not SVG/canvas** for Lanes and List: native buttons, text and focus; guide `accessibility` ("Don't attach keyboard handlers to native interactive elements"). `2d-panning` and `expose-canvas-content-to-browser-features` are volatile guides, not unlocked, their APIs not used.
+- **Shapes (no colour dependence).** `llm` capsule (`border-radius: 999px`, solid 1.5px, glyph `❝`); `calls` rectangle (glyph `▶`); `unplaced` dotted rectangle (`?`). Call states: `ok` solid `✓ ok`; `dedup` solid plus dashed 3px bottom strip `≡ dedup t{n}`; `error` double 4px `✖ error`; `denied` dashed 2px `⊘ denied`; `running` dotted 2px `… running`; `waiting` solid 3px `‖ approval`; `orphan` dotted 1px `· no reply`. Fill colours (`*-soft`) are reinforcement; text uses `--ink-primary`.
+- **Grid semantics.** `role="grid"` with `aria-rowcount` = rows + header, `aria-colcount` = columns + 1, `aria-colindex`/`aria-rowindex` everywhere (so "column 37 of 120" works under windowing). `rowheader` "Tool calls · #3 root", `columnheader` "t3077" or "milestone t3077, tag …". `aria-selected="true"` only on the selected gridcell.
+- **Keyboard.** Roving tabindex, one Tab stop. Arrows move within a row or to the adjacent row (horizontal overlap first, then spatial-navigation distance); Home/End row ends; Ctrl+Home/End grid ends; PageUp/PageDown one viewport; Enter/Space native click; Escape collapses a group or clears selection. When there is no target the key is not `preventDefault`ed (native scroll). Rects are read on every key press, never cached (guide `spatial-navigation`). No single-letter shortcuts; modifier and form-control keys are not intercepted.
+- **Zone signatures.** Header, shelf, grid, inspector, scrubber each repaint only when their signature changes (SDD-G §11.1).
+- **Contrast.** Every ✓ row of SDD-G §10.3 holds in both themes; `--gb-ink-3` is never used on the dark card.
+- **Guides.** `spatial-navigation`, `accessibility`, `color`, `motion`, `toolbar`, `html`, `responsive-design`, `size-aware-styling`.
