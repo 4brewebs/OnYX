@@ -1,0 +1,125 @@
+name: Release binaries
+
+# Compila `openonyx` para cada plataforma, pasa la suite en esa misma
+# plataforma y adjunta los binarios con su SHA-256 a la GitHub Release del
+# tag. La release tiene que existir antes (se crea a mano al publicar).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag existente al que adjuntar binarios (p. ej. v0.2.0); sobrescribe los que ya haya"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.85.1"
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    # Solo en el repo original: un fork con el mismo tag no publica nada.
+    if: github.repository == '4brewebs/OnYX'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc }
+    steps:
+      - name: Validar tag
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag inválido: '$TAG' (se espera vX.Y.Z)"
+            exit 1
+          fi
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Instalar Rust 1.85
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      # La suite debe pasar en esta misma plataforma (OnYX nunca se ha
+      # probado en macOS ni en Windows); si falla, el job se corta aquí y
+      # este binario no llega a la release.
+      - name: Tests en la plataforma de destino
+        shell: bash
+        run: cargo test --workspace --locked --release
+      - name: Compilar openonyx
+        shell: bash
+        run: cargo build --release --locked -p open-onyx --bin openonyx --target ${{ matrix.target }}
+      - name: Empaquetar
+        shell: bash
+        run: |
+          name="openonyx-${TAG}-${{ matrix.target }}"
+          mkdir -p dist-release "$name"
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          cp "target/${{ matrix.target }}/release/openonyx${ext}" "$name/"
+          cp LICENSE-MIT LICENSE-APACHE README.md "$name/"
+          if [[ -n "$ext" ]]; then
+            7z a -tzip "dist-release/$name.zip" "$name" > /dev/null
+            archive="$name.zip"
+          else
+            tar -czf "dist-release/$name.tar.gz" "$name"
+            archive="$name.tar.gz"
+          fi
+          cd dist-release
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: openonyx-${{ matrix.target }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  # Único job con permiso de escritura: no compila ni ejecuta código del
+  # repo, solo sube lo que dejaron los builds que pasaron sus tests.
+  upload:
+    needs: build
+    # Sube los targets que salieron bien aunque otro haya fallado.
+    if: ${{ !cancelled() && github.repository == '4brewebs/OnYX' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: openonyx-*
+          path: dist-release
+          merge-multiple: true
+      - name: Subir a la release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::No existe la release $TAG: créala primero y relanza el workflow a mano."
+            exit 1
+          fi
+          shopt -s nullglob
+          files=(dist-release/*)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::Ningún target pasó sus tests: no hay nada que subir."
+            exit 1
+          fi
+          # Solo el lanzamiento manual sobrescribe binarios ya publicados.
+          clobber=()
+          [[ "${{ github.event_name }}" == "workflow_dispatch" ]] && clobber=(--clobber)
+          gh release upload "$TAG" "${files[@]}" "${clobber[@]}"
