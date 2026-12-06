@@ -4,7 +4,7 @@
 
 See proposal.md (Why). Facts at add4345: `SandboxConfig::default` sets `max_pids: Some(128)` (`onyx-workspace/src/sandbox.rs:325`). `apply_resource_limits` (`:1947-1965`) registers a `pre_exec` that calls `rlimits::set_limit(RLIMIT_NPROC, pids)` (soft = `min(target, hard)`, `:1914-1938`). It is called for mode `off` (`:1315`), Linux without bwrap (`:1338`), macOS without sandbox-exec (`:1350`), the remaining path (`:1367`), the **bwrap runner** (`:1549`, comment `:1548`: the rlimits are inherited by the sandboxed shell) and the sandbox-exec runner (`:1596`). Sprout uses the same limits (`sprout.rs:1444`, `:1516`, `:2103`). `strict-container` uses `--pids-limit` (`:1431-1432`); Windows uses a job object (`:1791-1794`). The FIX-39 test avoids the defect with `PIDS = 30_011` (`onyx-workspace/tests/vps_audit.rs:113-120`).
 
-Measurements (dev box, kernel 6.12, 8 cores; `/workspace/lince-eval/fix-100-evidence/`): `cargo test --workspace` 223–255 tasks, `cargo build -j32` 181, node/npm/git ≤ 13. Inside `unshare --user --map-current-user`, `RLIMIT_NPROC=L` allows L−1 tasks regardless of 600+ tasks outside; inside bwrap with `prlimit` applied inside, L−2. cgroup v2 exists but is not delegated (not writable) on this box.
+Measurements (dev box, kernel 6.12, 8 cores; raw evidence kept outside the repository): `cargo test --workspace` 223–255 tasks, `cargo build -j32` 181, node/npm/git ≤ 13. Inside `unshare --user --map-current-user`, `RLIMIT_NPROC=L` allows L−1 tasks regardless of 600+ tasks outside; inside bwrap with `prlimit` applied inside, L−2. cgroup v2 exists but is not delegated (not writable) on this box.
 
 ## Goals / Non-Goals
 

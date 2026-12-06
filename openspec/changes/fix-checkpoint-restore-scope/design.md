@@ -2,7 +2,7 @@
 
 ## Context
 
-See proposal.md. At add4345 the checkpoint runs `git add -A -- . :(exclude)…` from the workspace directory with `GIT_INDEX_FILE` pointing at a **non-existent** temp file (`state.rs:268-290`), so the tree holds only the workspace subtree. Restore runs `git read-tree --reset -u <tree>` from the workspace directory (`:354-357`), which applies to the whole repository, then `git reset --quiet HEAD` when HEAD exists (`:362-372`). Evidence [E]: `/workspace/lince-eval/workspace-panel-evidence/git-experiments.{sh,out}` (`git-experiments.out:22`: other file deleted).
+See proposal.md. At add4345 the checkpoint runs `git add -A -- . :(exclude)…` from the workspace directory with `GIT_INDEX_FILE` pointing at a **non-existent** temp file (`state.rs:268-290`), so the tree holds only the workspace subtree. Restore runs `git read-tree --reset -u <tree>` from the workspace directory (`:354-357`), which applies to the whole repository, then `git reset --quiet HEAD` when HEAD exists (`:362-372`). Evidence [E]: reproduced in a local git experiment by the spec author (a file outside the workspace was deleted on restore); the evidence script is not part of the repository.
 
 ## Goals / Non-Goals
 
