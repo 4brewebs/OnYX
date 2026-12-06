@@ -74,7 +74,7 @@ At 360x740 touch the viewer SHALL open on Lanes with horizontal finger scroll an
 - _Reference mock: [07-movil-grafo.png](../../../../../design/add-graph-lanes-grid/07-movil-grafo.png)_
 
 ### Requirement: Contrast, motion and security
-Text in cells SHALL use `--ink-primary` at >= 4.5:1 on its background and borders and focus >= 3:1 in both themes; `--gb-ink-3` MUST NOT be used as text on the dark card. Contrast pairs SHALL follow `openspec/changes/add-graph-lanes-grid/contrast.md`. With `prefers-reduced-motion: reduce` no transition or animation runs. Labels are text only.
+Text in cells SHALL use `--gb-card-ink` (graph token; same values as `--ink-primary`) at >= 4.5:1 on its background and borders and focus >= 3:1 in both themes; `--gb-ink-3` MUST NOT be used as text on the dark card. Contrast pairs SHALL follow `openspec/changes/add-graph-lanes-grid/contrast.md`. With `prefers-reduced-motion: reduce` no transition or animation runs. Labels are text only.
 
 #### Scenario: Token contrast test
 - **WHEN** a test reads computed tokens in both themes and applies the WCAG formula to each required pair in `openspec/changes/add-graph-lanes-grid/contrast.md`
