@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: List presentation of the same graph events
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §8.4.2, §9.4; G-U13

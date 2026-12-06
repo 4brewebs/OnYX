@@ -1,0 +1,10 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Push event workspace on the chat SSE stream with counts and the per-tick history
+affected_areas:
+  - open-onyx/web
+  - open-onyx/workspace_view
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §5.3.1, §5.3.4, unit U4 (+ history ring of U2); decisions L-1, L-2
+x-depends-on: add-workspace-refresh-triggers

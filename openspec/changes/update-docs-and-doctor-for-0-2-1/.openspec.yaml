@@ -1,0 +1,10 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Document the 0.2.1 features and limits honestly, and make doctor say the workspace panel needs git
+affected_areas:
+  - docs
+  - open-onyx/doctor
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 U13 and §9 (L-1..L-14)
+x-depends-on: all other 0.2.1 changes (lands last)

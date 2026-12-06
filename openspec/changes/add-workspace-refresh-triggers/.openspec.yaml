@@ -1,0 +1,11 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Recompute the live workspace view after writing tool calls, on session ticks and after rewinds, without polling
+affected_areas:
+  - open-onyx/workspace_view
+  - open-onyx/web
+  - onyx-workspace/bridge
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §5.3.2, §5.3.3, §4.2, unit U2 (triggers and bridge hook); decision L-1
+x-depends-on: add-workspace-status-endpoint

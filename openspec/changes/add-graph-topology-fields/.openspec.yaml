@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Add memory facts (mem_kind, mem_seq, mem_tick, mem_tool, mem_agent) and is_root to topology v1, additively
+affected_areas:
+  - open-onyx/graph_proj
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 U10 (R-G1..R-G5, R-G9), decisions D-14, D-17; SDD-G rev 4 §3

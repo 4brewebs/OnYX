@@ -1,0 +1,10 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Serve GET /api/v1/workspace/status, the live list of files that differ from git HEAD
+affected_areas:
+  - open-onyx/workspace_view
+  - open-onyx/web
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §5.1.1, §5.1.2, §5.5-§5.8, units U1 (status part), U2 (watcher core), U3 (status route + D-6 guard)
+x-depends-on: fix-sandbox-pids-limit

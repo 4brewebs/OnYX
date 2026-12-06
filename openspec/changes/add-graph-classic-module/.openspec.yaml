@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Move the v0.2.0 SVG graph into graph-classic.js as the Classic mode
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §8.4.3; G-U12, G-U15

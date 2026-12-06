@@ -1,0 +1,9 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Rewind and undo only touch the workspace prefix and never change the user's git index
+affected_areas:
+  - onyx-workspace/state
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-fixes.md FIX-101 (R-2 + R-11); SDD-workspace-panel.md v3 D-8
+x-blocks: release tag 0.2.1

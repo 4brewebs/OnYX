@@ -1,0 +1,44 @@
+# web-static-assets Specification
+
+## Purpose
+
+Describes how `openonyx serve` serves the embedded PWA assets (chat and graph pages, scripts, styles, manifest, icons). Baseline written from `open-onyx/src/web.rs` at add4345 (v0.2.0).
+
+## Requirements
+
+### Requirement: Embedded assets
+
+The system SHALL serve the PWA assets from bytes embedded in the binary at build time; no file is read from disk to serve them.
+
+#### Scenario: Assets without a web directory
+
+- **GIVEN** the `openonyx` binary run from a directory without `open-onyx/web/`
+- **WHEN** a client requests `/app.js`
+- **THEN** the server answers 200 with the embedded script
+
+### Requirement: Exact content types for scripts
+
+The system SHALL serve `/app.js` and `/graph.js` with `Content-Type: application/javascript; charset=utf-8`.
+
+#### Scenario: Graph script content type
+
+- **WHEN** a client requests `/graph.js`
+- **THEN** the response has status 200 and `Content-Type: application/javascript; charset=utf-8`
+
+### Requirement: Public static routes
+
+The system SHALL serve `/`, `/index.html`, `/styles.css`, `/app.js`, `/graph`, `/graph.html`, `/graph.js`, `/graph.css`, `/manifest.webmanifest`, `/icon.svg`, `/logo.jpg`, `/favicon.ico` and `/api/v1/health` without authentication; any other path requires authentication.
+
+#### Scenario: Unknown static path
+
+- **WHEN** an unauthenticated client requests `/graph-unknown.js`
+- **THEN** no embedded asset is returned
+
+### Requirement: Strict CSP with Trusted Types
+
+The system SHALL send on every page response a Content-Security-Policy with `script-src 'self'` and `require-trusted-types-for 'script'`.
+
+#### Scenario: Graph page CSP
+
+- **WHEN** a client requests `/graph`
+- **THEN** the CSP header contains `script-src 'self'` and `require-trusted-types-for 'script'`

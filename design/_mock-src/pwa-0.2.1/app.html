@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOCK openOnyx 0.2.1 — PWA</title>
+<link rel="stylesheet" href="assets/styles.css">
+<link rel="stylesheet" href="mock.css">
+</head>
+<body>
+<div class="mock-frame app-shell" id="frame">
+  <header class="topbar" id="topbar">
+    <div class="topbar-brand">
+      <button id="brand-orbit-btn" type="button" class="brand-orbit-btn" aria-label="Pause logo rotation"><img id="brand-logo" class="brand-logo" src="assets/logo.jpg" alt="openOnyx emblem" width="36" height="36"></button>
+      <div class="brand-meta"><div class="brand-title-row"><h1 class="brand-title">openOnyx</h1><span id="conn-pill" class="pill pill-live"><span class="conn-dot" aria-hidden="true">●</span> Live</span></div></div>
+    </div>
+    <div class="topbar-chips" aria-label="Session alerts">
+      <button id="ctx-chip" type="button" class="pill pill-warn" popovertarget="session-menu"><span class="g" aria-hidden="true">▲</span> ctx 84%</button>
+    </div>
+    <div class="topbar-actions">
+      <button id="panels-btn" type="button" class="icon-btn" aria-controls="side-column" aria-expanded="true" aria-label="Panels"><span class="btn-long">Panels</span><span class="btn-short" aria-hidden="true">▤</span></button>
+      <button id="session-btn" type="button" class="icon-btn" popovertarget="session-menu" aria-label="Session"><span class="btn-long">Session</span><span class="btn-short" aria-hidden="true">⋯</span></button>
+    </div>
+  </header>
+
+  <div id="session-menu" popover class="menu-popover" aria-label="Session">
+    <button id="llm-config-btn" type="button" class="menu-item" aria-haspopup="dialog"><span class="menu-label">LLM</span><span class="menu-value" id="llm-config-value">openai/gpt-4.1-mini · effort:auto</span></button>
+    <button id="agents-btn" type="button" class="menu-item" aria-haspopup="dialog"><span>Agent #1</span><span class="menu-value">sub:1 · bg:1</span></button>
+    <button id="tick-pill" type="button" class="menu-item" aria-controls="time-debug-bar" aria-expanded="false"><span>Time debugger</span><span class="menu-value">tick 3158</span></button>
+    <p class="menu-info"><span class="menu-label">Sandbox</span> <span id="sandbox-pill" class="menu-value">workspace</span></p>
+    <p class="menu-info"><span class="menu-label">Vault</span> <span id="vault-pill" class="menu-value">snaps</span></p>
+    <div class="menu-info ctx-meter in-menu"><span class="menu-label">Context</span><span style="display:inline-flex;align-items:center;gap:.4rem"><span class="ctx-bar-track" aria-hidden="true"><span id="ctx-bar-fill" class="ctx-bar-fill is-warn" style="display:block;inline-size:84%"></span></span><span id="ctx-label" class="ctx-label">ctx 84%</span></span></div>
+    <a id="open-graph-btn" href="graph.html" class="menu-item" style="font-size:.84rem;color:var(--ink-primary)"><span>Glass-Box Graph</span><span aria-hidden="true">↗</span></a>
+    <button id="theme-btn" type="button" class="menu-item">Theme: Dark</button>
+    <hr class="menu-sep">
+    <button id="logout-btn" type="button" class="menu-item">Sign out</button>
+  </div>
+
+  <main id="workspace-shell" class="workspace-shell" data-sidebar="open">
+    <section class="chat-column" aria-label="Conversation and trace">
+      <div id="agent-banner" class="agent-banner">
+        <div class="agent-banner-main">
+          <span class="agent-emblem-wrap is-approval" aria-hidden="true"><img class="agent-emblem" src="assets/logo.jpg" alt="" width="22" height="22"></span>
+          <span class="agent-banner-name">openonyx-1</span>
+          <button type="button" class="agent-banner-goal">Fix the failing test in test_stats.py: average([]) should return None instead of crashing.</button>
+        </div>
+        <div class="agent-banner-actions">
+          <button id="stop-btn" type="button" class="chip-btn chip-btn-stop">Stop</button>
+          <button id="chat-actions-btn" type="button" class="chip-btn more" aria-label="Chat actions" popovertarget="chat-actions">⋯</button>
+        </div>
+      </div>
+      <div id="messages" class="messages"></div>
+      <section id="approval-dock" class="approval-dock" aria-label="Pending approval">
+        <div class="approval-card">
+          <div class="approval-header">
+            <div class="approval-heading">
+              <span class="approval-kicker">Approval Required</span>
+              <strong class="approval-tool">fs_edit</strong>
+              <span class="pill pill-mono">agent #1 openonyx-1</span>
+            </div>
+            <div class="approval-actions">
+              <button id="approve-btn" type="button" class="btn btn-approve">Approve</button>
+              <button id="deny-btn" type="button" class="btn btn-deny">Deny</button>
+            </div>
+          </div>
+          <div class="impact-banner">Scent impact: report.py · 2 importers · below threshold</div>
+          <div class="approval-args">{"path": "report.py", "edits": 1}</div>
+          <div class="diff-viewer small" tabindex="0" role="region" aria-label="Proposed file diff" id="appr-diff"></div>
+        </div>
+      </section>
+      <footer class="composer-wrap">
+        <form id="composer-form" class="composer-form" autocomplete="off" onsubmit="return false">
+          <button id="mode-btn" type="button" class="pill pill-mode"><span class="g" aria-hidden="true">▶</span> Mode: BUILD</button>
+          <label class="sr-only" for="prompt-input">Message or slash command</label>
+          <textarea id="prompt-input" class="prompt-input" rows="1" placeholder="Ask openOnyx, type / for commands, or @ for workspace files…"></textarea>
+          <button id="send-btn" type="submit" class="btn btn-primary">Send</button>
+        </form>
+      </footer>
+    </section>
+    <div id="side-host" class="side-host">
+      <aside id="side-column" class="side-column" aria-labelledby="side-column-title">
+        <h2 id="side-column-title" class="side-column-title">Panels</h2>
+        <details class="panel" id="panel-plan" data-panel="plan">
+          <summary><span class="panel-title">Live Plan</span><span class="panel-status" id="plan-badge">Active</span></summary>
+          <pre class="plan-lines">[x] Read stats.py and test_stats.py
+[x] Reproduce the failing test_empty
+[x] Guard the empty case in average()
+[~] Send sample size from report.py
+[ ] Re-run python3 -m unittest -v</pre>
+        </details>
+        <details class="panel" id="panel-services" data-panel="services">
+          <summary><span class="panel-title">Services (Sprout)</span><span class="panel-status" id="services-status">none</span></summary>
+          <div class="panel-tools"><button type="button" class="chip-btn">Start all</button><button type="button" class="chip-btn">Stop</button></div>
+          <p class="empty-note">No <code>sprout.toml</code> services loaded.</p>
+        </details>
+        <details class="panel" id="subagents-card" data-panel="subagents">
+          <summary><span class="panel-title">Background Subagents</span><span class="panel-status" id="subagents-badge">1 active</span></summary>
+          <div class="panel-body" id="subagents-body">
+            <article class="bg-subagent-card"><header><span class="bg-subagent-id">#2</span><span class="pill pill-mono pill-run"><span aria-hidden="true">…</span> running</span></header>
+              <p class="bg-subagent-meta">bg/lint-2 · 0 file(s) · Run ruff over the package</p>
+              <footer><button type="button" class="chip-btn chip-btn-stop">Stop</button></footer></article>
+            <article class="bg-subagent-card"><header><span class="bg-subagent-id">#1</span><span class="pill pill-mono pill-ok"><span aria-hidden="true">✓</span> done</span></header>
+              <p class="bg-subagent-meta">bg/docs-1 · 1 file(s) · Update the README example</p>
+              <footer><button type="button" class="chip-btn is-active">Merge</button><button type="button" class="chip-btn chip-btn-stop">Discard</button></footer></article>
+          </div>
+        </details>
+        <details class="panel" id="panel-telemetry" data-panel="telemetry">
+          <summary><span class="panel-title">Telemetry</span><span class="panel-status" id="cost-badge">$0.0412</span></summary>
+          <dl class="telemetry-grid">
+            <div><dt>Input</dt><dd>41,380</dd></div><div><dt>Cached</dt><dd>29,904</dd></div>
+            <div><dt>Output</dt><dd>2,716</dd></div><div><dt>Thinking</dt><dd>0</dd></div>
+          </dl>
+        </details>
+      </aside>
+    </div>
+  </main>
+  <div class="mock-strip"><span><b>MOCK</b> · datos de ejemplo · openOnyx 0.2.1 · SDD-P</span><span id="strip-r">1440 × 900</span></div>
+</div>
+
+<dialog id="panels-drawer" class="drawer" aria-labelledby="panels-drawer-title">
+  <div class="drawer-sheet">
+    <div class="dialog-head-row"><h2 id="panels-drawer-title">Panels</h2><button id="panels-drawer-close" type="button" class="icon-btn" aria-label="Close panels" autofocus>✕</button></div>
+    <p id="drawer-approval-note" class="drawer-note"><button id="drawer-approval-btn" type="button" class="btn btn-approve">Approval required — review</button></p>
+    <div id="drawer-host" class="drawer-host"></div>
+  </div>
+</dialog>
+
+<script src="lib.js"></script>
+<script>
+const q = new URLSearchParams(location.search), v = q.get('v') || 'plegado';
+const M = document.getElementById('messages');
+M.append(
+  msgUser('Fix the failing test in test_stats.py. average([]) should return None instead of crashing.'),
+  msgAsst('average() divided by len(values) and crashed on an empty list. I guarded that case in stats.py.'),
+  toolCard('call', 'fs_edit', 'stats.py (1 edits)', 3147),
+  toolCard('observe', '', 'Edited stats.py (1 edit) · [verify: PASS] · 3 lines', 3148),
+  msgAsst('Verify passes. report.py should also send the sample size, which needs one more edit and your approval.'),
+  diskBlock([{ t: '·' , cls: 'ws-sum-dim'}, { t: '1 file changed (+4 −1)' }, { t: '✓ Tests: PASS', cls: 'ws-tests' }], [], false, false)
+);
+const ad = document.getElementById('appr-diff');
+for (const raw of ['@@ -10,2 +10,2 @@ def push(values):', '-    payload = {"mean": average(values)}', '+    payload = {"mean": average(values), "n": len(values)}', '     req = urllib.request.Request(API_URL, data=json.dumps(payload).encode())']) {
+  const l = h('div', 'diff-line' + (raw[0] === '+' ? ' is-add' : raw[0] === '-' ? ' is-del' : raw.startsWith('@@') ? ' is-hunk' : ''), raw);
+  l.style.borderInlineStart = raw[0] === '+' ? '4px solid #86efac' : raw[0] === '-' ? '4px dashed #fca5a5' : raw.startsWith('@@') ? '4px dotted #f4d89e' : '4px solid transparent';
+  ad.append(l);
+}
+const shell = document.getElementById('workspace-shell');
+const topbar = document.getElementById('topbar');
+M.scrollTop = M.scrollHeight;
+document.documentElement.style.setProperty('--topbar-h', topbar.offsetHeight + 'px');
+function openPanel(id) { document.getElementById(id).open = true; }
+if (v === 'desplegado') {
+  openPanel('panel-plan'); openPanel('subagents-card');
+  document.getElementById('session-menu').style.insetInlineEnd = 'calc(22.5rem + 14px)';
+}
+if (v === 'movil' || v === 'movil-cerrado') {
+  const dh = document.getElementById('drawer-host');
+  const sc = document.getElementById('side-column');
+  document.getElementById('side-host').remove();
+  dh.append(sc);
+  openPanel('panel-plan');
+  document.getElementById('strip-r').textContent = '360 × 740 · móvil';
+  sc.querySelector('.side-column-title').classList.add('sr-only');
+  document.getElementById('panels-btn').removeAttribute('aria-expanded'); document.getElementById('panels-btn').classList.remove('is-open'); shell.dataset.sidebar = 'closed'; document.getElementById('panels-btn').setAttribute('aria-haspopup', 'dialog');
+}
+</script>
+</body>
+</html>
