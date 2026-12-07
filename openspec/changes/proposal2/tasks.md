@@ -27,6 +27,7 @@
 
 - [ ] 6.1 Implement D-6 as a soul-agents policy and the `harness = "phased"` profile key; verify tests for tools per phase and the validate-to-repair transition.
 - [ ] 6.2 Document the three-profile recipe; verify it runs with a scripted provider and produces one row per profile.
+- [ ] 6.3 Implement D-7 (`harness` attribute, `AgentHarnessSet`, `/harness` in TUI and PWA); verify tests for a switch at the turn boundary, rejection with sandbox `off`, and replay with a switch.
 
 ## 7. Docs and verify
 

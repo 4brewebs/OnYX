@@ -26,6 +26,12 @@ Format: `error: <tool>: <field>: expected <type>, got <value-kind>` or `error: u
 
 Phases are a graph attribute of the agent (`phase`), changed only by a policy system on events: localise ends at the first assistant turn that ends with no tool call (its text is the localisation summary, kept in memory), repair ends when it requests validation, validate runs `[verify]` and moves to done or back to repair. Tool sets per phase come from the existing registry; no new tools. Step budget is shared across phases. Tool-interface design follows [SWE-agent](https://arxiv.org/abs/2405.15793) (Yang et al., 2024): few concrete commands, short paginated outputs, clear errors.
 
+### D-7. Harness mode switch at runtime
+
+The harness mode (`default`, `phased`, `minimal`) is a graph attribute of the agent (`harness`), initialised from the profile key and changed only by an `AgentHarnessSet { agent, mode }` event. The user sends `/harness <mode>` in the TUI or the PWA (next to `/model`, `command.rs`); `/harness` alone shows the mode and, for `phased`, the phase. The new mode applies at the next turn boundary, never inside a turn, so a pending tool call finishes under the mode that issued it. Memory is kept across a switch. Entering `phased` starts at `localise`; leaving it clears `phase`. Switching to `minimal` with sandbox `off` is rejected, as at load time. A switch changes the system prompt and tool definitions, so the next request misses the provider's prompt cache once; this is expected and shown in the meter's cached share.
+
+Rejected: switching automatically by model size. There is no measurement yet saying which mode suits which model; the bench recipe (D-6) is what would justify an automatic rule later.
+
 ## Open questions
 
 - Default N for a "small model" bench recipe in the docs (proposal: 5).
