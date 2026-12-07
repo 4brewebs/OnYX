@@ -24,7 +24,7 @@ Format: `error: <tool>: <field>: expected <type>, got <value-kind>` or `error: u
 
 ### D-6. Phased profile
 
-Phases are a graph attribute of the agent (`phase`), changed only by a policy system on events: localise ends when the agent names target files, repair ends when it requests validation, validate runs `[verify]` and moves to done or back to repair. Tool sets per phase come from the existing registry; no new tools. Step budget is shared across phases. Tool-interface design follows [SWE-agent](https://arxiv.org/abs/2405.15793) (Yang et al., 2024): few concrete commands, short paginated outputs, clear errors.
+Phases are a graph attribute of the agent (`phase`), changed only by a policy system on events: localise ends at the first assistant turn that ends with no tool call (its text is the localisation summary, kept in memory), repair ends when it requests validation, validate runs `[verify]` and moves to done or back to repair. Tool sets per phase come from the existing registry; no new tools. Step budget is shared across phases. Tool-interface design follows [SWE-agent](https://arxiv.org/abs/2405.15793) (Yang et al., 2024): few concrete commands, short paginated outputs, clear errors.
 
 ## Open questions
 

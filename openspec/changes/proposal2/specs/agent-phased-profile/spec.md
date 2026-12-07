@@ -10,6 +10,12 @@ The system SHALL offer an LLM profile option `harness = "phased"` that runs an a
 - **WHEN** the request is projected
 - **THEN** it offers only read and search tools, and no write or shell tools
 
+#### Scenario: Localise ends without a tool call
+
+- **GIVEN** an agent with the phased profile in the localise phase
+- **WHEN** a turn ends with an assistant message and no tool call
+- **THEN** the agent moves to the repair phase, the message stays in its memory, and the next request offers the repair tools
+
 #### Scenario: Validation failure returns to repair
 
 - **GIVEN** an agent in the validate phase whose `[verify]` command fails

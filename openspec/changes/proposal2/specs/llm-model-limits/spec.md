@@ -14,7 +14,7 @@ The system SHALL read optional `context_tokens`, `price_in`, `price_cached_in` a
 
 - **GIVEN** a model name not in the built-in table and no `context_tokens`
 - **WHEN** the session starts
-- **THEN** the window is 200 000 tokens and `openonyx doctor` warns that it is assumed
+- **THEN** the window is 200 000 tokens, and both `openonyx doctor` and the status bar warn once that it is assumed
 
 ### Requirement: Unknown cost is reported as unknown
 

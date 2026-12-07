@@ -8,7 +8,7 @@
 
 ## 2. Context edits
 
-- [ ] 2.1 Add vocab `mem_hidden`, `mem_rev` and the `AgentMemoryEdit` / `AgentMemoryRevert` events; verify `cargo test -p onyx-soul-agents`.
+- [ ] 2.1 Add vocab `mem_hidden`, `mem_hidden_rev`, `mem_replaces`, `mem_added_rev`, `mem_rev` and the `AgentMemoryEdit` / `AgentMemoryRevert` events; verify `cargo test -p onyx-soul-agents`.
 - [ ] 2.2 Implement the edit system with D-2 validation; verify tests 1.1 and 1.2.
 - [ ] 2.3 Skip hidden entries in `project_memory`; expose the `context_edit` tool; implement D-3 rollback in the adapter; verify a test with a mocked provider rejection.
 
@@ -20,7 +20,7 @@
 ## 4. Recovery and profile
 
 - [ ] 4.1 Implement D-5; verify test 1.3.
-- [ ] 4.2 Add the minimal profile per D-6; verify it is refused with `--sandbox off` and that `timeout_s` is clamped.
+- [ ] 4.2 Add `Policy::max_command_timeout` (default 600 s) and the minimal profile per D-6; verify it is refused with `--sandbox off`, that `timeout_s` is clamped, and that a missing `timeout_s` uses `command_timeout`.
 - [ ] 4.3 Apply the checkpoint template to `build_compaction_summary`; verify the summary contains the five sections in order.
 
 ## 5. Verify

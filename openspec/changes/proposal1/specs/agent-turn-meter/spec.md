@@ -10,9 +10,21 @@ The system SHALL append to each projected request one meter line with the turn n
 - **WHEN** the second request is projected
 - **THEN** it contains exactly one meter line with turn 2 and the usage reported so far
 
+#### Scenario: First turn
+
+- **GIVEN** an agent that has not received any provider response
+- **WHEN** the first request is projected
+- **THEN** its meter line shows turn 1, `ctx` as the character estimate prefixed with `~`, input and output 0, and cost 0 or `unknown`
+
+#### Scenario: Meter is not stored
+
+- **GIVEN** an agent after three turns
+- **WHEN** its memory entries are read from the graph
+- **THEN** none of them contains a meter line
+
 ### Requirement: Meter does not break prompt caching
 
-The system SHALL place the meter line at the end of the last message of the request and SHALL NOT place it in the system block or tool definitions.
+The system SHALL add the meter line only at projection time, at the end of the last user or tool-result message of the request, SHALL NOT store it in agent memory, and SHALL NOT place it in the system block or tool definitions.
 
 #### Scenario: Anthropic cached prefix
 

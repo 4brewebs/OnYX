@@ -12,9 +12,15 @@ The system SHALL offer an LLM profile option `harness = "minimal"` that uses a s
 
 #### Scenario: Timeout clamped
 
-- **GIVEN** the minimal profile and a policy maximum of 600 seconds
+- **GIVEN** the minimal profile and the default policy (`max_command_timeout` of 600 seconds)
 - **WHEN** the model calls the shell tool with `timeout_s = 7200`
 - **THEN** the command runs with a 600-second timeout and the result says the value was clamped
+
+#### Scenario: No timeout argument
+
+- **GIVEN** the minimal profile and the default policy
+- **WHEN** the model calls the shell tool without `timeout_s`
+- **THEN** the command runs with `command_timeout` (30 seconds)
 
 ### Requirement: Minimal profile requires a sandbox
 
