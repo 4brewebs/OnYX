@@ -19,6 +19,7 @@ The only external data point (FreeHand README, authors' own figures, Terminal-Be
 - **Cost unknown, not zero.** When no price is known the cost is `unknown` in the status bar, the meter and the bench report.
 - **Token-based compaction trigger.** Auto-compaction uses the provider-reported input tokens of the last turn against the model window; the character budget remains only for degrading old tool outputs.
 - **Bench outcome metrics.** `openonyx bench` runs each candidate N times per task (`--runs N`) and reports solve rate, tokens per solved task, turns per solved task, and their spread.
+- **Phased profile (opt-in).** `harness = "phased"`: fixed localise, repair and validate phases enforced by a policy, with only the tools of the current phase, after [Agentless](https://arxiv.org/abs/2407.01489) (Xia et al., 2024). Hypothesis, not measured: small models do better when they do not plan long horizons themselves. The bench recipe compares it with the current loop and the `proposal1` minimal profile.
 - **Short, correctable tool-call errors.** A tool call with an unknown tool or invalid arguments gets a one-line error naming the field and the expected type, so a small model can retry without re-reading the schema.
 
 Out of scope: a tokenizer inside the workspace (would need a crate or a large table), changing default tools, the meter itself (defined in `proposal1`).
@@ -30,6 +31,7 @@ Out of scope: a tokenizer inside the workspace (would need a crate or a large ta
 - `context-token-budget`: compaction trigger from reported tokens.
 - `bench-solved-task-metrics`: repeated runs and outcome metrics in bench.
 - `tool-call-validation`: short corrective errors for invalid tool calls.
+- `agent-phased-profile`: opt-in fixed-phase profile and the three-profile bench recipe.
 
 ### Modified Capabilities
 
@@ -37,4 +39,4 @@ Out of scope: a tokenizer inside the workspace (would need a crate or a large ta
 
 - Code: `open-onyx/src/context.rs` (`model_context_window`, `estimate_usage_cost_usd`, `project_memory`, `SessionTelemetry`), `open-onyx/src/llm_profile.rs`, `open-onyx/src/bench.rs`, tool dispatch in `onyx-soul-agents/src/tools.rs` and `onyx-workspace/src/tools.rs`, docs chapter 06 (CLI reference).
 - Dependencies: none. No new `unsafe`. No change to `onyx-core`.
-- Depends on: `proposal1` for the meter line seen by the model.
+- Depends on: `proposal1` for the meter line seen by the model and for the minimal profile used in the comparison.

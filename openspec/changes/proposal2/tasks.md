@@ -23,7 +23,12 @@
 
 - [ ] 5.1 Implement D-5; verify test 1.3 updated to the new format.
 
-## 6. Docs and verify
+## 6. Phased profile
 
-- [ ] 6.1 Document the profile fields and `--runs` in chapter 06 (ES/EN); verify `mdbook build docs`.
-- [ ] 6.2 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`; verify all pass and no new crates.
+- [ ] 6.1 Implement D-6 as a soul-agents policy and the `harness = "phased"` profile key; verify tests for tools per phase and the validate-to-repair transition.
+- [ ] 6.2 Document the three-profile recipe; verify it runs with a scripted provider and produces one row per profile.
+
+## 7. Docs and verify
+
+- [ ] 7.1 Document the profile fields and `--runs` in chapter 06 (ES/EN); verify `mdbook build docs`.
+- [ ] 7.2 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`; verify all pass and no new crates.
