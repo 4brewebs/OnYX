@@ -32,7 +32,7 @@ Out of scope: a tokenizer inside the workspace (would need a crate or a large ta
 - `context-token-budget`: compaction trigger from reported tokens.
 - `bench-solved-task-metrics`: repeated runs and outcome metrics in bench.
 - `tool-call-validation`: short corrective errors for invalid tool calls.
-- `agent-guided-profile`: opt-in fixed-phase profile and the three-profile bench recipe.
+- `agent-guided-profile`: opt-in fixed-phase profile and the harness comparison recipe.
 - `agent-harness-switch`: change the harness mode of a running agent with `/harness`.
 
 ### Modified Capabilities

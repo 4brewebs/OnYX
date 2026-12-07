@@ -28,7 +28,7 @@ The system SHALL offer an LLM profile option `harness = "guided"` that runs an a
 - **WHEN** the result is processed
 - **THEN** the agent returns to the repair phase and the failure output is in its memory
 
-### Requirement: Three-profile comparison recipe
+### Requirement: Harness comparison recipe
 
 The system SHALL document a bench recipe that runs the classic loop (`harness = "classic"`), the guided profile, the free profile from `proposal1` and a guided-until-repair-then-classic variant on the same tasks with `--runs N`, and reports the outcome metrics for each.
 
@@ -36,4 +36,4 @@ The system SHALL document a bench recipe that runs the classic loop (`harness = 
 
 - **GIVEN** a small model and the documented recipe with N = 5
 - **WHEN** the bench runs
-- **THEN** the report has one row per profile with solve rate, tokens per solved task and turns per solved task
+- **THEN** the report has one row per variant with solve rate, tokens per solved task and turns per solved task
