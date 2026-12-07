@@ -23,11 +23,11 @@
 
 - [ ] 5.1 Implement D-5; verify test 1.3 updated to the new format.
 
-## 6. Phased profile
+## 6. Guided profile
 
-- [ ] 6.1 Implement D-6 as a soul-agents policy and the `harness = "phased"` profile key; verify tests that an off-phase call is rejected and does not run, that tool definitions are byte-identical across phases, and the localise-to-repair and validate-to-repair transitions.
+- [ ] 6.1 Implement D-6 as a soul-agents policy and the `harness = "guided"` profile key; verify tests that an off-phase call is rejected and does not run, that tool definitions are byte-identical across phases, and the localise-to-repair and validate-to-repair transitions.
 - [ ] 6.2 Document the three-profile recipe; verify it runs with a scripted provider and produces one row per profile.
-- [ ] 6.3 Implement D-7 (`harness` attribute, `AgentHarnessSet`, `/harness` in TUI and PWA); verify tests for a switch at the turn boundary, resuming the stored phase, rejection of `minimal`, replay with a switch, and save-restore-continue right after a switch.
+- [ ] 6.3 Implement D-7 (`harness` attribute, `AgentHarnessSet`, `/harness` in TUI and PWA); verify tests for a switch at the turn boundary, resuming the stored phase, rendering of calls to tools not offered in `free`, rejection of `free` with sandbox `off`, replay with a switch, and save-restore-continue right after a switch.
 
 ## 7. Docs and verify
 

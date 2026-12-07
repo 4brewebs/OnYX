@@ -28,9 +28,9 @@ Format: `[meter] turn {n} · ctx {tokens} ({pct}%) · in {in} (cache {cached}) �
 
 On restore, for each agent, every `tool_call` memory entry without a matching `tool_result` gets a `tool_result` entry with text `error: no result (process stopped before the tool returned); re-run if still needed`, plus one `system` note with the count. Applied by a system on the first tick after restore, as events.
 
-### D-6. Minimal profile
+### D-6. Free profile
 
-Profile key `harness = "minimal"` in `llm_profile`. Prompt: descriptive only (what the loop does, where the meter is, how to finish); no rules. Tools: `shell_exec` with optional `timeout_s`, clamped to `[1, policy.max_command_timeout]`. `max_command_timeout` is a new `Policy` field (`onyx-workspace/src/policy.rs`), default 600 s, set with `with_max_command_timeout`. The existing `command_timeout` (default 30 s) stays the timeout when `timeout_s` is absent; at load, `command_timeout` greater than `max_command_timeout` is an error. Refused at load time when the effective sandbox mode is `off`.
+Profile key `harness = "free"` in `llm_profile`. Prompt: descriptive only (what the loop does, where the meter is, how to finish); no rules. Tools: `shell_exec` with optional `timeout_s`, clamped to `[1, policy.max_command_timeout]`. `max_command_timeout` is a new `Policy` field (`onyx-workspace/src/policy.rs`), default 600 s, set with `with_max_command_timeout`. The existing `command_timeout` (default 30 s) stays the timeout when `timeout_s` is absent; at load, `command_timeout` greater than `max_command_timeout` is an error. Refused at load time when the effective sandbox mode is `off`.
 
 ## Open questions
 
