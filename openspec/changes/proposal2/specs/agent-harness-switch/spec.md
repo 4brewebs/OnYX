@@ -50,6 +50,12 @@ The system SHALL reject a switch, keep the current mode and report the reason, w
 - **WHEN** the user sends `/harness free`
 - **THEN** the mode stays `classic` and the reply names `free` and `off`
 
+#### Scenario: Unknown mode
+
+- **GIVEN** an agent in `classic` mode
+- **WHEN** the user sends `/harness turbo`
+- **THEN** the mode stays `classic` and the reply lists `guided`, `classic` and `free`
+
 #### Scenario: Show the current mode
 
 - **GIVEN** an agent in `guided` mode in the repair phase

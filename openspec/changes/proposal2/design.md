@@ -36,5 +36,7 @@ Rejected: switching automatically by model size or by a heuristic during a task.
 
 ## Open questions
 
+- Independent switches under the three modes (phases, tool scope, meter, early compaction, shell only), with each mode as a preset and `/harness set <switch>=<value>` changing one at runtime. Proposed by Colorado; not adopted until Lucas decides. Bench and tests would cover only the three presets, and any other combination would show as unmeasured.
+
 - Default N for a "small model" bench recipe in the docs (proposal: 5).
 - Whether to ship a fixed small-task set for bench, or only document how to build one from snapshots.

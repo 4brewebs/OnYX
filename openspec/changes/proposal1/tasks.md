@@ -20,7 +20,7 @@
 ## 4. Recovery and profile
 
 - [ ] 4.1 Implement D-5; verify test 1.3.
-- [ ] 4.2 Add `Policy::max_command_timeout` (default 600 s) and the free profile per D-6; verify it is refused with `--sandbox off`, that `timeout_s` is clamped, and that a missing `timeout_s` uses `command_timeout`.
+- [ ] 4.2 Add `Policy::max_command_timeout` (default 600 s) and `Policy::validate` and the free profile per D-6; verify it is refused with `--sandbox off`, that `timeout_s` is clamped, and that a missing `timeout_s` uses `command_timeout`.
 - [ ] 4.3 Apply the checkpoint template to `build_compaction_summary`; verify the summary contains the five sections in order.
 
 ## 5. Verify

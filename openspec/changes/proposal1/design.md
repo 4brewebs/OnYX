@@ -18,7 +18,7 @@ An edit is rejected as a whole, with a short error the model can act on, when: a
 
 ### D-3. Rollback on provider rejection
 
-The adapter keeps the memory version (`mem_rev`, incremented per accepted edit) of the last request the provider accepted. If the next request fails with a request-shape error, the adapter emits `AgentMemoryRevert { agent, to_rev }`. The system then unhides every entry with `mem_hidden_rev > to_rev` and hides every replacement with `mem_added_rev > to_rev`; nothing is deleted, so the revert is itself replayable. Mirrors FreeHand's `transcript.last_good.json`.
+The adapter keeps the memory version (`mem_rev`, incremented per accepted edit) of the last request the provider accepted. If the next request fails with a request-shape error, the adapter emits `AgentMemoryRevert { agent, to_rev }`. The system then unhides every entry with `mem_hidden_rev > to_rev` and hides every replacement with `mem_added_rev > to_rev`; nothing is deleted, so the revert is itself replayable. The revert then sets `mem_rev = to_rev`, clears `mem_hidden_rev` on the entries it shows again, and hides the replacements without setting `mem_hidden_rev` on them, so a later revert never shows them again; visibility follows from this one rule. Mirrors FreeHand's `transcript.last_good.json`.
 
 ### D-4. Meter placement and content
 
@@ -30,7 +30,7 @@ On restore, for each agent, every `tool_call` memory entry without a matching `t
 
 ### D-6. Free profile
 
-Profile key `harness = "free"` in `llm_profile`. Prompt: descriptive only (what the loop does, where the meter is, how to finish); no rules. Tools: `shell_exec` with optional `timeout_s`, clamped to `[1, policy.max_command_timeout]`. `max_command_timeout` is a new `Policy` field (`onyx-workspace/src/policy.rs`), default 600 s, set with `with_max_command_timeout`. The existing `command_timeout` (default 30 s) stays the timeout when `timeout_s` is absent; at load, `command_timeout` greater than `max_command_timeout` is an error. Refused at load time when the effective sandbox mode is `off`.
+Profile key `harness = "free"` in `llm_profile`. Prompt: descriptive only (what the loop does, where the meter is, how to finish); no rules. Tools: `shell_exec` with optional `timeout_s`, clamped to `[1, policy.max_command_timeout]`. `max_command_timeout` is a new `Policy` field (`onyx-workspace/src/policy.rs`), default 600 s, set with `with_max_command_timeout`. The existing `command_timeout` (default 30 s) stays the timeout when `timeout_s` is absent; a new `Policy::validate(&self) -> Result<(), PolicyError>` rejects `command_timeout` greater than `max_command_timeout`, and `open-onyx` calls it once after applying the profile and CLI flags, before the first agent starts (the builders stay infallible). Refused at load time when the effective sandbox mode is `off`.
 
 ## Open questions
 
