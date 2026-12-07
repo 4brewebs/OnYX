@@ -2,19 +2,25 @@
 
 ### Requirement: Opt-in phased harness profile
 
-The system SHALL offer an LLM profile option `harness = "phased"` that runs an agent through fixed phases (localise, repair, validate) enforced by a soul-agents policy over the existing systems, exposing only the tools allowed in the current phase, and SHALL keep the current loop as the default.
+The system SHALL offer an LLM profile option `harness = "phased"` that runs an agent through fixed phases (localise, repair, validate) enforced by a soul-agents policy over the existing systems, offering the same tool definitions as the default loop and rejecting with a short error any call not allowed in the current phase, and SHALL keep the current loop as the default.
 
-#### Scenario: Tools limited by phase
+#### Scenario: Off-phase call rejected
 
 - **GIVEN** an agent with the phased profile in the localise phase
-- **WHEN** the request is projected
-- **THEN** it offers only read and search tools, and no write or shell tools
+- **WHEN** it calls a write or shell tool
+- **THEN** the tool does not run and the agent receives a one-line error naming the phase and the allowed tools
+
+#### Scenario: Tool definitions unchanged across phases
+
+- **GIVEN** an agent with the phased profile
+- **WHEN** it moves from localise to repair
+- **THEN** the tool definitions in the next request are byte-identical to the previous one
 
 #### Scenario: Localise ends without a tool call
 
 - **GIVEN** an agent with the phased profile in the localise phase
 - **WHEN** a turn ends with an assistant message and no tool call
-- **THEN** the agent moves to the repair phase, the message stays in its memory, and the next request offers the repair tools
+- **THEN** the agent moves to the repair phase, the message stays in its memory, and repair tool calls are accepted
 
 #### Scenario: Validation failure returns to repair
 
@@ -24,7 +30,7 @@ The system SHALL offer an LLM profile option `harness = "phased"` that runs an a
 
 ### Requirement: Three-profile comparison recipe
 
-The system SHALL document a bench recipe that runs the current loop, the phased profile and the minimal profile from `proposal1` on the same tasks with `--runs N`, and reports the outcome metrics for each.
+The system SHALL document a bench recipe that runs the current loop, the phased profile, the minimal profile from `proposal1` and a phased-until-repair-then-default variant on the same tasks with `--runs N`, and reports the outcome metrics for each.
 
 #### Scenario: Recipe output
 

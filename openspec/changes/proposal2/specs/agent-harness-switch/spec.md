@@ -2,19 +2,19 @@
 
 ### Requirement: Harness mode switchable at runtime
 
-The system SHALL let the user change an agent's harness mode (`default`, `phased`, `minimal`) during a session with a `/harness <mode>` command, applied through an `AgentHarnessSet` event that takes effect at the next turn boundary and is recorded in the trace.
+The system SHALL let the user change an agent's harness mode between `default` and `phased` during a session with a `/harness <mode>` command, applied through an `AgentHarnessSet` event that takes effect at the next turn boundary and is recorded in the trace.
 
 #### Scenario: Switch to phased mid-session
 
 - **GIVEN** an agent running with the default harness that has completed two turns
 - **WHEN** the user sends `/harness phased`
-- **THEN** the third request uses the phased prompt and the localise tools, and the agent's memory from the first two turns is kept
+- **THEN** the third request uses the phased prompt with the same tool definitions, the agent is in the localise phase, and its memory from the first two turns is kept
 
 #### Scenario: Switch during a turn
 
 - **GIVEN** an agent in the middle of a turn with a pending tool call
-- **WHEN** the user sends `/harness minimal`
-- **THEN** the current turn finishes with the previous harness and the next turn uses the minimal one
+- **WHEN** the user sends `/harness phased`
+- **THEN** the current turn finishes with the previous harness and the next turn uses the phased one
 
 #### Scenario: Replay keeps the switch
 
@@ -22,15 +22,27 @@ The system SHALL let the user change an agent's harness mode (`default`, `phased
 - **WHEN** the trace is replayed
 - **THEN** the projected requests are identical to the original run
 
+#### Scenario: Return to phased resumes the phase
+
+- **GIVEN** a phased agent in the repair phase that was switched to `default`
+- **WHEN** the user sends `/harness phased`
+- **THEN** the agent resumes in the repair phase, not in localise
+
+#### Scenario: Snapshot right after a switch
+
+- **GIVEN** an agent just switched to `phased` in the repair phase
+- **WHEN** a snapshot is saved, restored and the session continues
+- **THEN** the agent keeps the phased mode and the repair phase, and the run equals one without the interruption
+
 ### Requirement: Rejected switches leave the mode unchanged
 
-The system SHALL reject a switch, keep the current mode and report the reason, when the mode is unknown or when it is `minimal` and the effective sandbox mode is `off`.
+The system SHALL reject a switch, keep the current mode and report the reason, when the mode is unknown or is `minimal`, which changes the tool definitions and is only chosen when the agent starts.
 
-#### Scenario: Minimal without sandbox
+#### Scenario: Minimal is not switchable
 
-- **GIVEN** a session with `--sandbox off`
+- **GIVEN** an agent running with the default harness
 - **WHEN** the user sends `/harness minimal`
-- **THEN** the mode stays as it was and the reply names `minimal` and `off`
+- **THEN** the mode stays `default` and the reply says `minimal` is chosen in the profile at start
 
 #### Scenario: Show the current mode
 
