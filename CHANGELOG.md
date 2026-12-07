@@ -4,6 +4,16 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+### Changed (**BREAKING — config semantics**, `onyx-workspace` & `open-onyx` — FIX-100: per-job `max_pids` task limit)
+
+- **New `max_pids` default & semantics (`onyx-workspace/src/sandbox.rs`, FIX-100)**: `SandboxConfig::default().max_pids` changes from `128` to `max(1024, 32 × nproc)` tasks (processes + threads, falling back to `1024` if `available_parallelism()` fails); explicit `max_pids` in `config.toml` keeps working for per-job mechanisms. `max_memory_mb = 4096`, `strict-container` (`--pids-limit`), and Windows Win32 Job Objects are unchanged.
+- **Three-tier Unix enforcement ladder (`onyx-workspace/src/{sandbox.rs, tools.rs, verify.rs, sprout.rs}`)**:
+  1. Per-job cgroup v2 `pids.max` (`<own cgroup>/onyx-job-<id>`, entered via shell wrapper without `pre_exec`, removed on exit) when delegated and writable;
+  2. `RLIMIT_NPROC` enforced inside `bwrap`'s new user namespace via `prlimit --nproc=N:N --` (never inherited from outside `bwrap`, keeping `RLIMIT_AS`); reports `none` if `prlimit` is missing;
+  3. Shared-counter fallback (`uid+margin`) in `off` mode, Linux without `bwrap`, and macOS: `RLIMIT_NPROC = min(hard, uid_tasks + max(2048, 64 × nproc))` recomputed per spawn from `/proc/*/status`.
+  Applied uniformly across `shell_exec`, `[verify]`, and Sprout services so busy hosts (>1000 user tasks) no longer fail with `sh: Cannot fork` or `bwrap: Creating new namespace failed`.
+- **Honest diagnostics & docs (`open-onyx/src/{ops.rs, tui.rs, web.rs}`, `docs/manual/03-*.md`)**: exposed `ProcessLimitMechanism` (`cgroup`, `userns`, `uid+margin`, `none`); `openonyx doctor` prints a check line for `cgroup`/`userns` (per job) and a warning for `uid+margin`/`none` (per user / not enforced); the sandbox badge reports the active mechanism and scope; manual chapter 03 (ES/EN) documents the new default, unit, mechanisms, and `off`-mode caveat.
+
 ## [0.2.0] - 2026-12-05
 
 ### Fixed (`open-onyx` — Glass-Box Graph viewer: empty-state overlay stayed visible over the graph (commit `3dc4adc`))

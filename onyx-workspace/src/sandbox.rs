@@ -12,9 +12,12 @@
 
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::policy::{is_control_plane_rel_path, strip_toml_comment_pub};
 
@@ -72,6 +75,26 @@ impl SandboxMode {
                 SandboxDriverKind::Win32Job => "env+job (no-FS)",
                 SandboxDriverKind::Landlock | SandboxDriverKind::None => "env+pgid",
             },
+        }
+    }
+
+    /// Etiqueta honesta del badge `[SANDBOX:<label>]` que incluye el mecanismo activo de
+    /// `max_pids` y su alcance (`per job` / `per user`) en Unix (`FIX-100`).
+    /// `strict-container` y Windows (`Win32Job`) permanecen sin cambios.
+    pub fn effective_badge_with_process_limit(
+        self,
+        driver: SandboxDriverKind,
+        mechanism: ProcessLimitMechanism,
+    ) -> String {
+        let base = self.effective_badge(driver);
+        if self == Self::StrictContainer || driver == SandboxDriverKind::Win32Job {
+            return base.to_string();
+        }
+        match mechanism {
+            ProcessLimitMechanism::Cgroup => format!("{base}/cgroup:job"),
+            ProcessLimitMechanism::Userns => format!("{base}/userns:job"),
+            ProcessLimitMechanism::UidMargin => format!("{base}/uid+margin:user"),
+            ProcessLimitMechanism::None => format!("{base}/pids:none"),
         }
     }
 
@@ -295,6 +318,146 @@ impl SandboxCapabilities {
     }
 }
 
+/// Mecanismo activo para aplicar `[sandbox].max_pids` a procesos hijos (`FIX-100`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLimitMechanism {
+    /// Cgroup v2 `pids.max` en un sub-cgroup propio del job (solo si es escribible).
+    Cgroup,
+    /// `RLIMIT_NPROC` aplicado dentro del nuevo user namespace del job (`bwrap` + `prlimit`).
+    Userns,
+    /// Fallback de contador compartido por usuario: `RLIMIT_NPROC = min(hard, uid_tasks + margin)`.
+    UidMargin,
+    /// Sin límite Unix de tareas activo (p. ej. `prlimit` ausente con `bwrap` o límite desactivado).
+    None,
+}
+
+impl ProcessLimitMechanism {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cgroup => "cgroup",
+            Self::Userns => "userns",
+            Self::UidMargin => "uid+margin",
+            Self::None => "none",
+        }
+    }
+
+    pub fn is_per_job(self) -> bool {
+        matches!(self, Self::Cgroup | Self::Userns)
+    }
+
+    pub fn scope_label(self) -> &'static str {
+        match self {
+            Self::Cgroup | Self::Userns => "per job",
+            Self::UidMargin => "per user",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Calcula el límite por job de tareas (procesos + hilos) para mecanismos 1 y 2 (`FIX-100`).
+///
+/// Un valor explícito en `config.toml` siempre gana; si no se especifica, usa
+/// `max(1024, 32 × nproc)` o `1024` cuando el paralelismo disponible no puede leerse.
+pub fn job_task_limit(explicit: Option<u32>, nproc: Option<NonZeroUsize>) -> u32 {
+    if let Some(v) = explicit {
+        return v;
+    }
+    match nproc {
+        Some(n) => n.get().saturating_mul(32).max(1024).min(u32::MAX as usize) as u32,
+        None => 1024,
+    }
+}
+
+/// Calcula el límite de fallback de contador compartido (mecanismo 3, `FIX-100`):
+/// `min(hard, uid_tasks + max(2048, 64 × nproc))`, usando `2048` como margen cuando
+/// `nproc` no está disponible.
+pub fn shared_task_limit(uid_tasks: u64, hard: u64, nproc: Option<NonZeroUsize>) -> u64 {
+    let margin = match nproc {
+        Some(n) => (n.get() as u64).saturating_mul(64).max(2048),
+        None => 2048,
+    };
+    uid_tasks.saturating_add(margin).min(hard)
+}
+
+/// Selección pura del mecanismo de `max_pids` para `doctor`, badge y tests (`FIX-100`).
+pub fn select_process_limit_mechanism(
+    mode: SandboxMode,
+    driver: SandboxDriverKind,
+    cgroup_writable: bool,
+    prlimit_available: bool,
+    has_max_pids: bool,
+) -> ProcessLimitMechanism {
+    if !has_max_pids {
+        return ProcessLimitMechanism::None;
+    }
+    match mode {
+        SandboxMode::StrictContainer => ProcessLimitMechanism::Cgroup,
+        SandboxMode::WorkspaceWrite => match driver {
+            SandboxDriverKind::Bwrap => {
+                if cgroup_writable {
+                    ProcessLimitMechanism::Cgroup
+                } else if prlimit_available {
+                    ProcessLimitMechanism::Userns
+                } else {
+                    ProcessLimitMechanism::None
+                }
+            }
+            SandboxDriverKind::Win32Job => ProcessLimitMechanism::None,
+            SandboxDriverKind::Landlock
+            | SandboxDriverKind::SandboxExec
+            | SandboxDriverKind::None => ProcessLimitMechanism::UidMargin,
+        },
+        SandboxMode::Off => match driver {
+            SandboxDriverKind::Win32Job => ProcessLimitMechanism::None,
+            _ => ProcessLimitMechanism::UidMargin,
+        },
+    }
+}
+
+/// Detecta el mecanismo activo de `max_pids` en el host actual para `config` y `driver` (`FIX-100`).
+pub fn detect_process_limit_mechanism(
+    config: &SandboxConfig,
+    driver: SandboxDriverKind,
+) -> ProcessLimitMechanism {
+    #[cfg(target_os = "linux")]
+    let (cgroup_writable, prlimit_available) = (
+        linux_cgroup_v2_writable_dir().is_some(),
+        prlimit_is_available(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (cgroup_writable, prlimit_available) = (false, false);
+
+    select_process_limit_mechanism(
+        config.mode,
+        driver,
+        cgroup_writable,
+        prlimit_available,
+        config.max_pids.is_some(),
+    )
+}
+
+/// Calcula el valor efectivo que se aplicaría para `mechanism` en el host actual (`FIX-100`).
+pub fn effective_process_limit_value(
+    config: &SandboxConfig,
+    mechanism: ProcessLimitMechanism,
+) -> Option<u64> {
+    match mechanism {
+        ProcessLimitMechanism::Cgroup => config.max_pids.map(u64::from),
+        ProcessLimitMechanism::Userns => {
+            let hard = current_rlimit_nproc_hard();
+            config.max_pids.map(|p| u64::from(p).min(hard))
+        }
+        ProcessLimitMechanism::UidMargin => config.max_pids.map(|_| {
+            shared_task_limit(
+                current_uid_tasks(),
+                current_rlimit_nproc_hard(),
+                std::thread::available_parallelism().ok(),
+            )
+        }),
+        ProcessLimitMechanism::None => None,
+    }
+}
+
 /// Límites de recursos aplicables a un [`ProcessJob`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessLimits {
@@ -322,7 +485,10 @@ impl Default for SandboxConfig {
             allow_read_paths: Vec::new(),
             env_passthrough: Vec::new(),
             max_memory_mb: Some(4096),
-            max_pids: Some(128),
+            max_pids: Some(job_task_limit(
+                None,
+                std::thread::available_parallelism().ok(),
+            )),
             container_image: None,
         }
     }
@@ -1296,12 +1462,33 @@ pub fn check_offline_network_command(command: &str, network: NetworkPolicy) -> R
 }
 
 /// Construye un `std::process::Command` listo para ejecutar `raw_command` bajo `config` (`REQ-06.1`..`REQ-06.5`).
+///
+/// Si el mecanismo activo es cgroup v2 (`FIX-100`), guarda el guard RAII [`JobCgroup`] en
+/// el hilo actual para que [`ProcessJob::assign`] lo adopte y borre el sub-cgroup al terminar.
 pub fn prepare_sandboxed_shell_command(
     config: &SandboxConfig,
     workspace_root: &Path,
     sandbox_tmp: &Path,
     raw_command: &str,
 ) -> Result<Command, String> {
+    let (cmd, cgroup) = prepare_sandboxed_shell_command_with_cgroup(
+        config,
+        workspace_root,
+        sandbox_tmp,
+        raw_command,
+    )?;
+    stash_pending_job_cgroup(cgroup);
+    Ok(cmd)
+}
+
+/// Variante explícita que devuelve el `Command` junto con el guard RAII [`JobCgroup`]
+/// cuando se usa el mecanismo cgroup v2 (`FIX-100`).
+pub fn prepare_sandboxed_shell_command_with_cgroup(
+    config: &SandboxConfig,
+    workspace_root: &Path,
+    sandbox_tmp: &Path,
+    raw_command: &str,
+) -> Result<(Command, Option<JobCgroup>), String> {
     if raw_command.trim().is_empty() {
         return Err("command cannot be empty".to_string());
     }
@@ -1313,7 +1500,7 @@ pub fn prepare_sandboxed_shell_command(
         // proceso (claves web/proveedor): misma sanitización que el resto de modos.
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
         apply_resource_limits(&mut cmd, config.limits());
-        return Ok(cmd);
+        return Ok((cmd, None));
     }
 
     // Capa 1 (transversal): protección del Control Plane en cualquier plataforma.
@@ -1321,7 +1508,7 @@ pub fn prepare_sandboxed_shell_command(
 
     // Capa 2: modo StrictContainer (contenedor OCI `docker`/`podman`/`nerdctl`).
     if config.mode == SandboxMode::StrictContainer {
-        return build_container_command(config, workspace_root, raw_command);
+        return build_container_command(config, workspace_root, raw_command).map(|c| (c, None));
     }
 
     // Capa 3: modo WorkspaceWrite según SO anfitrión.
@@ -1336,19 +1523,20 @@ pub fn prepare_sandboxed_shell_command(
         cmd.current_dir(clean_process_path(workspace_root));
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
         apply_resource_limits(&mut cmd, config.limits());
-        Ok(cmd)
+        Ok((cmd, None))
     }
 
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
-            return build_seatbelt_command(config, workspace_root, sandbox_tmp, raw_command);
+            return build_seatbelt_command(config, workspace_root, sandbox_tmp, raw_command)
+                .map(|c| (c, None));
         }
         let mut cmd = plain_shell_command(raw_command);
         cmd.current_dir(clean_process_path(workspace_root));
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
         apply_resource_limits(&mut cmd, config.limits());
-        Ok(cmd)
+        Ok((cmd, None))
     }
 
     #[cfg(windows)]
@@ -1356,7 +1544,7 @@ pub fn prepare_sandboxed_shell_command(
         let mut cmd = plain_shell_command(raw_command);
         cmd.current_dir(clean_process_path(workspace_root));
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
-        Ok(cmd)
+        Ok((cmd, None))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -1365,8 +1553,55 @@ pub fn prepare_sandboxed_shell_command(
         cmd.current_dir(clean_process_path(workspace_root));
         apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
         apply_resource_limits(&mut cmd, config.limits());
-        Ok(cmd)
+        Ok((cmd, None))
     }
+}
+
+/// Aplica la selección de límites de procesos (`FIX-100`) a un comando directo (sin `bwrap`),
+/// como los servicios y comandos auxiliares de Sprout (`sprout.rs`):
+/// - En Linux con cgroup v2 escribible y `mode != Off`: crea un sub-cgroup por job y envuelve
+///   el comando con el shell wrapper (sin `RLIMIT_NPROC`, mantiene `RLIMIT_AS`).
+/// - En otro caso en Unix: aplica el fallback compartido `uid+margin` + `RLIMIT_AS`.
+/// - En Windows: sin cambios (los límites los aplica `ProcessJob` vía Win32 Job Object).
+pub(crate) fn apply_direct_command_limits(
+    mut cmd: Command,
+    sandbox: &SandboxConfig,
+    workspace_root: &Path,
+    sandbox_tmp: &Path,
+    hide_window: bool,
+) -> (Command, Option<JobCgroup>) {
+    #[cfg(target_os = "linux")]
+    {
+        if sandbox.mode != SandboxMode::Off {
+            if let (Some(pids), Some(cg_parent)) =
+                (sandbox.max_pids, linux_cgroup_v2_writable_dir())
+            {
+                if let Ok(job_cg) = JobCgroup::create_in(cg_parent, pids) {
+                    let program = cmd.get_program().to_os_string();
+                    let args: Vec<OsString> = cmd.get_args().map(OsStr::to_os_string).collect();
+                    let cwd = cmd.get_current_dir().map(Path::to_path_buf);
+                    let mut wrapped =
+                        build_cgroup_wrapped_command(job_cg.path(), program.as_os_str(), &args);
+                    if let Some(dir) = cwd {
+                        wrapped.current_dir(dir);
+                    }
+                    wrapped
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    apply_sanitized_env(&mut wrapped, sandbox, workspace_root, sandbox_tmp);
+                    configure_process_isolation(&mut wrapped, hide_window);
+                    apply_memory_limit(&mut wrapped, sandbox.max_memory_mb);
+                    return (wrapped, Some(job_cg));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (workspace_root, sandbox_tmp, hide_window);
+
+    apply_resource_limits(&mut cmd, sandbox.limits());
+    (cmd, None)
 }
 
 /// Configura flags de grupo de proceso / ventana oculta en un `Command` antes de `spawn`.
@@ -1456,6 +1691,294 @@ fn build_container_command(
     Ok(cmd)
 }
 
+// ---------------------------------------------------------------------------
+// FIX-100: cgroup v2 por job, prlimit en userns y contador de tareas por UID
+// ---------------------------------------------------------------------------
+
+static JOB_CGROUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_job_cgroup_seq() -> u64 {
+    JOB_CGROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Script del wrapper shell para entrar en un sub-cgroup v2 antes de `exec` (`FIX-100`, sin `unsafe`).
+pub(crate) const CGROUP_SHELL_WRAPPER_SCRIPT: &str =
+    r#"echo $$ > "$1/cgroup.procs" && shift && exec "$@""#;
+
+/// Guard RAII de un sub-cgroup v2 por job (`<own cgroup>/onyx-job-<id>`).
+/// Al soltarlo (`Drop`) elimina el directorio del sub-cgroup.
+#[derive(Debug)]
+pub struct JobCgroup {
+    path: PathBuf,
+}
+
+impl JobCgroup {
+    /// Crea un sub-cgroup `<parent_dir>/onyx-job-<pid>-<seq>` y escribe `pids.max`.
+    pub fn create_in(parent_dir: &Path, max_pids: u32) -> Result<Self, String> {
+        let name = format!("onyx-job-{}-{}", std::process::id(), next_job_cgroup_seq());
+        let path = parent_dir.join(name);
+        fs::create_dir(&path)
+            .map_err(|e| format!("failed to create job cgroup `{}`: {e}", path.display()))?;
+        if let Err(e) = fs::write(path.join("pids.max"), format!("{max_pids}")) {
+            remove_job_cgroup_dir(&path);
+            return Err(format!(
+                "failed to write `{}/pids.max`: {e}",
+                path.display()
+            ));
+        }
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for JobCgroup {
+    fn drop(&mut self) {
+        remove_job_cgroup_dir(&self.path);
+    }
+}
+
+fn remove_job_cgroup_dir(dir: &Path) {
+    for attempt in 0..10 {
+        if !dir.exists() {
+            return;
+        }
+        if fs::remove_dir(dir).is_ok() {
+            return;
+        }
+        // En directorios temporales de test (fuera de `/sys/fs/cgroup`), los ficheros
+        // `pids.max` / `cgroup.procs` son regulares y hay que eliminarlos antes de `rmdir`.
+        if !dir.starts_with("/sys/fs/cgroup") {
+            let _ = fs::remove_file(dir.join("pids.max"));
+            let _ = fs::remove_file(dir.join("cgroup.procs"));
+            if fs::remove_dir(dir).is_ok() {
+                return;
+            }
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+thread_local! {
+    static PENDING_JOB_CGROUP: std::cell::RefCell<Option<JobCgroup>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn stash_pending_job_cgroup(cg: Option<JobCgroup>) {
+    PENDING_JOB_CGROUP.with(|slot| {
+        *slot.borrow_mut() = cg;
+    });
+}
+
+#[cfg(not(windows))]
+fn take_pending_job_cgroup() -> Option<JobCgroup> {
+    PENDING_JOB_CGROUP.with(|slot| slot.borrow_mut().take())
+}
+
+/// Extrae la ruta relativa del cgroup v2 unificado (`0::<rel>`) desde `/proc/self/cgroup`.
+pub fn parse_cgroup_v2_rel_path(proc_self_cgroup: &str) -> Option<&str> {
+    for line in proc_self_cgroup.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            return Some(rest.trim().trim_start_matches('/'));
+        }
+    }
+    None
+}
+
+/// Detecta si el cgroup propio bajo `cgroup_root` tiene el controlador `pids` activo y es
+/// escribible (crea y borra un sub-cgroup de prueba). Sin `unsafe`.
+pub fn detect_writable_cgroup_v2_dir_in(
+    cgroup_root: &Path,
+    proc_self_cgroup: &str,
+) -> Option<PathBuf> {
+    let rel = parse_cgroup_v2_rel_path(proc_self_cgroup)?;
+    let own_dir = if rel.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        cgroup_root.join(rel)
+    };
+    if !own_dir.is_dir() {
+        return None;
+    }
+    let controllers = fs::read_to_string(own_dir.join("cgroup.controllers")).ok()?;
+    if !controllers.split_whitespace().any(|c| c == "pids") {
+        return None;
+    }
+    let subtree_path = own_dir.join("cgroup.subtree_control");
+    if subtree_path.is_file() {
+        let subtree = fs::read_to_string(&subtree_path).ok()?;
+        if !subtree.split_whitespace().any(|c| c == "pids") {
+            return None;
+        }
+    }
+    let probe = own_dir.join(format!(
+        "onyx-probe-{}-{}",
+        std::process::id(),
+        next_job_cgroup_seq()
+    ));
+    fs::create_dir(&probe).ok()?;
+    let write_ok = fs::write(probe.join("pids.max"), "max").is_ok();
+    remove_job_cgroup_dir(&probe);
+    write_ok.then_some(own_dir)
+}
+
+/// Construye el wrapper shell para mecanismo 1:
+/// `sh -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' sh <cgdir> <program> <args…>`.
+pub fn build_cgroup_wrapped_command(cgdir: &Path, program: &OsStr, args: &[OsString]) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(CGROUP_SHELL_WRAPPER_SCRIPT)
+        .arg("sh")
+        .arg(cgdir)
+        .arg(program)
+        .args(args);
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cgroup_v2_writable_dir() -> Option<&'static Path> {
+    use std::sync::OnceLock;
+    static WRITABLE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    WRITABLE
+        .get_or_init(|| {
+            let proc_cg = fs::read_to_string("/proc/self/cgroup").ok()?;
+            detect_writable_cgroup_v2_dir_in(Path::new("/sys/fs/cgroup"), &proc_cg)
+        })
+        .as_deref()
+}
+
+#[cfg(target_os = "linux")]
+fn prlimit_is_available() -> bool {
+    use std::sync::OnceLock;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| command_succeeds("prlimit", &["--version"]))
+}
+
+/// Extrae `(real_uid, threads)` del contenido de `/proc/<pid>/status`.
+pub fn parse_proc_status_uid_and_threads(status_content: &str) -> Option<(u32, u64)> {
+    let mut uid = None;
+    let mut threads = None;
+    for line in status_content.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next()?.parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            threads = rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+        if uid.is_some() && threads.is_some() {
+            break;
+        }
+    }
+    Some((uid?, threads?))
+}
+
+/// Cuenta todas las tareas (procesos + hilos) del `my_uid` real escaneando `<proc_dir>/*/status`.
+pub fn count_uid_tasks_in_proc(proc_dir: &Path, my_uid: u32) -> u64 {
+    let Ok(entries) = fs::read_dir(proc_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(entry.path().join("status")) {
+            if let Some((uid, threads)) = parse_proc_status_uid_and_threads(&content) {
+                if uid == my_uid {
+                    total = total.saturating_add(threads);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Extrae el límite duro (`Hard Limit`) de `Max processes` desde `/proc/self/limits`.
+pub fn parse_proc_limits_nproc_hard(limits_content: &str) -> Option<u64> {
+    const LABEL: &str = "Max processes";
+    let line = limits_content.lines().find(|l| l.starts_with(LABEL))?;
+    let mut fields = line[LABEL.len()..].split_whitespace();
+    let _soft = fields.next()?;
+    let hard = fields.next()?;
+    if hard == "unlimited" {
+        Some(u64::MAX)
+    } else {
+        hard.parse::<u64>().ok()
+    }
+}
+
+/// Cuenta las tareas actuales (procesos + hilos) del usuario real en el host (`FIX-100`).
+pub fn current_uid_tasks() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(self_status) = fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        let Some((my_uid, _)) = parse_proc_status_uid_and_threads(&self_status) else {
+            return 0;
+        };
+        count_uid_tasks_in_proc(Path::new("/proc"), my_uid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let uid_out = Command::new("id")
+            .arg("-u")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok();
+        let Some(uid) = uid_out
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return 0;
+        };
+        let ps_out = Command::new("ps")
+            .args(["-eM", "-o", "uid="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok();
+        ps_out
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| l.trim() == uid)
+                    .count() as u64
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
+/// Lee el límite duro actual de `RLIMIT_NPROC` sin `unsafe` (Linux vía `/proc/self/limits`).
+pub fn current_rlimit_nproc_hard() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/self/limits")
+            .ok()
+            .and_then(|s| parse_proc_limits_nproc_hard(&s))
+            .unwrap_or(u64::MAX)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        u64::MAX
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn bwrap_is_usable() -> bool {
     use std::sync::OnceLock;
@@ -1482,15 +2005,17 @@ fn bwrap_is_usable() -> bool {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn build_bwrap_command(
+/// Construye la lista de argumentos de `bwrap`. Cuando `inner_prlimit_nproc` es `Some(n)`,
+/// antepone `prlimit --nproc=N:N --` dentro del namespace (mecanismo 2, `FIX-100`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_bwrap_args(
     config: &SandboxConfig,
     workspace_root: &Path,
     sandbox_tmp: &Path,
     raw_command: &str,
-) -> Result<Command, String> {
-    let mut cmd = Command::new("bwrap");
-    cmd.args([
+    inner_prlimit_nproc: Option<u64>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
         "--die-with-parent",
         "--unshare-pid",
         "--new-session",
@@ -1501,26 +2026,36 @@ fn build_bwrap_command(
         "/dev",
         "--proc",
         "/proc",
-    ]);
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
     if config.network == NetworkPolicy::Offline {
-        cmd.arg("--unshare-net");
+        args.push(OsString::from("--unshare-net"));
     }
     let ws = workspace_root.to_string_lossy().to_string();
     let tmp = sandbox_tmp.to_string_lossy().to_string();
     // Montar `/tmp` ANTES de `ws` para no ocultar workspaces que vivan bajo `/tmp` (p. ej. TempDir en tests).
-    cmd.args(["--bind", tmp.as_str(), "/tmp"]);
+    args.push(OsString::from("--bind"));
+    args.push(OsString::from(&tmp));
+    args.push(OsString::from("/tmp"));
     if tmp != "/tmp" {
-        cmd.args(["--bind", tmp.as_str(), tmp.as_str()]);
+        args.push(OsString::from("--bind"));
+        args.push(OsString::from(&tmp));
+        args.push(OsString::from(&tmp));
     }
-    cmd.args(["--bind", ws.as_str(), ws.as_str()]);
+    args.push(OsString::from("--bind"));
+    args.push(OsString::from(&ws));
+    args.push(OsString::from(&ws));
 
     // Ocultar credenciales sensibles del usuario en $HOME real.
     if let Some(real_home) = user_home_dir() {
         for sensitive in [".ssh", ".gnupg", ".aws", ".kube"] {
             let p = real_home.join(sensitive);
             if p.exists() {
-                let s = p.to_string_lossy();
-                cmd.args(["--tmpfs", s.as_ref()]);
+                args.push(OsString::from("--tmpfs"));
+                args.push(p.into_os_string());
             }
         }
     }
@@ -1528,8 +2063,10 @@ fn build_bwrap_command(
     // Rutas de solo lectura adicionales explícitas.
     for extra in &config.allow_read_paths {
         if extra.exists() {
-            let s = extra.to_string_lossy();
-            cmd.args(["--ro-bind", s.as_ref(), s.as_ref()]);
+            let s = extra.as_os_str().to_os_string();
+            args.push(OsString::from("--ro-bind"));
+            args.push(s.clone());
+            args.push(s);
         }
     }
 
@@ -1537,17 +2074,71 @@ fn build_bwrap_command(
     for rel in [".onyx/config.toml", ".git/hooks", ".git/config", ".env"] {
         let p = workspace_root.join(rel);
         if p.exists() {
-            let s = p.to_string_lossy();
-            cmd.args(["--ro-bind", s.as_ref(), s.as_ref()]);
+            let s = p.into_os_string();
+            args.push(OsString::from("--ro-bind"));
+            args.push(s.clone());
+            args.push(s);
         }
     }
 
-    cmd.args(["--chdir", ws.as_str(), "sh", "-c", raw_command]);
+    args.push(OsString::from("--chdir"));
+    args.push(OsString::from(&ws));
+    args.push(OsString::from("--"));
+    if let Some(nproc) = inner_prlimit_nproc {
+        args.push(OsString::from("prlimit"));
+        args.push(OsString::from(format!("--nproc={nproc}:{nproc}")));
+        args.push(OsString::from("--"));
+    }
+    args.push(OsString::from("sh"));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(raw_command));
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn build_bwrap_command(
+    config: &SandboxConfig,
+    workspace_root: &Path,
+    sandbox_tmp: &Path,
+    raw_command: &str,
+) -> Result<(Command, Option<JobCgroup>), String> {
+    // Mecanismo 1 (`FIX-100`): cgroup v2 `pids.max` por job si el cgroup propio es escribible.
+    if let (Some(pids), Some(cg_parent)) = (config.max_pids, linux_cgroup_v2_writable_dir()) {
+        if let Ok(job_cg) = JobCgroup::create_in(cg_parent, pids) {
+            let bwrap_args =
+                build_bwrap_args(config, workspace_root, sandbox_tmp, raw_command, None);
+            let mut cmd =
+                build_cgroup_wrapped_command(job_cg.path(), OsStr::new("bwrap"), &bwrap_args);
+            cmd.current_dir(workspace_root);
+            apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
+            // Solo `RLIMIT_AS`: nunca bajar `RLIMIT_NPROC` fuera del namespace (`FIX-100`).
+            apply_memory_limit(&mut cmd, config.max_memory_mb);
+            return Ok((cmd, Some(job_cg)));
+        }
+    }
+
+    // Mecanismo 2 (`FIX-100`): `prlimit --nproc=N:N --` dentro del user namespace de `bwrap`.
+    // Si `prlimit` no está disponible, se ejecuta sin límite de tareas y `doctor` reporta `none`.
+    let inner_prlimit = if prlimit_is_available() {
+        let hard = current_rlimit_nproc_hard();
+        config.max_pids.map(|p| u64::from(p).min(hard))
+    } else {
+        None
+    };
+    let bwrap_args = build_bwrap_args(
+        config,
+        workspace_root,
+        sandbox_tmp,
+        raw_command,
+        inner_prlimit,
+    );
+    let mut cmd = Command::new("bwrap");
+    cmd.args(&bwrap_args);
     cmd.current_dir(workspace_root);
     apply_sanitized_env(&mut cmd, config, workspace_root, sandbox_tmp);
-    // Los rlimit del runner `bwrap` heredan al shell sandboxeado (`FIX-39`).
-    apply_resource_limits(&mut cmd, config.limits());
-    Ok(cmd)
+    // Nunca heredar `RLIMIT_NPROC` al proceso `bwrap`; mantener `RLIMIT_AS` (`FIX-100`).
+    apply_memory_limit(&mut cmd, config.max_memory_mb);
+    Ok((cmd, None))
 }
 
 #[cfg(target_os = "macos")]
@@ -1755,6 +2346,14 @@ mod win {
 
     impl ProcessJob {
         pub fn assign(child: &Child, limits: ProcessLimits) -> Option<Self> {
+            Self::assign_with_cgroup(child, limits, None)
+        }
+
+        pub fn assign_with_cgroup(
+            child: &Child,
+            limits: ProcessLimits,
+            _cgroup: Option<super::JobCgroup>,
+        ) -> Option<Self> {
             let raw_proc = child.as_raw_handle() as isize;
             if raw_proc == 0 {
                 return None;
@@ -1839,7 +2438,10 @@ mod win {
 mod unix_job {
     use std::process::{Child, Command};
 
-    use super::ProcessLimits;
+    use super::{
+        JobCgroup, ProcessLimits, current_rlimit_nproc_hard, current_uid_tasks, shared_task_limit,
+        take_pending_job_cgroup,
+    };
 
     const SIGKILL: i32 = 9;
 
@@ -1847,14 +2449,24 @@ mod unix_job {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
-    /// Handle RAII a un grupo de procesos POSIX (`PGID`); al soltar o terminar mata `-pgid`.
+    /// Handle RAII a un grupo de procesos POSIX (`PGID`); al soltar o terminar mata `-pgid`
+    /// y, al destruirse (`Drop`), elimina el sub-cgroup por job si existiera (`FIX-100`).
     pub struct ProcessJob {
         pgid: u32,
         terminated: bool,
+        cgroup: Option<JobCgroup>,
     }
 
     impl ProcessJob {
-        pub fn assign(child: &Child, _limits: ProcessLimits) -> Option<Self> {
+        pub fn assign(child: &Child, limits: ProcessLimits) -> Option<Self> {
+            Self::assign_with_cgroup(child, limits, take_pending_job_cgroup())
+        }
+
+        pub fn assign_with_cgroup(
+            child: &Child,
+            _limits: ProcessLimits,
+            cgroup: Option<JobCgroup>,
+        ) -> Option<Self> {
             let pid = child.id();
             if pid == 0 {
                 return None;
@@ -1862,6 +2474,7 @@ mod unix_job {
             Some(Self {
                 pgid: pid,
                 terminated: false,
+                cgroup,
             })
         }
 
@@ -1882,6 +2495,8 @@ mod unix_job {
     impl Drop for ProcessJob {
         fn drop(&mut self) {
             self.terminate();
+            // Borrar el sub-cgroup tras enviar SIGKILL (en callers síncronos `child.wait()` ya terminó).
+            self.cgroup.take();
         }
     }
 
@@ -1939,24 +2554,19 @@ mod unix_job {
         }
     }
 
-    /// `FIX-39` (SDD-fixes §2.1.6): aplica [`ProcessLimits`] al hijo **antes de
-    /// `exec`** (`setrlimit` en el proceso forkado, vía `pre_exec`);
-    /// [`Self::assign`] post-`spawn` no puede aplicarlo (un rlimit solo lo fija el
-    /// proceso que lo ejecuta). `soft = min(target, hard)`. No hace nada sin límites
-    /// configurados o en SO sin soporte.
-    pub fn apply_resource_limits(cmd: &mut Command, limits: ProcessLimits) {
+    fn apply_unix_rlimits(cmd: &mut Command, nproc: Option<u64>, max_memory_mb: Option<u64>) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::process::CommandExt;
-            if limits.max_pids.is_none() && limits.max_memory_mb.is_none() {
+            if nproc.is_none() && max_memory_mb.is_none() {
                 return;
             }
             unsafe {
                 cmd.pre_exec(move || {
-                    if let Some(pids) = limits.max_pids {
-                        rlimits::set_limit(rlimits::RLIMIT_NPROC, u64::from(pids));
+                    if let Some(target_nproc) = nproc {
+                        rlimits::set_limit(rlimits::RLIMIT_NPROC, target_nproc);
                     }
-                    if let Some(mb) = limits.max_memory_mb {
+                    if let Some(mb) = max_memory_mb {
                         rlimits::set_limit(rlimits::RLIMIT_AS, mb.saturating_mul(1024 * 1024));
                     }
                     Ok(())
@@ -1965,8 +2575,30 @@ mod unix_job {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (cmd, limits);
+            let _ = (cmd, nproc, max_memory_mb);
         }
+    }
+
+    /// Aplica únicamente `RLIMIT_AS` (memoria), dejando `RLIMIT_NPROC` intacto para
+    /// mecanismos por job (`cgroup` / `bwrap` + `prlimit`, `FIX-100`).
+    #[cfg(target_os = "linux")]
+    pub fn apply_memory_limit(cmd: &mut Command, max_memory_mb: Option<u64>) {
+        apply_unix_rlimits(cmd, None, max_memory_mb);
+    }
+
+    /// `FIX-39` + `FIX-100`: aplica los límites al hijo **antes de `exec`** (`setrlimit`
+    /// en el proceso forkado, vía `pre_exec`). Para `RLIMIT_NPROC` usa el mecanismo 3 de
+    /// contador compartido (`min(hard, uid_tasks + max(2048, 64 × nproc))`, calculado en
+    /// cada spawn) y mantiene `RLIMIT_AS` para `max_memory_mb`.
+    pub fn apply_resource_limits(cmd: &mut Command, limits: ProcessLimits) {
+        let nproc = limits.max_pids.map(|_| {
+            shared_task_limit(
+                current_uid_tasks(),
+                current_rlimit_nproc_hard(),
+                std::thread::available_parallelism().ok(),
+            )
+        });
+        apply_unix_rlimits(cmd, nproc, limits.max_memory_mb);
     }
 }
 
@@ -1976,9 +2608,14 @@ pub use win::ProcessJob;
 #[cfg(not(windows))]
 pub use unix_job::ProcessJob;
 
-/// `FIX-39` (SDD-fixes §2.1.6): aplica los límites de recursos ([`ProcessLimits`]) al
-/// hijo antes de `exec`. [`ProcessJob::assign`] post-`spawn` no puede aplicarlos.
-/// No hace nada en Windows (no hay concepto de rlimit).
+#[cfg(target_os = "linux")]
+fn apply_memory_limit(cmd: &mut Command, max_memory_mb: Option<u64>) {
+    unix_job::apply_memory_limit(cmd, max_memory_mb);
+}
+
+/// `FIX-39` + `FIX-100`: aplica los límites de recursos ([`ProcessLimits`]) al hijo antes
+/// de `exec` (mecanismo 3 `uid+margin` para `RLIMIT_NPROC` + `RLIMIT_AS` para memoria).
+/// No hace nada en Windows (los límites los aplica [`ProcessJob`] vía Win32 Job Object).
 #[cfg(not(windows))]
 pub fn apply_resource_limits(cmd: &mut Command, limits: ProcessLimits) {
     unix_job::apply_resource_limits(cmd, limits)
@@ -2162,5 +2799,413 @@ mod tests {
         // Linux `bwrap` aísla; host sin driver: fuera de alcance de este gate.
         assert!(!bwrap.auto_approve_requires_opt_out(SandboxMode::WorkspaceWrite));
         assert!(!none.auto_approve_requires_opt_out(SandboxMode::WorkspaceWrite));
+    }
+
+    // ───────────── FIX-100: unit tests (tasks 2.1, 3.1, 3.2, 4.1) ─────────────
+
+    #[test]
+    fn job_limit_uses_32_per_core_with_1024_floor() {
+        use super::{SandboxConfig, job_task_limit};
+        use std::num::NonZeroUsize;
+
+        let cases = [
+            (1, 1024),
+            (4, 1024),
+            (8, 1024),
+            (32, 1024),
+            (33, 1056),
+            (64, 2048),
+            (128, 4096),
+        ];
+        for (cores, expected) in cases {
+            assert_eq!(
+                job_task_limit(None, NonZeroUsize::new(cores)),
+                expected,
+                "cores={cores}"
+            );
+        }
+
+        let def = SandboxConfig::default();
+        assert_eq!(
+            def.max_pids,
+            Some(job_task_limit(
+                None,
+                std::thread::available_parallelism().ok()
+            ))
+        );
+        assert_eq!(def.max_memory_mb, Some(4096));
+    }
+
+    #[test]
+    fn job_limit_falls_back_to_1024_without_parallelism() {
+        use super::job_task_limit;
+        assert_eq!(job_task_limit(None, None), 1024);
+    }
+
+    #[test]
+    fn explicit_max_pids_wins() {
+        use super::{SandboxConfig, job_task_limit};
+        use std::num::NonZeroUsize;
+
+        assert_eq!(job_task_limit(Some(300), NonZeroUsize::new(64)), 300);
+        assert_eq!(job_task_limit(Some(300), None), 300);
+        assert_eq!(job_task_limit(Some(4096), NonZeroUsize::new(8)), 4096);
+
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_fix100_explicit_{}_{}",
+            std::process::id(),
+            super::next_job_cgroup_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, "[sandbox]\nmax_pids = 300\n").unwrap();
+        let loaded = SandboxConfig::load_from_paths(None, Some(&cfg_path)).unwrap();
+        assert_eq!(loaded.max_pids, Some(300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_limit_is_uid_tasks_plus_margin_capped_at_hard() {
+        use super::shared_task_limit;
+        use std::num::NonZeroUsize;
+
+        let cases = [
+            // (uid_tasks, hard, cores, expected)
+            (0, 100_000, 8, 2048),
+            (750, 100_000, 8, 2798),
+            (1100, 100_000, 8, 3148),
+            (1000, 100_000, 32, 3048),
+            (1000, 100_000, 64, 5096),
+            // Capped at hard limit
+            (1500, 2000, 8, 2000),
+            (5000, 4096, 64, 4096),
+            (u64::MAX - 10, u64::MAX, 64, u64::MAX),
+        ];
+        for (uid_tasks, hard, cores, expected) in cases {
+            assert_eq!(
+                shared_task_limit(uid_tasks, hard, NonZeroUsize::new(cores)),
+                expected,
+                "uid_tasks={uid_tasks} hard={hard} cores={cores}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_margin_falls_back_to_2048() {
+        use super::shared_task_limit;
+
+        assert_eq!(shared_task_limit(0, 100_000, None), 2048);
+        assert_eq!(shared_task_limit(500, 100_000, None), 2548);
+        assert_eq!(shared_task_limit(500, 1000, None), 1000);
+    }
+
+    #[test]
+    fn cgroup_mechanism_selected_only_when_writable() {
+        use super::{
+            ProcessLimitMechanism, SandboxDriverKind, SandboxMode,
+            detect_writable_cgroup_v2_dir_in, select_process_limit_mechanism,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "onyx_fix100_cgroot_{}_{}",
+            std::process::id(),
+            super::next_job_cgroup_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let own = root.join("user.slice").join("session-1.scope");
+        std::fs::create_dir_all(&own).unwrap();
+        let proc_cg = "0::/user.slice/session-1.scope\n";
+
+        // 1) Sin `cgroup.controllers` -> no seleccionable -> cae a `userns`.
+        assert_eq!(detect_writable_cgroup_v2_dir_in(&root, proc_cg), None);
+        assert_eq!(
+            select_process_limit_mechanism(
+                SandboxMode::WorkspaceWrite,
+                SandboxDriverKind::Bwrap,
+                false,
+                true,
+                true
+            ),
+            ProcessLimitMechanism::Userns
+        );
+
+        // 2) Sin controlador `pids` en `cgroup.controllers` -> no seleccionable.
+        std::fs::write(own.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        assert_eq!(detect_writable_cgroup_v2_dir_in(&root, proc_cg), None);
+
+        // 3) Con `pids` en `controllers` pero sin `pids` en `subtree_control` -> no seleccionable.
+        std::fs::write(own.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        std::fs::write(own.join("cgroup.subtree_control"), "cpu memory\n").unwrap();
+        assert_eq!(detect_writable_cgroup_v2_dir_in(&root, proc_cg), None);
+
+        // 4) Con `pids` en ambos y directorio escribible -> seleccionable (`Cgroup`).
+        std::fs::write(own.join("cgroup.subtree_control"), "pids\n").unwrap();
+        let detected = detect_writable_cgroup_v2_dir_in(&root, proc_cg);
+        assert_eq!(detected.as_deref(), Some(own.as_path()));
+        assert_eq!(
+            select_process_limit_mechanism(
+                SandboxMode::WorkspaceWrite,
+                SandboxDriverKind::Bwrap,
+                detected.is_some(),
+                true,
+                true
+            ),
+            ProcessLimitMechanism::Cgroup
+        );
+
+        // 5) Sin línea `0::` unificada en `/proc/self/cgroup` -> no seleccionable.
+        assert_eq!(
+            detect_writable_cgroup_v2_dir_in(&root, "1:pids:/user.slice\n"),
+            None
+        );
+
+        // 6) En Unix no-root: directorio de solo lectura -> no seleccionable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let is_root = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| super::parse_proc_status_uid_and_threads(&s))
+                .is_some_and(|(uid, _)| uid == 0);
+            if !is_root {
+                std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o555)).unwrap();
+                assert_eq!(detect_writable_cgroup_v2_dir_in(&root, proc_cg), None);
+                std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn job_cgroup_removed_after_exit() {
+        use super::{JobCgroup, build_cgroup_wrapped_command};
+        use std::ffi::{OsStr, OsString};
+
+        let root = std::env::temp_dir().join(format!(
+            "onyx_fix100_jobcg_{}_{}",
+            std::process::id(),
+            super::next_job_cgroup_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cg_path = {
+            let job_cg = JobCgroup::create_in(&root, 256).expect("create job cgroup");
+            let p = job_cg.path().to_path_buf();
+            assert!(p.is_dir(), "job cgroup dir must exist while live");
+            assert_eq!(std::fs::read_to_string(p.join("pids.max")).unwrap(), "256");
+
+            #[allow(unused_mut)]
+            let mut cmd = build_cgroup_wrapped_command(
+                job_cg.path(),
+                OsStr::new("sh"),
+                &[OsString::from("-c"), OsString::from("true")],
+            );
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args[0], "-c");
+            assert_eq!(args[1], super::CGROUP_SHELL_WRAPPER_SCRIPT);
+            assert_eq!(args[2], "sh");
+            assert_eq!(args[3], p.to_string_lossy());
+
+            #[cfg(unix)]
+            {
+                let status = cmd.status().expect("run cgroup shell wrapper");
+                assert!(status.success(), "wrapper exited with {status:?}");
+                let recorded_pid = std::fs::read_to_string(p.join("cgroup.procs"))
+                    .expect("wrapper must write child PID to cgroup.procs");
+                assert!(
+                    recorded_pid.trim().parse::<u32>().is_ok(),
+                    "unexpected cgroup.procs content: {recorded_pid:?}"
+                );
+            }
+
+            p
+        };
+
+        assert!(
+            !cg_path.exists(),
+            "job cgroup directory `{}` must be removed after exit",
+            cg_path.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bwrap_args_and_badge_reflect_process_limit_mechanism() {
+        use super::{
+            ProcessLimitMechanism, SandboxConfig, SandboxDriverKind, SandboxMode, build_bwrap_args,
+            count_uid_tasks_in_proc, parse_proc_limits_nproc_hard, select_process_limit_mechanism,
+        };
+        use std::path::Path;
+
+        let cfg = SandboxConfig::default();
+        let args_userns: Vec<String> = build_bwrap_args(
+            &cfg,
+            Path::new("/ws"),
+            Path::new("/tmp/onyx"),
+            "echo hi",
+            Some(200),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let tail = &args_userns[args_userns.len() - 7..];
+        assert_eq!(
+            tail,
+            &[
+                "--",
+                "prlimit",
+                "--nproc=200:200",
+                "--",
+                "sh",
+                "-c",
+                "echo hi"
+            ]
+        );
+
+        let args_cgroup: Vec<String> = build_bwrap_args(
+            &cfg,
+            Path::new("/ws"),
+            Path::new("/tmp/onyx"),
+            "echo hi",
+            None,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let tail_cg = &args_cgroup[args_cgroup.len() - 4..];
+        assert_eq!(tail_cg, &["--", "sh", "-c", "echo hi"]);
+        assert!(!args_cgroup.iter().any(|a| a == "prlimit"));
+
+        // Selección de mecanismos
+        assert_eq!(
+            select_process_limit_mechanism(
+                SandboxMode::WorkspaceWrite,
+                SandboxDriverKind::Bwrap,
+                false,
+                false,
+                true
+            ),
+            ProcessLimitMechanism::None
+        );
+        assert_eq!(
+            select_process_limit_mechanism(
+                SandboxMode::Off,
+                SandboxDriverKind::Bwrap,
+                true,
+                true,
+                true
+            ),
+            ProcessLimitMechanism::UidMargin
+        );
+        assert_eq!(
+            select_process_limit_mechanism(
+                SandboxMode::WorkspaceWrite,
+                SandboxDriverKind::SandboxExec,
+                false,
+                false,
+                true
+            ),
+            ProcessLimitMechanism::UidMargin
+        );
+
+        // Badges honestos
+        assert_eq!(
+            SandboxMode::WorkspaceWrite.effective_badge_with_process_limit(
+                SandboxDriverKind::Bwrap,
+                ProcessLimitMechanism::Userns
+            ),
+            "workspace/userns:job"
+        );
+        assert_eq!(
+            SandboxMode::WorkspaceWrite.effective_badge_with_process_limit(
+                SandboxDriverKind::Bwrap,
+                ProcessLimitMechanism::Cgroup
+            ),
+            "workspace/cgroup:job"
+        );
+        assert_eq!(
+            SandboxMode::Off.effective_badge_with_process_limit(
+                SandboxDriverKind::Bwrap,
+                ProcessLimitMechanism::UidMargin
+            ),
+            "off/uid+margin:user"
+        );
+        assert_eq!(
+            SandboxMode::WorkspaceWrite.effective_badge_with_process_limit(
+                SandboxDriverKind::Bwrap,
+                ProcessLimitMechanism::None
+            ),
+            "workspace/pids:none"
+        );
+        // Windows y strict-container sin cambios
+        assert_eq!(
+            SandboxMode::WorkspaceWrite.effective_badge_with_process_limit(
+                SandboxDriverKind::Win32Job,
+                ProcessLimitMechanism::None
+            ),
+            "env+job (no-FS)"
+        );
+        assert_eq!(
+            SandboxMode::StrictContainer.effective_badge_with_process_limit(
+                SandboxDriverKind::Bwrap,
+                ProcessLimitMechanism::Cgroup
+            ),
+            "strict"
+        );
+
+        // Parsers de /proc
+        assert_eq!(
+            parse_proc_limits_nproc_hard(
+                "Limit                     Soft Limit           Hard Limit           Units\n\
+                 Max processes             15220                39744                processes\n"
+            ),
+            Some(39744)
+        );
+        assert_eq!(
+            parse_proc_limits_nproc_hard(
+                "Max processes             unlimited            unlimited            processes\n"
+            ),
+            Some(u64::MAX)
+        );
+
+        let fake_proc = std::env::temp_dir().join(format!(
+            "onyx_fix100_proc_{}_{}",
+            std::process::id(),
+            super::next_job_cgroup_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        std::fs::create_dir_all(fake_proc.join("101")).unwrap();
+        std::fs::create_dir_all(fake_proc.join("102")).unwrap();
+        std::fs::create_dir_all(fake_proc.join("103")).unwrap();
+        std::fs::create_dir_all(fake_proc.join("self")).unwrap();
+        std::fs::write(
+            fake_proc.join("101/status"),
+            "Name:\ta\nUid:\t1000\t1000\t1000\t1000\nThreads:\t7\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fake_proc.join("102/status"),
+            "Name:\tb\nUid:\t1000\t1000\t1000\t1000\nThreads:\t12\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fake_proc.join("103/status"),
+            "Name:\tc\nUid:\t0\t0\t0\t0\nThreads:\t99\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fake_proc.join("self/status"),
+            "Name:\tself\nUid:\t1000\t1000\t1000\t1000\nThreads:\t500\n",
+        )
+        .unwrap();
+        assert_eq!(count_uid_tasks_in_proc(&fake_proc, 1000), 19);
+        assert_eq!(count_uid_tasks_in_proc(&fake_proc, 0), 99);
+        let _ = std::fs::remove_dir_all(&fake_proc);
     }
 }
