@@ -1,0 +1,28 @@
+# Design: proposal2
+
+## Decisions
+
+### D-1. Window resolution order
+
+`context_tokens` from the active profile, else the built-in prefix table, else 200 000 with a one-time warning in `openonyx doctor` and the status bar that the window is assumed.
+
+### D-2. Compaction trigger
+
+After each turn the adapter knows the provider-reported `input_tokens` of the request just sent. Auto-compaction runs before the next request when `input_tokens + output_tokens >= auto_compact_ratio × window`. Before the first response (no reported value yet) the existing character estimate is used. This needs no tokenizer.
+
+### D-3. Unknown cost
+
+`estimate_usage_cost_usd` returns `Option<f64>`; `None` renders as `unknown`. Sums over runs are `unknown` if any part is unknown. Local endpoints keep reporting `0` only when the profile says so explicitly (`price_* = 0`).
+
+### D-4. Bench runs and metrics
+
+`--runs N` (default 1, current behaviour). Per candidate and task: solved count over N, mean and min/max of total tokens over solved runs, mean turns over solved runs. Tokens per solved task = total tokens of all N runs / solved count, so failed runs are paid for. `replay:` candidates ignore N beyond 1 (deterministic). Runs stay sequential as today.
+
+### D-5. Tool-call errors
+
+Format: `error: <tool>: <field>: expected <type>, got <value-kind>` or `error: unknown tool <name>; available: <names>`. One line, under 200 characters for the first form. First step: record the current behaviour for unknown tools and bad arguments with a test, since it has not been checked.
+
+## Open questions
+
+- Default N for a "small model" bench recipe in the docs (proposal: 5).
+- Whether to ship a fixed small-task set for bench, or only document how to build one from snapshots.
