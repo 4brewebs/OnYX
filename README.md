@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="open-onyx/web/icon.svg" width="88" height="88" alt="openOnyx logo" />
+<img src="open-onyx/web/logo.jpg" width="88" height="88" alt="openOnyx logo" />
 
 # openOnyx
 
