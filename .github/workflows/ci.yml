@@ -26,6 +26,10 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check -p onyx-workspace --no-default-features --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Los runners Ubuntu >= 24.04 bloquean por AppArmor los namespaces de usuario
+      # sin privilegios; los tests de vps_audit los necesitan (unshare --user).
+      - name: Permitir namespaces de usuario sin privilegios
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --workspace --locked
       - run: cargo test --workspace --release --locked
       - run: cargo clippy -p onyx-scent --features cli --all-targets --locked -- -D warnings
