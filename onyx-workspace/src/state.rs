@@ -348,28 +348,97 @@ pub(crate) fn parse_inline_symbols(obs_text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Restaura el árbol de trabajo en `root` al estado exacto capturado en `tree_sha`
-/// sin reescribir la historia de commits (`git read-tree --reset -u <tree_sha>`).
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Restaura el árbol de trabajo bajo el prefijo de `root` al estado capturado en `tree_sha`
+/// usando un `GIT_INDEX_FILE` temporal, sin mutar `HEAD`, sin tocar `.git/index` y sin
+/// alterar ninguna ruta fuera del prefijo del workspace (`FIX-101`).
 pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), String> {
-    let out = Command::new("git")
-        .args(["read-tree", "--reset", "-u", tree_sha])
+    static RESTORE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = RESTORE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_index = TempFileGuard(std::env::temp_dir().join(format!(
+        "onyx_git_restore_idx_{}_{nanos}_{seq}",
+        std::process::id()
+    )));
+
+    // 1. Carga `tree_sha` exclusivamente en el índice temporal (valida `tree_sha`,
+    //    soporta HEAD nonato y árbol vacío, y nunca abre `.git/index`).
+    let read_out = Command::new("git")
+        .args(["read-tree", tree_sha])
+        .env("GIT_INDEX_FILE", &temp_index.0)
         .current_dir(root)
         .output()
         .map_err(|e| format!("failed to run git read-tree: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("git read-tree --reset -u {tree_sha} failed"));
+    if !read_out.status.success() {
+        return Err(format!("git read-tree {tree_sha} failed"));
     }
-    let has_head = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
+
+    // 2. Enumera solo las entradas bajo el prefijo de `root` (`-- .`), separadas por NUL.
+    //    Aunque `tree_sha` contuviera rutas fuera del workspace, nunca se materializan.
+    let list_out = Command::new("git")
+        .args(["ls-files", "-z", "--", "."])
+        .env("GIT_INDEX_FILE", &temp_index.0)
         .current_dir(root)
         .output()
-        .is_ok_and(|o| o.status.success());
-    if has_head {
-        let _ = Command::new("git")
-            .args(["reset", "--quiet", "HEAD"])
-            .current_dir(root)
-            .output();
+        .map_err(|e| format!("failed to run git ls-files: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!("git ls-files failed for checkpoint {tree_sha}"));
     }
+    if list_out.stdout.is_empty() {
+        return Ok(());
+    }
+
+    // 3. Materializa solo las rutas del prefijo sobre el árbol de trabajo sin tocar `.git/index`.
+    let mut child = Command::new("git")
+        .args(["checkout-index", "-f", "-z", "--stdin"])
+        .env("GIT_INDEX_FILE", &temp_index.0)
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
+
+    let paths_bytes = &list_out.stdout;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open stdin for git checkout-index".to_string())?;
+    let (stdin_res, out_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            use std::io::Write;
+            let res = stdin.write_all(paths_bytes);
+            drop(stdin);
+            res
+        });
+        let output = child.wait_with_output();
+        let w = writer
+            .join()
+            .map_err(|_| "stdin writer panicked".to_string())?;
+        Ok::<_, String>((w, output))
+    })?;
+
+    let out = out_res.map_err(|e| format!("failed waiting for git checkout-index: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git checkout-index failed for checkpoint {tree_sha}: {}",
+            stderr.trim()
+        ));
+    }
+    stdin_res.map_err(|e| format!("failed writing paths to git checkout-index: {e}"))?;
+
     Ok(())
 }
 
@@ -386,12 +455,20 @@ pub fn restore_git_tree_checkpoint_for_targets(
         let norm = normalize_rel_path(raw_target);
         if norm.is_empty()
             || norm.starts_with('/')
+            || Path::new(&norm).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_)
+                        | std::path::Component::RootDir
+                        | std::path::Component::ParentDir
+                )
+            })
             || norm.split('/').any(|seg| seg == ".." || seg == ".git")
         {
             continue;
         }
         let existed_in_tree = Command::new("git")
-            .args(["ls-tree", "--name-only", tree_sha, "--", &norm])
+            .args(["ls-tree", "-r", "--name-only", tree_sha, "--", &norm])
             .current_dir(root)
             .output()
             .ok()
@@ -1484,6 +1561,180 @@ mod tests {
         assert_eq!(
             classify_shell_reversibility("cargo build"),
             EffectReversibility::Irreversible
+        );
+    }
+
+    struct TestGitDir(std::path::PathBuf);
+
+    impl TestGitDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "onyx_state_{tag}_{}_{n}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let this = Self(dir);
+            this.git(&["init", "-q"]);
+            this.git(&["config", "user.name", "Test"]);
+            this.git(&["config", "user.email", "test@example.com"]);
+            this.git(&["config", "core.autocrlf", "false"]);
+            this
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&self.0)
+                .output()
+                .expect("git must execute");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+    }
+
+    impl Drop for TestGitDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn restore_removes_agent_created_file_under_prefix_only() {
+        let repo = TestGitDir::new("fix101_prefix_targets");
+        let sub = repo.0.join("sub");
+        let other = repo.0.join("other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        std::fs::write(sub.join("a.txt"), "a-orig\n").unwrap();
+        std::fs::write(other.join("b.txt"), "b-orig\n").unwrap();
+        repo.git(&["add", "sub/a.txt", "other/b.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        // Uncommitted edit and user untracked files outside and inside the prefix.
+        std::fs::write(other.join("b.txt"), "b-uncommitted\n").unwrap();
+        std::fs::write(other.join("user_outside.txt"), "keep-outside\n").unwrap();
+        std::fs::write(sub.join("user_inside_before.txt"), "keep-inside-before\n").unwrap();
+
+        let (_head, tree_sha) =
+            capture_git_tree_checkpoint(&sub).expect("subdir checkpoint must succeed");
+
+        // Post-checkpoint mutations: modify tracked file, create agent target, and add user untracked files.
+        std::fs::write(sub.join("a.txt"), "a-agent\n").unwrap();
+        std::fs::write(sub.join("agent_created.txt"), "agent-new\n").unwrap();
+        std::fs::write(sub.join("user_inside_after.txt"), "keep-inside-after\n").unwrap();
+        std::fs::write(other.join("user_outside_after.txt"), "keep-outside-after\n").unwrap();
+
+        restore_git_tree_checkpoint_for_targets(
+            &sub,
+            &tree_sha,
+            &[
+                "agent_created.txt",
+                "../other/user_outside.txt",
+                "../other/b.txt",
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(sub.join("a.txt")).unwrap(),
+            "a-orig\n"
+        );
+        assert!(
+            !sub.join("agent_created.txt").exists(),
+            "agent-created file under prefix must be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("user_inside_before.txt")).unwrap(),
+            "keep-inside-before\n",
+            "pre-existing user untracked file inside prefix must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("user_inside_after.txt")).unwrap(),
+            "keep-inside-after\n",
+            "user untracked file inside prefix must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("user_outside.txt")).unwrap(),
+            "keep-outside\n",
+            "user untracked file outside prefix must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("user_outside_after.txt")).unwrap(),
+            "keep-outside-after\n",
+            "user untracked file outside prefix created after checkpoint must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("b.txt")).unwrap(),
+            "b-uncommitted\n",
+            "tracked file outside prefix with uncommitted edit must remain intact"
+        );
+    }
+
+    #[test]
+    fn checkpoint_does_not_touch_real_index() {
+        let repo = TestGitDir::new("fix101_real_index");
+        let sub = repo.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "sub/a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        // User stages a change in the real index.
+        std::fs::write(repo.0.join("notes.md"), "staged-notes\n").unwrap();
+        repo.git(&["add", "notes.md"]);
+
+        let index_path = repo.0.join(".git/index");
+        let bytes_before = std::fs::read(&index_path).unwrap();
+        let mtime_before = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+
+        // Pause briefly so any rewrite of `.git/index` would advance mtime.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let (_head_sub, tree_sub) =
+            capture_git_tree_checkpoint(&sub).expect("subdir checkpoint must succeed");
+        std::fs::write(sub.join("a.txt"), "a-mutated-1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        restore_git_tree_checkpoint(&sub, &tree_sub).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sub.join("a.txt")).unwrap(),
+            "a-orig\n"
+        );
+
+        let (_head_root, tree_root) =
+            capture_git_tree_checkpoint(&repo.0).expect("root checkpoint must succeed");
+        std::fs::write(sub.join("a.txt"), "a-mutated-2\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        restore_git_tree_checkpoint(&repo.0, &tree_root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sub.join("a.txt")).unwrap(),
+            "a-orig\n"
+        );
+
+        let bytes_after = std::fs::read(&index_path).unwrap();
+        let mtime_after = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+        assert_eq!(
+            bytes_before, bytes_after,
+            ".git/index bytes must not change after checkpoint + restore"
+        );
+        assert_eq!(
+            mtime_before, mtime_after,
+            ".git/index mtime must not change after checkpoint + restore"
+        );
+        let staged = repo.git(&["diff", "--cached", "--name-only"]);
+        assert!(
+            staged.lines().any(|l| l.trim() == "notes.md"),
+            "notes.md must remain staged: {staged:?}"
         );
     }
 }

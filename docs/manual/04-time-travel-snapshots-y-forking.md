@@ -115,6 +115,7 @@ Si iniciaste `chat` con `--snapshot-dir <dir>` (o `--resume <dir>`), puedes expl
 ```
 - **Guardia de seguridad**: si hay un agente trabajando o una petición LLM en vuelo, `/rewind` rechaza ejecutarse hasta que la sesión esté en reposo para evitar estados corruptos.
 - **No destructivo por defecto**: crea automáticamente un directorio fork hermano (`<dir>.fork-t18`), restaura el grafo al tick objetivo, reconcilia los efectos huérfanos en disco (restaurando checkpoints Git y limpiando archivos `fs_write` posteriores al tick) e informa del resumen directamente en `Memory & Trace`.
+- **Confinado al workspace y seguro para el índice**: `/rewind` (y `/undo`) solo toca archivos dentro del directorio del workspace —sin alterar archivos ni ediciones fuera de él— y conserva tus cambios en el staging area de Git (`git add`).
 
 ---
 
