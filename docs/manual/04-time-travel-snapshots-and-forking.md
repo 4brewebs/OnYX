@@ -115,6 +115,7 @@ When running `chat` with `--auto-save`, `--snapshot-dir`, or `--resume`, you can
 ```
 - **Active-work guard**: if any agent is busy or an LLM request is in flight, `/rewind` refuses to run until settled.
 - **Non-destructive by default**: automatically forks into `<dir>.fork-t18`, restores the graph to the target tick, reconciles orphaned disk effects (restoring Git tree + cleaning post-tick `fs_write` files), and prints a summary in `Memory & Trace`.
+- **Workspace-scoped and index-safe**: `/rewind` (and `/undo`) only touches files inside the workspace directory—leaving files and uncommitted edits outside it untouched—and preserves your staged Git changes (`git add`).
 
 ---
 

@@ -4,6 +4,10 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+### Fixed (`onyx-workspace` — FIX-101: prefix-confined checkpoint restore and preserved Git index)
+
+- **Confined checkpoint restore & untouched `.git/index` (`onyx-workspace/src/state.rs`)**: `restore_git_tree_checkpoint` now restores checkpoint trees through a temporary `GIT_INDEX_FILE` (`git read-tree` + `git ls-files -z -- .` + `git checkout-index -f -z --stdin`) and no longer runs `git reset --quiet HEAD`. Rewinding or undoing from a subdirectory workspace only modifies paths under the workspace prefix (tracked files and uncommitted edits outside it stay untouched), and neither checkpoint capture nor `/rewind` / `/undo` modifies the user's real `.git/index` (staged changes survive). `restore_git_tree_checkpoint_for_targets` continues to remove only newly created agent targets under the prefix while preserving user untracked files.
+
 ## [0.2.0] - 2026-12-05
 
 ### Fixed (`open-onyx` — Glass-Box Graph viewer: empty-state overlay stayed visible over the graph (commit `3dc4adc`))
