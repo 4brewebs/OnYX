@@ -6,4 +6,4 @@ These images are **design mocks** (except where a row says REAL): they show the 
 
 | File | Shows | Mock or real | Source (in `_mock-src/pwa-0.2.1/`) | Requirements | Serves OpenSpec changes | Base | Date | Size | sha256 |
 |---|---|---|---|---|---|---|---|---|---|
-| `09-grafo-lista.png` | Graph List view: native lane sections, ordered lists and run details. | mock | `graph.html?view=list, 1440x900 @2x` | G-U13; G-AC-22 | add-graph-list-view | `add4345` | 2026-12-06 | 465536 B (454.6 KiB) | `2054b83923138155065ef6bcecd1218429dd0b8f70f508e80693404944658819` |
+| `09-grafo-lista.png` | Graph List view: native lane sections, ordered lists and run details. | mock | `graph.html?view=list, 1440x900 @2x` | G-U13; G-AC-22 | add-graph-list-view | `add4345` | 2026-12-08 | 368602 B (360.0 KiB) | `50c39ec167d138939a2e8d5af1fcbd365d83d6924096986d4cae0cd9eecd0568` |

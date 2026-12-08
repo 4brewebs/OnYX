@@ -650,3 +650,56 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .gb-inspector { transition: none; }
 }
+
+
+/* ============================================================================
+ * openOnyx 0.2.1 — Glass-Box Graph Editorial Polish (`visual-polish`)
+ * Preserves all `--gb-*` color tokens and protanopia-safe non-colour cues.
+ * ============================================================================ */
+
+.gb-header {
+  border-bottom: 1px solid color-mix(in oklab, var(--gb-ink) 7%, transparent);
+  background: color-mix(in oklab, var(--gb-bg) 84%, transparent);
+  backdrop-filter: blur(14px);
+}
+
+.gb-title {
+  letter-spacing: -0.02em;
+}
+
+.gb-tick-label,
+.gb-live-tick {
+  font-variant-numeric: tabular-nums;
+}
+
+.gb-stage {
+  background-color: var(--gb-bg);
+  background-image:
+    radial-gradient(
+      56rem 20rem at 45% -12%,
+      color-mix(in oklab, var(--gb-accent) 5%, transparent),
+      transparent 70%
+    ),
+    radial-gradient(color-mix(in oklab, var(--gb-ink) 7%, transparent) 1px, transparent 1px);
+  background-size: auto, 22px 22px;
+}
+
+.gb-inspector {
+  border-inline-start: 1px solid color-mix(in oklab, var(--gb-ink) 10%, transparent);
+  background: color-mix(in oklab, var(--gb-surface) 94%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.gb-scrubber {
+  border-top: 1px solid color-mix(in oklab, var(--gb-ink) 8%, transparent);
+  background: color-mix(in oklab, var(--gb-surface) 92%, transparent);
+  backdrop-filter: blur(14px);
+}
+
+@media (forced-colors: active) {
+  .gb-header,
+  .gb-inspector,
+  .gb-scrubber {
+    border-color: CanvasText;
+  }
+}

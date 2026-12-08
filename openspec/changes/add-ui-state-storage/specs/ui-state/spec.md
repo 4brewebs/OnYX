@@ -5,24 +5,24 @@ Durable, versioned UI preferences shared by the chat and the graph viewer throug
 ## ADDED Requirements
 
 ### Requirement: Versioned UI state record
-The front SHALL store user-chosen UI state in `localStorage` under the key `onyx.ui.v1` as JSON with `v: 1`, a boolean `sidebar` (default `true`), a `panels` object of booleans for `plan`, `services`, `subagents`, `telemetry`, `tdb-bench` and `tdb-nongoal` (default `false`), and an optional `graphView` of `"lanes"`, `"list"` or `"classic"`.
+The front SHALL store user-chosen UI state in `localStorage` under the key `onyx.ui.v1` as JSON with `v: 1`, a boolean `sidebar` (default `false`), a `panels` object of booleans for `plan`, `services`, `subagents`, `telemetry`, `tdb-bench` and `tdb-nongoal` (default `false`), and an optional `graphView` of `"lanes"`, `"list"` or `"classic"`.
 
 #### Scenario: First load with an empty store
 - **GIVEN** `localStorage` has no `onyx.ui.v1` key
 - **WHEN** the chat page loads on E (1440x900)
-- **THEN** the in-page state is `sidebar === true` and every `panels` value is `false`
+- **THEN** the in-page state is `sidebar === false` and every `panels` value is `false`
 - **AND** no storage write happens until the user toggles something
 
 #### Scenario: Corrupt or foreign-version record
 - **GIVEN** `onyx.ui.v1` is `"{"` or `{"v":2}`
 - **WHEN** the chat page loads on E and on M (360x740)
-- **THEN** the page starts with `sidebar === true` and all panels closed
+- **THEN** the page starts with `sidebar === false` and all panels closed
 - **AND** the first user toggle rewrites the key with the version 1 shape
 
 #### Scenario: Wrong field type resets only that field
 - **GIVEN** `onyx.ui.v1` is `{"v":1,"sidebar":"yes","panels":{"plan":true,"services":1}}`
 - **WHEN** the page loads
-- **THEN** `sidebar` is `true`, `plan` is `true`, `services` is `false`
+- **THEN** `sidebar` is `false`, `plan` is `true`, `services` is `false`
 
 ### Requirement: Read-modify-write preserves foreign fields
 Every write to `onyx.ui.v1` SHALL start from the current stored JSON and change only the fields owned by the writer. It MUST keep a valid `graphView` and every unknown key.

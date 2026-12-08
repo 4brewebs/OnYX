@@ -8,7 +8,7 @@ Regla de dependencias: la línea `Depends on` de cada `proposal.md` es la fuente
 
 Mocks y capturas: `design/README.md` (índice). Cada cambio con mock tiene su carpeta `design/<id>/` con PNG y `ASSETS.md`; los mocks compartidos viven en el cambio principal y los demás enlazan.
 
-## 1. Tabla de cambios (22)
+## 1. Tabla de cambios (23)
 
 | # | Cambio (id) | Capability | Reemplaza el esqueleto de Lince | Mock propio | Depende (front) | Depende (servidor, ids de Lince) |
 | -: | :-- | :-- | :-- | :-- | :-- | :-- |
@@ -34,6 +34,7 @@ Mocks y capturas: `design/README.md` (índice). Cada cambio con mock tiene su ca
 | 20 | `add-graph-inspector-neighbors` | `graph-neighbors` | `graph-lanes` | — | 12, 15 | `add-graph-topology-fields` (aristas, baseline `graph-topology`) |
 | 21 | `update-graph-sse-reconnect` | `graph-stream-client` | `graph-lanes` | — | 12, 15 | `harden-graph-sse-stream` (R-G6, R-G7, R-G8, R-G10), `add-graph-topology-fields` (R-G9) |
 | 22 | `add-graph-live-render-budget` | `graph-performance` | `graph-lanes` | — | 12, 13, 21 | `add-graph-topology-fields` (R-G9) |
+| 23 | `polish-pwa-visual-design` | `visual-polish` | — (capa estética sobre 0.2.1) | 01, 02, 04, 06b, 08 (actualizados) | 4, 5, 7, 8, 13 | — |
 
 Las rutas, la constante MIME (`application/javascript; charset=utf-8`), el `include_str!`, las listas de rutas de `web.rs`, las etiquetas `<script>` estáticas y sus tests no están en ningún cambio de Vitral: los entregan `serve-graph-classic-asset`, `serve-graph-layout-asset` y `serve-workspace-panel-asset`, que crean los stubs que mis cambios rellenan.
 
@@ -58,7 +59,8 @@ Orden del front (cada tanda puede empezar cuando su servidor esté fusionado):
 2. Tanda 1 (paneles): `add-collapsible-side-panels` → `add-session-popover`, `add-mobile-panels-drawer` → `add-chat-actions-menu`, `add-topbar-conditional-chips` → `add-forced-open-alerts`.
 3. Tanda 2 (grafo, tras 10, 11 y 13 de Lince): `add-graph-layout-model` → `add-graph-lanes-grid` → `add-graph-run-grouping`, `add-graph-inspector-shared` → `add-graph-zoom-levels`, `add-graph-list-view`, `add-graph-classic-module` (tras 12) → `add-graph-view-switcher` → `add-graph-inspector-neighbors`, `update-graph-sse-reconnect` → `add-graph-live-render-budget`.
 4. Tanda 3 (workspace, tras 4–9 y 14 de Lince): `add-workspace-chat-block`.
-5. Documentación 0.2.1 (Lince 16) cierra todo.
+5. Pulido visual (tras Tandas 1–2): `polish-pwa-visual-design`.
+6. Documentación 0.2.1 (Lince 16) cierra todo.
 
 ## 4. Grafo de dependencias
 
@@ -86,6 +88,7 @@ add-graph-list-view, add-graph-classic-module, add-graph-zoom-levels --> add-gra
 [add-workspace-status-endpoint] --> [add-workspace-diff-endpoint] --> [add-workspace-tick-view] --> add-workspace-chat-block
 [add-last-run-state] --> add-workspace-chat-block
 add-announce-queue, add-collapsible-side-panels --> add-workspace-chat-block
+add-collapsible-side-panels, add-session-popover, add-topbar-conditional-chips, add-chat-actions-menu, add-graph-lanes-grid --> polish-pwa-visual-design
 ```
 
 ## 5. Dudas de formato y solapamientos

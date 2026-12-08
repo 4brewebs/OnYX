@@ -10,25 +10,28 @@ Plan, Services, Subagents, Telemetry and the time-debugger bench and non-goal bl
 #### Scenario: First load on desktop
 - **GIVEN** an empty `localStorage` and a session with a plan, two services and telemetry
 - **WHEN** the chat loads on E (1440x900)
-- **THEN** no `details.panel` has the `open` attribute
-- **AND** the chat transcript, composer and the sidebar `summary` rows (Plan, Services, Subagents, Telemetry) are visible
-- **AND** a `▸` marker precedes each label, so the folded state does not rely on colour
+- **THEN** `#workspace-shell` has `data-sidebar="closed"`, `#side-host` has `hidden="until-found"`, and `#panels-btn` has `aria-expanded="false"`
+- **AND** no `details.panel` has the `open` attribute
+- **AND** only the chat transcript, composer and slim top bar are shown until `#panels-btn` is activated
+- **AND** once `#panels-btn` is activated, the sidebar `summary` rows (Plan, Services, Subagents, Telemetry) are visible with a `▸` marker preceding each label, so the folded state does not rely on colour
 - _Reference mock: [01-escritorio-plegado.png](../../../../../design/add-collapsible-side-panels/01-escritorio-plegado.png)_
 
 #### Scenario: Opening several panels at once
-- **WHEN** the user opens Plan and then Telemetry
+- **WHEN** the user opens `#panels-btn` and then opens Plan and Telemetry
 - **THEN** both stay open (no exclusive accordion)
 - **AND** each `summary` exposes `aria-expanded="true"` and its marker is rotated
 - _Reference mock: [02-escritorio-desplegado.png](../../../../../design/add-collapsible-side-panels/02-escritorio-desplegado.png)_
 
-### Requirement: Sidebar open by default on wide screens
-At viewport width >= 60rem the sidebar SHALL be open by default with `#workspace-shell` carrying `data-sidebar="open"`, `#side-host` not hidden, and `#panels-btn` with `aria-expanded="true"`. The user MUST be able to close and reopen it with `#panels-btn`, and the choice SHALL persist.
+### Requirement: Sidebar closed by default on wide screens
+At viewport width >= 60rem the sidebar SHALL start closed (`#workspace-shell` carrying `data-sidebar="closed"`, `#side-host` having `hidden="until-found"`, `#panels-btn` with `aria-expanded="false"`, and `onyx.ui.v1.sidebar === false`). The user MUST be able to open and close it with `#panels-btn`, and the choice SHALL persist.
 
-#### Scenario: Close, reload, reopen
-- **GIVEN** E (1440x900), default state
+#### Scenario: Open, reload, close
+- **GIVEN** E (1440x900), default state (closed)
 - **WHEN** the user activates `#panels-btn` and reloads the page
-- **THEN** `data-sidebar` is `closed`, `#panels-btn` has `aria-expanded="false"`, and `onyx.ui.v1.sidebar === false`
+- **THEN** `data-sidebar` is `open`, `#panels-btn` has `aria-expanded="true"`, and `onyx.ui.v1.sidebar === true`
 - **AND** panel open states are as they were before
+- **WHEN** the user activates `#panels-btn` again and reloads the page
+- **THEN** `data-sidebar` is `closed`, `#side-host` has `hidden="until-found"`, `#panels-btn` has `aria-expanded="false"`, and `onyx.ui.v1.sidebar === false`
 
 #### Scenario: Popovers and chat stay usable with the sidebar closed
 - **GIVEN** the sidebar is closed on E
@@ -39,7 +42,7 @@ At viewport width >= 60rem the sidebar SHALL be open by default with `#workspace
 When the sidebar is closed on a wide screen, the script SHALL mark `#side-host` as `hidden="until-found"`. When find-in-page reveals text inside it (`beforematch`), the sidebar SHALL open and the matching `<details>` SHALL open, and this MUST NOT be persisted.
 
 #### Scenario: beforematch opens but does not persist
-- **GIVEN** the sidebar was closed by the user and persisted as closed
+- **GIVEN** the sidebar is closed (`onyx.ui.v1.sidebar === false`)
 - **WHEN** a test dispatches `beforematch` on `#side-host` and then reloads
 - **THEN** the sidebar is open after the event and `onyx.ui.v1.sidebar` is still `false`
 - **AND** after the reload the sidebar is closed
@@ -61,7 +64,7 @@ Every control listed in the inventory at `openspec/changes/add-collapsible-side-
 Opening or closing a panel by the user SHALL be stored in `onyx.ui.v1.panels`; automatic opens (forced alerts, freeze, `beforematch`) MUST NOT be stored.
 
 #### Scenario: Plan toggle survives reload
-- **WHEN** the user opens Plan, reloads, closes Plan, reloads
+- **WHEN** the user opens the sidebar (`#panels-btn`), opens Plan, reloads, closes Plan, reloads
 - **THEN** Plan is open after the first reload and closed after the second, and the sidebar is open in both
 
 ### Requirement: Folded panels do no work on unchanged state

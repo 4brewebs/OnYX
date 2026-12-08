@@ -5,7 +5,7 @@ The chat screen shows Plan, Services, Subagents, Telemetry and the time-debugger
 ## What Changes
 
 - Plan, Services, Subagents, Telemetry and the time-debugger extras (`tdb-bench`, `tdb-nongoal`) become non-exclusive `<details class="panel">`, closed by default.
-- On wide screens (>= 60rem) the sidebar is open by default (decision D-P1 = B) with all panels folded; the user can close it with `#panels-btn`.
+- On wide screens (>= 60rem) the sidebar is closed by default (decision D-P1 = A), centering the chat stream (~72ch) and composer; clicking `#panels-btn` opens the sidebar with all panels folded, and the user's choice persists.
 - A closed sidebar uses `hidden="until-found"` so browser find still reaches panel text.
 - Panel open state persists through `onyx.ui.v1`; render of panel bodies is skipped when nothing changed.
 - No server change; Services never auto-opens and has no `services_summary` (D-P4).

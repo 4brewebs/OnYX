@@ -18,7 +18,7 @@
       <button id="ctx-chip" type="button" class="pill pill-warn" popovertarget="session-menu"><span class="g" aria-hidden="true">▲</span> ctx 84%</button>
     </div>
     <div class="topbar-actions">
-      <button id="panels-btn" type="button" class="icon-btn" aria-controls="side-column" aria-expanded="true" aria-label="Panels"><span class="btn-long">Panels</span><span class="btn-short" aria-hidden="true">▤</span></button>
+      <button id="panels-btn" type="button" class="icon-btn" aria-controls="side-column" aria-expanded="false" aria-label="Panels"><span class="btn-long">Panels</span><span class="btn-short" aria-hidden="true">▤</span></button>
       <button id="session-btn" type="button" class="icon-btn" popovertarget="session-menu" aria-label="Session"><span class="btn-long">Session</span><span class="btn-short" aria-hidden="true">⋯</span></button>
     </div>
   </header>
@@ -36,7 +36,7 @@
     <button id="logout-btn" type="button" class="menu-item">Sign out</button>
   </div>
 
-  <main id="workspace-shell" class="workspace-shell" data-sidebar="open">
+  <main id="workspace-shell" class="workspace-shell" data-sidebar="closed">
     <section class="chat-column" aria-label="Conversation and trace">
       <div id="agent-banner" class="agent-banner">
         <div class="agent-banner-main">
@@ -77,7 +77,7 @@
         </form>
       </footer>
     </section>
-    <div id="side-host" class="side-host">
+    <div id="side-host" class="side-host" hidden="until-found">
       <aside id="side-column" class="side-column" aria-labelledby="side-column-title">
         <h2 id="side-column-title" class="side-column-title">Panels</h2>
         <details class="panel" id="panel-plan" data-panel="plan">
@@ -149,6 +149,9 @@ M.scrollTop = M.scrollHeight;
 document.documentElement.style.setProperty('--topbar-h', topbar.offsetHeight + 'px');
 function openPanel(id) { document.getElementById(id).open = true; }
 if (v === 'desplegado') {
+  shell.dataset.sidebar = 'open';
+  document.getElementById('side-host').removeAttribute('hidden');
+  document.getElementById('panels-btn').setAttribute('aria-expanded', 'true');
   openPanel('panel-plan'); openPanel('subagents-card');
   document.getElementById('session-menu').style.insetInlineEnd = 'calc(22.5rem + 14px)';
 }

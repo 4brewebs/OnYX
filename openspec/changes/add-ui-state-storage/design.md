@@ -6,7 +6,7 @@ Design mocks: [01](../../../design/add-collapsible-side-panels/01-escritorio-ple
 
 ## Decisions
 
-- **One key, versioned.** `onyx.ui.v1` holds `{ "v": 1, "sidebar": true, "panels": { "plan": false, "services": false, "subagents": false, "telemetry": false, "tdb-bench": false, "tdb-nongoal": false }, "graphView": "lanes" }`. `graphView` is optional and owned by the graph viewer; the chat never interprets it.
+- **One key, versioned.** `onyx.ui.v1` holds `{ "v": 1, "sidebar": false, "panels": { "plan": false, "services": false, "subagents": false, "telemetry": false, "tdb-bench": false, "tdb-nongoal": false }, "graphView": "lanes" }`. `graphView` is optional and owned by the graph viewer; the chat never interprets it.
 - **Read once** before the first `renderState`, inside `try/catch`.
 - **Write = read-modify-write.** Parse the current JSON, change only the fields the caller owns, write it back synchronously inside `try/catch`.
 - **Validation is per field.** A wrong type resets that field to its default. A wrong `v` or invalid JSON resets `sidebar` and `panels` only and keeps a valid `graphView`.

@@ -8,7 +8,7 @@ Inventory of chat-screen controls at `add4345`, with the 0.2.1 reachability clas
 - **VC**: visible only in a given state; when that state is present, the control is on screen.
 - **S**: inside the Session popover. Reach by activating `#session-btn`, then the item (two activations).
 - **C**: inside the Chat actions popover. Reach by opening that popover, then the item (two activations).
-- **P**: inside Panels (sidebar on a wide screen, drawer on a narrow one), as a closed `<details>`. On E the sidebar is open by default, so opening the panel is one activation. On M, open `#panels-btn` then the panel (two activations).
+- **P**: inside Panels (sidebar on a wide screen, drawer on a narrow one), as a closed `<details>`. On E, open `#panels-btn` then the panel (two activations). On M, open `#panels-btn` then the panel (two activations).
 - **D**: folded inline with `<details>` or `hidden`.
 - **M**: existing modal dialog, unchanged. Reach from its current trigger.
 - **Removed**: not a control in 0.2.1.
@@ -50,7 +50,7 @@ Numbered rows are 1–37 (37 controls). Sub-rows 15a–15c and 22a–22c belong 
 | 25 | `#composer-status` | Visible when the composer has an error. | **VC** (composer) | Composer errors. |
 | 26 | `#autocomplete` | Visible as part of the composer when suggestions are shown. | **VC** (composer) | Part of the composer. |
 | 27 | `#composer-form`: `#driver-select`, `#prompt-input`, `#send-btn` | Always visible. `#driver-select` is `hidden` if only `native` exists. | **V** | The composer. |
-| 28 | `.side-plan` (`#plan-badge`, `#plan-body`) | On E, open the Plan `<details>` in the sidebar (one activation). On M, open `#panels-btn`, then Plan (two activations). | **P** | Secondary, consulted on demand. |
+| 28 | `.side-plan` (`#plan-badge`, `#plan-body`) | On E, open `#panels-btn` then the Plan `<details>` in the sidebar (two activations). On M, open `#panels-btn`, then Plan (two activations). | **P** | Secondary, consulted on demand. |
 | 29 | `.side-services` (Start all / Stop, `#services-body`) | Same path as Plan, via the Services panel. | **P** | Same as Plan. |
 | 30 | `#subagents-card` | Same path as Plan, via the Subagents panel, and only when there are jobs. Forced open if a job fails. | **P** (only if there are jobs) | Same as Plan. |
 | 31 | `.side-telemetry` (`#cost-badge`, `#tel-*`) | Same path as Plan, via the Telemetry panel. | **P** | Secondary. |

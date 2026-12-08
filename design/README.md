@@ -22,22 +22,22 @@ design/
 
 | File | OpenSpec change (folder) | Mock or real | Size (bytes) | sha256 |
 |---|---|---|---|---|
-| `01-escritorio-plegado.png` | [`add-collapsible-side-panels`](./add-collapsible-side-panels/ASSETS.md) | mock | 815152 | `23be7f806e49b3dfa396eaa73a44218d5fd68453b624318546183648af6a9554` |
-| `02-escritorio-desplegado.png` | [`add-collapsible-side-panels`](./add-collapsible-side-panels/ASSETS.md) | mock | 759162 | `b869f9c155ad2615c30615d0dd734c6c13a5cb52de3c48a9fbbb832ff371f30b` |
-| `03-chat-on-disk.png` | [`add-workspace-chat-block`](./add-workspace-chat-block/ASSETS.md) | mock | 412515 | `c3304faf526e4f6f9c2c1e9852b7d09973a5f1c25e93d8c3b2aa537946c5b601` |
-| `04-grafo-carriles.png` | [`add-graph-lanes-grid`](./add-graph-lanes-grid/ASSETS.md) | mock | 381102 | `c2d959f1a29b1ed905ec3c5ba6f35853d8b481300cd4f173f0f82a56492c57f0` |
-| `05-grafo-antes-despues.png` | [`add-graph-view-switcher`](./add-graph-view-switcher/ASSETS.md) | mixed (left REAL v0.2.0, right mock) | 696717 | `50445e727a77dc2ff90f8f4aed222445b80a848cb40991dfd5817485eb9ffd8f` |
-| `06-movil-drawer.png` | [`add-mobile-panels-drawer`](./add-mobile-panels-drawer/ASSETS.md) | mock | 156205 | `eb29b69d808fdba4ed28ed1a0fa00f00a1f7de881f7c0dbb4f3466cf83a3f24a` |
-| `06b-movil-plegado.png` | [`add-mobile-panels-drawer`](./add-mobile-panels-drawer/ASSETS.md) | mock | 372903 | `710d099fb271537d391ce7061a2eeaa8a7b0d81456dca6de87cb4d55c1201e99` |
-| `07-movil-grafo.png` | [`add-graph-lanes-grid`](./add-graph-lanes-grid/ASSETS.md) | mock | 185226 | `df1b55c53a01370fb16ef035821c0ee2a1e1ab1b04ca1e62793677eeee305410` |
-| `08-grafo-protanopia.png` | [`add-graph-lanes-grid`](./add-graph-lanes-grid/ASSETS.md) | mock (simulated protanopia) | 387525 | `b82aab53f9fd7d947f5602e499558442397938e16bd04b190b4c1d1d324978f6` |
-| `09-grafo-lista.png` | [`add-graph-list-view`](./add-graph-list-view/ASSETS.md) | mock | 465536 | `2054b83923138155065ef6bcecd1218429dd0b8f70f508e80693404944658819` |
+| `01-escritorio-plegado.png` | [`add-collapsible-side-panels`](./add-collapsible-side-panels/ASSETS.md) | mock | 948499 | `ecd5ed329d3a3eaf60b84b6009708ebc42a6d25e3ac37e710beb2dc1790da237` |
+| `02-escritorio-desplegado.png` | [`add-collapsible-side-panels`](./add-collapsible-side-panels/ASSETS.md) | mock | 960452 | `701e03512664116068b21007527856c60432742119b0ec6b9d78fe4076847931` |
+| `03-chat-on-disk.png` | [`add-workspace-chat-block`](./add-workspace-chat-block/ASSETS.md) | mock | 362667 | `6830623788b86f3f1d926c157498beb70ba9139536e2e4ec3f2c000c962d6b2a` |
+| `04-grafo-carriles.png` | [`add-graph-lanes-grid`](./add-graph-lanes-grid/ASSETS.md) | mock | 360399 | `8d47086e7e0ae19a719147bc931ec2907f6ece0bf6b0667ba6807357483ca486` |
+| `05-grafo-antes-despues.png` | [`add-graph-view-switcher`](./add-graph-view-switcher/ASSETS.md) | mixed (left REAL v0.2.0, right mock) | 716735 | `52b8ac58bfd0a6a40a571c274a139f912ee5052dd22b4a4227b33cf8b496152f` |
+| `06-movil-drawer.png` | [`add-mobile-panels-drawer`](./add-mobile-panels-drawer/ASSETS.md) | mock | 177558 | `fd2560d3451782f938250cc50479fc4a14c064df67c02f220e727d2634dc682c` |
+| `06b-movil-plegado.png` | [`add-mobile-panels-drawer`](./add-mobile-panels-drawer/ASSETS.md) | mock | 506369 | `4729d877539211d5a98e26943e52465a24fc54dfe75b2c221833af66f534f451` |
+| `07-movil-grafo.png` | [`add-graph-lanes-grid`](./add-graph-lanes-grid/ASSETS.md) | mock | 194009 | `0d7172caab31eb871ee02116d1b535f5300e346473ce6312da573b5d4279ae02` |
+| `08-grafo-protanopia.png` | [`add-graph-lanes-grid`](./add-graph-lanes-grid/ASSETS.md) | mock (simulated protanopia) | 388168 | `ae58e745caabf2b85277872b62805468d38c3301c08c97edb64d01ad8152c79e` |
+| `09-grafo-lista.png` | [`add-graph-list-view`](./add-graph-list-view/ASSETS.md) | mock | 368602 | `50c39ec167d138939a2e8d5af1fcbd365d83d6924096986d4cae0cd9eecd0568` |
 
 Changes without their own mocks link to the closest one from their `proposal.md`: `add-ui-state-storage`, `add-announce-queue`, `add-session-popover`, `add-chat-actions-menu`, `add-topbar-conditional-chips`, `add-forced-open-alerts`, `update-chat-watchdog-timeout` (to `01`/`02`/`06`/`06b`), and `add-graph-layout-model`, `add-graph-run-grouping`, `add-graph-zoom-levels`, `add-graph-inspector-shared`, `add-graph-inspector-neighbors`, `update-graph-sse-reconnect`, `add-graph-live-render-budget`, `add-graph-classic-module`, `add-front-chrome-headless-tests` (to `04`/`05`/`07`).
 
 ## File size rule
 
-The repository limit is 1 MB per file inside `design/`. Checked on every file, including `_mock-src/pwa-0.2.1/assets/` and `before/`: the largest is `add-collapsible-side-panels/01-escritorio-plegado.png` at 815152 bytes (796.0 KiB); 37 files, 5314481 bytes in total (5.07 MiB). No file exceeds 1 MB, so no recompression was needed.
+The repository limit is 1 MB per file inside `design/`. Checked on every file, including `_mock-src/pwa-0.2.1/assets/` and `before/`: the largest is `add-collapsible-side-panels/02-escritorio-desplegado.png` at 960452 bytes (937.9 KiB); 29 binary/mock asset files (5660446 bytes, 5.40 MiB). No file exceeds 1 MB, so no recompression was needed.
 
 ## Mock tooling (not part of the product)
 

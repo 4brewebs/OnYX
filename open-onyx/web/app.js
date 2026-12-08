@@ -41,10 +41,19 @@
   ];
 
   const dom = {
+    topbar: document.getElementById('topbar'),
     brandOrbitBtn: document.getElementById('brand-orbit-btn'),
     brandLogo: document.getElementById('brand-logo'),
     connPill: document.getElementById('conn-pill'),
+    trustPill: document.getElementById('trust-pill'),
+    freezeChip: document.getElementById('freeze-chip'),
+    ctxChip: document.getElementById('ctx-chip'),
+    panelsBtn: document.getElementById('panels-btn'),
+    panelsAlerts: document.getElementById('panels-alerts'),
+    sessionBtn: document.getElementById('session-btn'),
+    sessionMenu: document.getElementById('session-menu'),
     llmConfigBtn: document.getElementById('llm-config-btn'),
+    llmConfigValue: document.getElementById('llm-config-value'),
     llmModal: document.getElementById('llm-modal'),
     llmModalClose: document.getElementById('llm-modal-close'),
     llmModalCancel: document.getElementById('llm-modal-cancel'),
@@ -56,9 +65,11 @@
     llmModalStatus: document.getElementById('llm-modal-status'),
     modeBtn: document.getElementById('mode-btn'),
     sandboxPill: document.getElementById('sandbox-pill'),
-    trustPill: document.getElementById('trust-pill'),
     agentsBtn: document.getElementById('agents-btn'),
+    agentsLabel: document.getElementById('agents-label'),
+    agentsMeta: document.getElementById('agents-meta'),
     tickPill: document.getElementById('tick-pill'),
+    tickValue: document.getElementById('tick-value'),
     // `SDD-07` Fase 4A: Time Debugger bar (TimeFreeze) + diálogo de edición de memoria.
     timeDebugBar: document.getElementById('time-debug-bar'),
     tdbStatus: document.getElementById('tdb-status'),
@@ -74,6 +85,7 @@
     tdbBench: document.getElementById('tdb-bench'),
     tdbBenchHint: document.getElementById('tdb-bench-hint'),
     tdbBenchCopy: document.getElementById('tdb-bench-copy'),
+    tdbNongoalPanel: document.getElementById('tdb-nongoal-panel'),
     editMemDialog: document.getElementById('edit-mem-dialog'),
     editMemSeq: document.getElementById('edit-mem-seq'),
     editMemInput: document.getElementById('edit-mem-input'),
@@ -81,6 +93,7 @@
     editMemCancel: document.getElementById('edit-mem-cancel'),
     editMemSave: document.getElementById('edit-mem-save'),
     editMemClose: document.getElementById('edit-mem-close'),
+    vaultRow: document.getElementById('vault-row'),
     vaultPill: document.getElementById('vault-pill'),
     ctxBarFill: document.getElementById('ctx-bar-fill'),
     ctxLabel: document.getElementById('ctx-label'),
@@ -88,19 +101,21 @@
     openGraphBtn: document.getElementById('open-graph-btn'),
     logoutBtn: document.getElementById('logout-btn'),
     workspaceShell: document.getElementById('workspace-shell'),
-    mobileTabs: Array.from(document.querySelectorAll('.mobile-tab')),
     agentEmblemWrap: document.getElementById('agent-emblem-wrap'),
     agentEmblem: document.getElementById('agent-emblem'),
     agentBusyProgress: document.getElementById('agent-busy-progress'),
     agentBannerName: document.getElementById('agent-banner-name'),
     agentBannerGoal: document.getElementById('agent-banner-goal'),
     stopBtn: document.getElementById('stop-btn'),
+    chatActionsBtn: document.getElementById('chat-actions-btn'),
+    chatActions: document.getElementById('chat-actions'),
     traceModeBtn: document.getElementById('trace-mode-btn'),
     quickUndoBtn: document.getElementById('quick-undo-btn'),
     quickCompactBtn: document.getElementById('quick-compact-btn'),
     quickForkBtn: document.getElementById('quick-fork-btn'),
     messages: document.getElementById('messages'),
     srStatus: document.getElementById('sr-status'),
+    srAlert: document.getElementById('sr-alert'),
     approvalDock: document.getElementById('approval-dock'),
     approvalCard: document.querySelector('.approval-card'),
     approvalTool: document.getElementById('approval-tool'),
@@ -116,22 +131,35 @@
     autocomplete: document.getElementById('autocomplete'),
     composerStatus: document.getElementById('composer-status'),
     composerForm: document.getElementById('composer-form'),
+    driverSelectLabel: document.getElementById('driver-select-label'),
     driverSelect: document.getElementById('driver-select'),
     promptInput: document.getElementById('prompt-input'),
     sendBtn: document.getElementById('send-btn'),
+    sideHost: document.getElementById('side-host'),
+    sideColumn: document.getElementById('side-column'),
+    sideColumnTitle: document.getElementById('side-column-title'),
+    panelPlan: document.getElementById('panel-plan'),
     planBadge: document.getElementById('plan-badge'),
     planBody: document.getElementById('plan-body'),
+    panelServices: document.getElementById('panel-services'),
+    servicesStatus: document.getElementById('services-status'),
     servicesBody: document.getElementById('services-body'),
     svcStartAll: document.getElementById('svc-start-all'),
     svcStopAll: document.getElementById('svc-stop-all'),
     subagentsCard: document.getElementById('subagents-card'),
     subagentsBadge: document.getElementById('subagents-badge'),
     subagentsBody: document.getElementById('subagents-body'),
+    panelTelemetry: document.getElementById('panel-telemetry'),
     costBadge: document.getElementById('cost-badge'),
     telIn: document.getElementById('tel-in'),
     telCache: document.getElementById('tel-cache'),
     telOut: document.getElementById('tel-out'),
     telThink: document.getElementById('tel-think'),
+    panelsDrawer: document.getElementById('panels-drawer'),
+    panelsDrawerClose: document.getElementById('panels-drawer-close'),
+    drawerApprovalNote: document.getElementById('drawer-approval-note'),
+    drawerApprovalBtn: document.getElementById('drawer-approval-btn'),
+    drawerHost: document.getElementById('drawer-host'),
     loginDialog: document.getElementById('login-dialog'),
     loginForm: document.getElementById('login-form'),
     apiKeyInput: document.getElementById('api-key-input'),
@@ -196,9 +224,333 @@
     }
   }
 
-  for (const dlg of [dom.loginDialog, dom.agentDialog, dom.trustDialog, dom.goalDialog, dom.llmModal, dom.editMemDialog]) {
+  for (const dlg of [dom.panelsDrawer, dom.loginDialog, dom.agentDialog, dom.trustDialog, dom.goalDialog, dom.llmModal, dom.editMemDialog]) {
     dlg.addEventListener('close', () => { dlg.returnValue = ''; });
   }
+
+  // ── Versioned UI state storage (`onyx.ui.v1`, add-ui-state-storage) ────────
+  const UI_STATE_KEY = 'onyx.ui.v1';
+  const PANEL_KEYS = ['plan', 'services', 'subagents', 'telemetry', 'tdb-bench', 'tdb-nongoal'];
+  const VALID_GRAPH_VIEWS = new Set(['lanes', 'list', 'classic']);
+
+  function defaultUiState() {
+    const panels = {};
+    for (const k of PANEL_KEYS) panels[k] = false;
+    return { v: 1, sidebar: false, panels };
+  }
+
+  function readUiState() {
+    const def = defaultUiState();
+    try {
+      const raw = localStorage.getItem(UI_STATE_KEY);
+      if (!raw) return def;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || parsed.v !== 1) return def;
+      const out = defaultUiState();
+      if (typeof parsed.sidebar === 'boolean') out.sidebar = parsed.sidebar;
+      if (parsed.panels && typeof parsed.panels === 'object') {
+        for (const k of PANEL_KEYS) {
+          if (typeof parsed.panels[k] === 'boolean') out.panels[k] = parsed.panels[k];
+        }
+      }
+      if (typeof parsed.graphView === 'string' && VALID_GRAPH_VIEWS.has(parsed.graphView)) {
+        out.graphView = parsed.graphView;
+      }
+      return out;
+    } catch (_) {
+      return def;
+    }
+  }
+
+  function writeUiState(patch) {
+    try {
+      let base = {};
+      const raw = localStorage.getItem(UI_STATE_KEY);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && parsed.v === 1) {
+            base = Object.assign({}, parsed);
+          }
+        } catch (_) {}
+      }
+      const nextPanels = {};
+      const existingPanels = base.panels && typeof base.panels === 'object' ? base.panels : {};
+      for (const k of PANEL_KEYS) {
+        nextPanels[k] = typeof existingPanels[k] === 'boolean' ? existingPanels[k] : uiState.panels[k];
+      }
+      if (patch && patch.panels) {
+        for (const k of Object.keys(patch.panels)) {
+          if (PANEL_KEYS.includes(k)) nextPanels[k] = Boolean(patch.panels[k]);
+        }
+      }
+      const next = Object.assign({}, base, {
+        v: 1,
+        sidebar: patch && typeof patch.sidebar === 'boolean' ? patch.sidebar : uiState.sidebar,
+        panels: nextPanels,
+      });
+      if (next.graphView !== undefined && !VALID_GRAPH_VIEWS.has(next.graphView)) {
+        delete next.graphView;
+      }
+      localStorage.setItem(UI_STATE_KEY, JSON.stringify(next));
+    } catch (_) {}
+  }
+
+  const uiState = readUiState();
+
+  // ── Popovers with native Popover API + manual fallback (add-session-popover / add-chat-actions-menu) ──
+  const HAS_POPOVER = 'popover' in HTMLElement.prototype;
+  const popoverTriggers = new Map([
+    [dom.sessionMenu, dom.sessionBtn],
+    [dom.chatActions, dom.chatActionsBtn],
+  ]);
+  const modalFocusReturn = new Map();
+
+  function syncTopbarHeightVar() {
+    if (dom.topbar) {
+      document.documentElement.style.setProperty('--topbar-h', `${dom.topbar.offsetHeight || 56}px`);
+    }
+  }
+  syncTopbarHeightVar();
+  window.addEventListener('resize', syncTopbarHeightVar);
+
+  function isPopoverOpen(pop) {
+    if (!pop) return false;
+    return HAS_POPOVER ? pop.matches(':popover-open') : pop.classList.contains('is-open');
+  }
+
+  function openPopover(pop, trigger) {
+    if (!pop) return;
+    syncTopbarHeightVar();
+    if (trigger) popoverTriggers.set(pop, trigger);
+    if (HAS_POPOVER) {
+      try { pop.showPopover(); } catch (_) {}
+    } else {
+      for (const other of popoverTriggers.keys()) {
+        if (other !== pop) closePopover(other, false);
+      }
+      pop.classList.add('is-open');
+      pop.removeAttribute('hidden');
+    }
+  }
+
+  function closePopover(pop, returnFocus = true) {
+    if (!pop) return;
+    const wasOpen = isPopoverOpen(pop);
+    if (HAS_POPOVER) {
+      if (wasOpen) {
+        try { pop.hidePopover(); } catch (_) {}
+      }
+    } else {
+      pop.classList.remove('is-open');
+      pop.setAttribute('hidden', '');
+    }
+    if (wasOpen && returnFocus) {
+      const trig = popoverTriggers.get(pop);
+      if (trig && typeof trig.focus === 'function') trig.focus();
+    }
+  }
+
+  function setupPopover(pop, trigger) {
+    if (!pop || !trigger) return;
+    if (!HAS_POPOVER) {
+      pop.setAttribute('hidden', '');
+      trigger.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (isPopoverOpen(pop)) closePopover(pop, true);
+        else openPopover(pop, trigger);
+      });
+    } else {
+      pop.addEventListener('toggle', (e) => {
+        if (e.newState === 'open') {
+          syncTopbarHeightVar();
+          trigger.setAttribute('aria-expanded', 'true');
+        } else {
+          trigger.setAttribute('aria-expanded', 'false');
+        }
+      });
+    }
+  }
+
+  setupPopover(dom.sessionMenu, dom.sessionBtn);
+  setupPopover(dom.chatActions, dom.chatActionsBtn);
+  if (!HAS_POPOVER) {
+    dom.ctxChip.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (isPopoverOpen(dom.sessionMenu)) closePopover(dom.sessionMenu, true);
+      else openPopover(dom.sessionMenu, dom.ctxChip);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      for (const pop of popoverTriggers.keys()) {
+        if (isPopoverOpen(pop)) {
+          e.preventDefault();
+          closePopover(pop, true);
+        }
+      }
+    });
+    document.addEventListener('pointerdown', (e) => {
+      for (const [pop, trig] of popoverTriggers.entries()) {
+        if (!isPopoverOpen(pop)) continue;
+        if (pop.contains(e.target) || trig.contains(e.target) || (pop === dom.sessionMenu && dom.ctxChip.contains(e.target))) {
+          continue;
+        }
+        closePopover(pop, false);
+      }
+    });
+  } else {
+    dom.ctxChip.addEventListener('click', () => {
+      popoverTriggers.set(dom.sessionMenu, dom.ctxChip);
+    });
+    dom.sessionBtn.addEventListener('click', () => {
+      popoverTriggers.set(dom.sessionMenu, dom.sessionBtn);
+    });
+  }
+
+  function openModalFrom(dlg, returnEl) {
+    if (returnEl) modalFocusReturn.set(dlg, returnEl);
+    dlg.showModal();
+  }
+
+  for (const dlg of [dom.agentDialog, dom.llmModal, dom.trustDialog, dom.goalDialog, dom.editMemDialog]) {
+    dlg.addEventListener('close', () => {
+      const target = modalFocusReturn.get(dlg);
+      modalFocusReturn.delete(dlg);
+      if (target && typeof target.focus === 'function') target.focus();
+    });
+  }
+
+  // ── Collapsible side panels + Mobile drawer (add-collapsible-side-panels / add-mobile-panels-drawer) ──
+  const wideMq = window.matchMedia('(min-width: 60rem)');
+  const panelElements = Array.from(document.querySelectorAll('details[data-panel]'));
+  const programmaticToggles = new WeakSet();
+  let pendingPanelAlerts = 0;
+  let drawerSkipFocusReturn = false;
+
+  function setPanelOpenProgrammatic(el, open) {
+    if (!el || el.open === Boolean(open)) return;
+    programmaticToggles.add(el);
+    el.open = Boolean(open);
+    const sum = el.querySelector('summary');
+    if (sum) sum.setAttribute('aria-expanded', el.open ? 'true' : 'false');
+    queueMicrotask(() => programmaticToggles.delete(el));
+  }
+
+  function updatePanelAlertsUI() {
+    if (pendingPanelAlerts > 0) {
+      const text = pendingPanelAlerts === 1 ? '· 1 alert' : `· ${pendingPanelAlerts} alerts`;
+      dom.panelsAlerts.textContent = text;
+      dom.panelsAlerts.classList.remove('hidden');
+      dom.panelsBtn.setAttribute('aria-label', `Panels ${text}`);
+    } else {
+      dom.panelsAlerts.textContent = '';
+      dom.panelsAlerts.classList.add('hidden');
+      dom.panelsBtn.setAttribute('aria-label', 'Panels');
+    }
+  }
+
+  for (const el of panelElements) {
+    const key = el.dataset.panel;
+    setPanelOpenProgrammatic(el, Boolean(uiState.panels[key]));
+    const sum = el.querySelector('summary');
+    if (sum) sum.setAttribute('aria-expanded', el.open ? 'true' : 'false');
+    el.addEventListener('toggle', () => {
+      const s = el.querySelector('summary');
+      if (s) s.setAttribute('aria-expanded', el.open ? 'true' : 'false');
+      if (programmaticToggles.has(el)) return;
+      uiState.panels[key] = el.open;
+      writeUiState({ panels: { [key]: el.open } });
+      if (key === 'subagents' && el.open && pendingPanelAlerts > 0) {
+        pendingPanelAlerts = 0;
+        updatePanelAlertsUI();
+      }
+    });
+  }
+
+  function applyWideSidebar(open, persist) {
+    dom.workspaceShell.dataset.sidebar = open ? 'open' : 'closed';
+    dom.panelsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    dom.panelsBtn.classList.toggle('is-open', open);
+    if (open) {
+      dom.sideHost.removeAttribute('hidden');
+    } else {
+      dom.sideHost.setAttribute('hidden', 'until-found');
+    }
+    if (persist) {
+      uiState.sidebar = open;
+      writeUiState({ sidebar: open });
+    }
+  }
+
+  function syncPanelHost(fromMediaChange) {
+    if (wideMq.matches) {
+      const wasDrawerOpen = dom.panelsDrawer.open;
+      if (wasDrawerOpen) {
+        drawerSkipFocusReturn = true;
+        dom.panelsDrawer.close();
+      }
+      if (dom.sideColumn.parentElement !== dom.sideHost) {
+        dom.sideHost.append(dom.sideColumn);
+      }
+      dom.sideColumnTitle.classList.remove('sr-only');
+      dom.panelsBtn.removeAttribute('aria-haspopup');
+      const shouldOpen = wasDrawerOpen ? true : uiState.sidebar;
+      applyWideSidebar(shouldOpen, false);
+      if (fromMediaChange && wasDrawerOpen) {
+        dom.panelsBtn.focus();
+      }
+    } else {
+      if (dom.sideColumn.parentElement !== dom.drawerHost) {
+        dom.drawerHost.append(dom.sideColumn);
+      }
+      dom.sideColumnTitle.classList.add('sr-only');
+      dom.workspaceShell.dataset.sidebar = 'closed';
+      dom.sideHost.hidden = true;
+      dom.panelsBtn.removeAttribute('aria-expanded');
+      dom.panelsBtn.classList.remove('is-open');
+      dom.panelsBtn.setAttribute('aria-haspopup', 'dialog');
+    }
+  }
+
+  syncPanelHost(false);
+  wideMq.addEventListener('change', () => syncPanelHost(true));
+
+  dom.panelsBtn.addEventListener('click', () => {
+    if (wideMq.matches) {
+      const next = dom.workspaceShell.dataset.sidebar !== 'open';
+      applyWideSidebar(next, true);
+      if (next && pendingPanelAlerts > 0 && dom.subagentsCard.open) {
+        pendingPanelAlerts = 0;
+        updatePanelAlertsUI();
+      }
+    } else if (!dom.panelsDrawer.open) {
+      dom.panelsDrawer.showModal();
+      dom.panelsDrawerClose.focus();
+    }
+  });
+
+  dom.panelsDrawerClose.addEventListener('click', () => dom.panelsDrawer.close());
+  dom.panelsDrawer.addEventListener('close', () => {
+    if (drawerSkipFocusReturn) {
+      drawerSkipFocusReturn = false;
+      return;
+    }
+    dom.panelsBtn.focus();
+  });
+
+  dom.drawerApprovalBtn.addEventListener('click', () => {
+    drawerSkipFocusReturn = true;
+    dom.panelsDrawer.close();
+    if (dom.approveBtn) dom.approveBtn.focus();
+  });
+
+  // `beforematch` opens a closed desktop sidebar & matching panel transiently without persisting
+  dom.sideHost.addEventListener('beforematch', (e) => {
+    if (!wideMq.matches) return;
+    applyWideSidebar(true, false);
+    const matchingPanel = e.target && e.target.closest ? e.target.closest('details[data-panel]') : null;
+    if (matchingPanel) setPanelOpenProgrammatic(matchingPanel, true);
+  });
 
   // Accessible pause/resume control for orbital logo rotation (WCAG 2.2.2)
   function applyMotionPaused(paused) {
@@ -240,6 +592,7 @@
 
   dom.traceModeBtn.addEventListener('click', () => {
     applyTraceMode(traceMode === 'compact' ? 'full' : 'compact', true);
+    closePopover(dom.chatActions, true);
   });
 
   // Theme management (Auto -> Dark -> Light)
@@ -251,9 +604,9 @@
     } else {
       root.removeAttribute('data-theme');
     }
-    const labels = { auto: '◐', dark: '☾', light: '☀' };
-    dom.themeBtn.textContent = labels[choice] || '◐';
-    dom.themeBtn.title = `Theme: ${choice} (click to switch)`;
+    const labels = { auto: 'Theme: Auto', dark: 'Theme: Dark', light: 'Theme: Light' };
+    dom.themeBtn.textContent = labels[choice] || 'Theme: Auto';
+    dom.themeBtn.title = `${labels[choice] || 'Theme: Auto'} (click to switch)`;
     try { localStorage.setItem('onyx_theme', choice); } catch (_) {}
   }
 
@@ -267,11 +620,9 @@
     applyTheme(next);
   });
 
-  // SDD-12 Fase 3: navegación adaptativa al visor /graph — en escritorio
-  // (≥768px y no standalone) abre en pestaña nueva; en smartphone o PWA
-  // instalada navega en la misma ventana (evita Custom Tab/SFSafariViewController
-  // y la pérdida de la cookie HttpOnly en iOS).
+  // SDD-12 Fase 3: navegación adaptativa al visor /graph
   dom.openGraphBtn.addEventListener('click', (e) => {
+    closePopover(dom.sessionMenu, false);
     const standalone =
       window.matchMedia('(display-mode: standalone)').matches ||
       window.navigator.standalone === true;
@@ -283,17 +634,6 @@
       window.location.assign('/graph');
     }
   });
-
-  // Mobile Tabs
-  for (const tabBtn of dom.mobileTabs) {
-    tabBtn.addEventListener('click', () => {
-      const tab = tabBtn.dataset.tab;
-      dom.workspaceShell.dataset.activeTab = tab;
-      for (const b of dom.mobileTabs) {
-        b.classList.toggle('is-active', b === tabBtn);
-      }
-    });
-  }
 
   async function apiJson(path, opts = {}) {
     const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
@@ -329,21 +669,57 @@
     dom.connPill.classList.toggle('pill-muted', !isLive);
   }
 
-  // `FIX-50`: la UI posee la reconexión SSE con backoff propio (1 s → 30 s):
-  // el retry nativo de `EventSource` no basta cuando el servidor responde 503
-  // (cupos, ahora con `Retry-After`) o la red cae a mitad de sesión. El ping
-  // nombrado `event: ping` (FIX-67; el servidor lo envía cada 5 s desde
-  // FIX-15) alimenta un watchdog que reconecta en firme un stream que sigue
-  // «Live» sin latido. `visibilitychange`/`online` reanudan de inmediato.
+  // Event-driven SSE watchdog (update-chat-watchdog-timeout): single 20 s timer
+  // re-armed on every ping/event, zero recurring polling, plus 30 s outage alert.
   let sseReconnectTimer = null;
   let sseReconnectDelay = 1000;
-  let lastSsePingAt = 0;
+  let sseWatchdogTimer = null;
+  let sseOutageTimer = null;
+  let sseOutageAnnounced = false;
 
   function sseIsDead() {
     return !eventSource || eventSource.readyState !== EventSource.OPEN;
   }
 
+  function clearSseWatchdog() {
+    if (sseWatchdogTimer) {
+      clearTimeout(sseWatchdogTimer);
+      sseWatchdogTimer = null;
+    }
+  }
+
+  function armSseWatchdog() {
+    clearSseWatchdog();
+    sseWatchdogTimer = setTimeout(() => {
+      sseWatchdogTimer = null;
+      if (eventSource && eventSource.readyState === EventSource.OPEN) {
+        setConnPill('Reconnecting', false);
+        armSseOutageTimer();
+        stopSse();
+        scheduleSseReconnect(true);
+      }
+    }, 20000);
+  }
+
+  function clearSseOutageTimer() {
+    if (sseOutageTimer) {
+      clearTimeout(sseOutageTimer);
+      sseOutageTimer = null;
+    }
+  }
+
+  function armSseOutageTimer() {
+    if (sseOutageAnnounced || sseOutageTimer || dom.loginDialog.open) return;
+    sseOutageTimer = setTimeout(() => {
+      sseOutageTimer = null;
+      if (!sseIsDead() || dom.loginDialog.open) return;
+      sseOutageAnnounced = true;
+      announce('Connection lost — retrying.', { priority: 'high', pinned: true });
+    }, 30000);
+  }
+
   function stopSse() {
+    clearSseWatchdog();
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -368,6 +744,7 @@
   function connectSse() {
     stopSse();
     if (dom.loginDialog.open) {
+      clearSseOutageTimer();
       setConnPill('Locked', false);
       return;
     }
@@ -377,16 +754,21 @@
 
     es.addEventListener('open', () => {
       sseReconnectDelay = 1000;
-      lastSsePingAt = Date.now();
+      clearSseOutageTimer();
+      armSseWatchdog();
       setConnPill('Live', true);
+      if (sseOutageAnnounced) {
+        sseOutageAnnounced = false;
+        announce('Connection restored.', { priority: 'normal', pinned: true });
+      }
     });
 
-    // Latido de vida: actualiza el watchdog (ver setInterval de abajo).
     es.addEventListener('ping', () => {
-      lastSsePingAt = Date.now();
+      armSseWatchdog();
     });
 
     es.addEventListener('state', (evt) => {
+      armSseWatchdog();
       try {
         const next = JSON.parse(evt.data);
         state = next;
@@ -396,6 +778,7 @@
     });
 
     es.addEventListener('stream', (evt) => {
+      armSseWatchdog();
       try {
         liveStream = JSON.parse(evt.data);
         if (!state) return;
@@ -410,13 +793,13 @@
     });
 
     es.addEventListener('error', async () => {
-      // Stream caído (503, red, EOF): la UI cierra y reconecta con su propio
-      // backoff en vez de dejarse en las manos del retry del navegador.
       const offline = navigator.onLine === false;
       setConnPill(offline ? 'Offline' : 'Reconnecting', false);
+      armSseOutageTimer();
       try {
         const probe = await fetch('/api/v1/state', { credentials: 'same-origin' });
         if (probe.status === 401) {
+          clearSseOutageTimer();
           openLoginModal();
           return;
         }
@@ -428,21 +811,6 @@
     });
   }
 
-  // Watchdog: un stream «Live» sin `ping` en ~20 s está colgado (proxy que
-  // retiene la conexión sin FIN): reconexión en firme.
-  setInterval(() => {
-    if (
-      eventSource &&
-      eventSource.readyState === EventSource.OPEN &&
-      lastSsePingAt > 0 &&
-      Date.now() - lastSsePingAt > 20000
-    ) {
-      setConnPill('Reconnecting', false);
-      stopSse();
-      scheduleSseReconnect(true);
-    }
-  }, 5000);
-
   // Reanudación inmediata al volver a primer plano o al volver la red.
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) scheduleSseReconnect(true);
@@ -452,7 +820,10 @@
     scheduleSseReconnect(true);
   });
   window.addEventListener('offline', () => {
-    if (sseIsDead()) setConnPill('Offline', false);
+    if (sseIsDead()) {
+      setConnPill('Offline', false);
+      armSseOutageTimer();
+    }
   });
 
   // `SDD-07` Fase 4A: Time Debugger (TimeFreeze) — paridad con el TUI.
@@ -484,10 +855,16 @@
   }
 
   let tdbErrorTimer = null;
+  let lastAnnouncedFrozenKey = null;
+  let lastTdbFrozen = false;
+
   function showTdbError(msg) {
     if (!dom.tdbError) return;
-    dom.tdbError.textContent = String(msg);
+    const text = String(msg || 'Time debugger error');
+    if (dom.timeDebugBar.classList.contains('hidden')) openTdb();
+    dom.tdbError.textContent = text;
     dom.tdbError.classList.remove('hidden');
+    announce(text, { priority: 'normal' });
     if (tdbErrorTimer) clearTimeout(tdbErrorTimer);
     tdbErrorTimer = setTimeout(() => {
       dom.tdbError.classList.add('hidden');
@@ -504,14 +881,20 @@
     }
   }
 
+  function syncTdbExpanded(open) {
+    const val = open ? 'true' : 'false';
+    dom.tickPill.setAttribute('aria-expanded', val);
+    dom.freezeChip.setAttribute('aria-expanded', val);
+  }
+
   function openTdb() {
     dom.timeDebugBar.classList.remove('hidden');
-    dom.tickPill.setAttribute('aria-expanded', 'true');
+    syncTdbExpanded(true);
   }
 
   function closeTdb() {
     dom.timeDebugBar.classList.add('hidden');
-    dom.tickPill.setAttribute('aria-expanded', 'false');
+    syncTdbExpanded(false);
     tdbUserClosed = true;
   }
 
@@ -519,11 +902,12 @@
     const td = (s && s.time_debug) || null;
     const presentTick = s.tick || 0;
     if (!td) {
-      // Sesión sin depurador temporal (p. ej. headless): pill plano.
-      dom.tickPill.textContent = `tick ${presentTick}`;
+      dom.tickValue.textContent = `tick ${presentTick}`;
       dom.tickPill.classList.remove('is-frozen');
+      dom.freezeChip.classList.add('hidden');
       dom.timeDebugBar.classList.add('hidden');
-      dom.tickPill.setAttribute('aria-expanded', 'false');
+      syncTdbExpanded(false);
+      lastTdbFrozen = false;
       return;
     }
 
@@ -532,8 +916,26 @@
     const present = Number(td.present_tick || presentTick);
     tdbAvailable = Array.isArray(td.available_ticks) ? td.available_ticks.map(Number) : [];
 
-    dom.tickPill.textContent = frozen ? `⏸ ${cursor}/${present}` : `tick ${present}`;
+    dom.tickValue.textContent = frozen ? `⏸ ${cursor}/${present}` : `tick ${present}`;
     dom.tickPill.classList.toggle('is-frozen', frozen);
+
+    const anchored = frozen || cursor < present;
+    if (anchored) {
+      dom.freezeChip.textContent = frozen ? `⏸ t${cursor}/${present}` : `◀ t${cursor}/${present}`;
+      dom.freezeChip.classList.remove('hidden');
+    } else {
+      dom.freezeChip.classList.add('hidden');
+    }
+
+    if (frozen && !lastTdbFrozen) {
+      const fKey = `frozen:${cursor}`;
+      if (fKey !== lastAnnouncedFrozenKey) {
+        lastAnnouncedFrozenKey = fKey;
+        announce(`Time frozen at tick ${cursor}.`, { priority: 'normal' });
+      }
+    }
+    lastTdbFrozen = frozen;
+
     dom.tdbStatus.textContent = frozen
       ? `⏸ TIME FROZEN · tick ${cursor} / present ${present}`
       : `LIVE · tick ${present}`;
@@ -544,17 +946,10 @@
     dom.tdbSlider.min = String(min);
     dom.tdbSlider.max = String(max);
     dom.tdbSlider.value = String(Math.min(cursor, max));
-    // `SDD-07` Fase 4B (fix de auditoría): deshabilitado solo si no hay
-    // ticks disponibles — en el presente con anillo poblado el slider debe
-    // poder arrastrarse hacia el pasado sin pulsar ◀ antes.
     dom.tdbSlider.disabled = tdbAvailable.length <= 1;
 
-    // `Freeze` / `Present` según estado (auto-congela si el cursor ya ancla).
-    const anchored = frozen || cursor < present;
     dom.tdbFreeze.textContent = anchored ? 'Present' : 'Freeze';
 
-    // Aviso ámbar: archivos que se revertirían al bifurcar desde el cursor
-    // (fuente: `live_effects` del grafo vivo, 0 I/O).
     const files = Array.isArray(td.pending_revert_files) ? td.pending_revert_files : [];
     if (files.length) {
       dom.tdbRevertWarn.textContent =
@@ -566,7 +961,6 @@
       dom.tdbRevertWarn.classList.add('hidden');
     }
 
-    // Sinergia `SDD-05` §9.4: bench determinista copiable desde este cursor.
     if (td.bench_hint) {
       dom.tdbBenchHint.textContent = td.bench_hint;
       dom.tdbBench.classList.remove('hidden');
@@ -574,18 +968,20 @@
       dom.tdbBench.classList.add('hidden');
     }
 
-    // Auto-abre la barra si está congelado o anclado en el pasado (una vez;
-    // el cierre manual la respeta hasta que vuelva a present).
-    const shouldAutoOpen = frozen || cursor < present;
-    if (shouldAutoOpen && !tdbUserClosed) openTdb();
-    if (!shouldAutoOpen) tdbUserClosed = false;
+    if (anchored && !tdbUserClosed) openTdb();
+    if (!anchored) tdbUserClosed = false;
   }
 
   function setupTimeDebugBar() {
-    dom.tickPill.addEventListener('click', () => {
+    const toggleTdb = () => {
       if (dom.timeDebugBar.classList.contains('hidden')) openTdb();
       else closeTdb();
+    };
+    dom.tickPill.addEventListener('click', () => {
+      closePopover(dom.sessionMenu, false);
+      toggleTdb();
     });
+    dom.freezeChip.addEventListener('click', toggleTdb);
     dom.tdbPrev.addEventListener('click', () =>
       onScrub(() => scrub('scrub_delta', { delta: -1 }))
     );
@@ -718,7 +1114,7 @@
 
   function clearLoginLock() {
     if (loginLockTimer) {
-      clearInterval(loginLockTimer);
+      clearTimeout(loginLockTimer);
       loginLockTimer = null;
     }
     dom.loginSubmit.disabled = false;
@@ -731,12 +1127,17 @@
       dom.loginError.textContent = `${label} — retry in ${remaining}s`;
     };
     paint();
-    if (loginLockTimer) clearInterval(loginLockTimer);
-    loginLockTimer = setInterval(() => {
+    if (loginLockTimer) clearTimeout(loginLockTimer);
+    const step = () => {
       remaining -= 1;
-      if (remaining <= 0) clearLoginLock();
-      else paint();
-    }, 1000);
+      if (remaining <= 0) {
+        clearLoginLock();
+      } else {
+        paint();
+        loginLockTimer = setTimeout(step, 1000);
+      }
+    };
+    loginLockTimer = setTimeout(step, 1000);
   }
 
   dom.loginForm.addEventListener('submit', async (e) => {
@@ -787,6 +1188,7 @@
   });
 
   dom.logoutBtn.addEventListener('click', async () => {
+    closePopover(dom.sessionMenu, false);
     try {
       await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
     } catch (_) {}
@@ -802,15 +1204,14 @@
     });
   }
 
-  // `FIX-53`: canal de error común del composer (`#composer-status`,
-  // `role="status"`): envío, stop, undo, trust, queue… — en vez de tragar
-  // el fallo en silencio. Se autocierra a los 8 s.
   let composerStatusTimer = null;
   function reportError(message) {
     const el = dom.composerStatus;
     if (!el) return;
-    el.textContent = String(message || 'Something went wrong');
+    const text = String(message || 'Something went wrong');
+    el.textContent = text;
     el.classList.remove('hidden');
+    announce(text, { priority: 'normal' });
     if (composerStatusTimer) clearTimeout(composerStatusTimer);
     composerStatusTimer = setTimeout(() => {
       el.textContent = '';
@@ -890,6 +1291,9 @@
   let renderedDriversKey = null;
   function renderDriverSelect(s) {
     const drivers = Array.isArray(s.drivers) && s.drivers.length > 0 ? s.drivers : ['native'];
+    const hideDriver = drivers.length <= 1 && drivers[0] === 'native';
+    dom.driverSelect.classList.toggle('hidden', hideDriver);
+    dom.driverSelectLabel.classList.toggle('hidden', hideDriver);
     const key = drivers.join('\u0000');
     if (key === renderedDriversKey) return;
     renderedDriversKey = key;
@@ -905,8 +1309,6 @@
     updateComposerDriverUI();
   }
 
-  // `FIX-53`: todas las acciones del composer comparten el canal de error
-  // `#composer-status` (antes: `.catch(() => {})` silencioso).
   dom.modeBtn.addEventListener('click', () => {
     if (!state) return;
     const next = state.mode === 'BUILD' ? '/mode plan' : '/mode build';
@@ -914,9 +1316,18 @@
   });
 
   dom.stopBtn.addEventListener('click', () => sendCommand('/cancel').catch((err) => reportError(err.message)));
-  dom.quickUndoBtn.addEventListener('click', () => sendCommand('/undo').catch((err) => reportError(err.message)));
-  dom.quickCompactBtn.addEventListener('click', () => sendCommand('/compact').catch((err) => reportError(err.message)));
-  dom.quickForkBtn.addEventListener('click', () => sendCommand('/fork').catch((err) => reportError(err.message)));
+  dom.quickUndoBtn.addEventListener('click', () => {
+    closePopover(dom.chatActions, true);
+    sendCommand('/undo').catch((err) => reportError(err.message));
+  });
+  dom.quickCompactBtn.addEventListener('click', () => {
+    closePopover(dom.chatActions, true);
+    sendCommand('/compact').catch((err) => reportError(err.message));
+  });
+  dom.quickForkBtn.addEventListener('click', () => {
+    closePopover(dom.chatActions, true);
+    sendCommand('/fork').catch((err) => reportError(err.message));
+  });
   dom.svcStartAll.addEventListener('click', () => sendCommand('/service start all').catch((err) => reportError(err.message)));
   dom.svcStopAll.addEventListener('click', () => sendCommand('/service stop all').catch((err) => reportError(err.message)));
 
@@ -944,8 +1355,9 @@
   // Agent Selector Dialog
   dom.agentsBtn.addEventListener('click', () => {
     if (!state) return;
+    closePopover(dom.sessionMenu, false);
     renderAgentPicker(state);
-    dom.agentDialog.showModal();
+    openModalFrom(dom.agentDialog, dom.sessionBtn);
   });
   dom.agentDialogClose.addEventListener('click', () => dom.agentDialog.close());
 
@@ -1020,17 +1432,9 @@
   }
 
   function renderLlmModal(s) {
-    // La etiqueta del botón es de solo lectura: siempre al día (hot-swap).
-    // Sin `provider` (snapshot sin handle, perfil CLI degradado) no se
-    // antepone el prefijo literal `provider/`.
-    dom.llmConfigBtn.textContent =
+    dom.llmConfigValue.textContent =
       `${s.provider ? `${s.provider}/${s.model || 'model'}` : (s.model || 'model')} · effort:${s.effort || 'auto'}`;
     if (!dom.llmModal.open) return;
-    // Re-render idempotente (push SSE con el dialog abierto): lista de
-    // perfiles + disponibilidad de providers. **Nunca** se tocan los valores
-    // del formulario — si el usuario cambia Provider a `openai` y mueve el
-    // foco, el siguiente push no revierte su edición a espaldas (los valores
-    // solo se pueblan al abrir, en `populateLlmModalInputs`).
     renderLlmProfiles(s);
     syncLlmProviderAvailability(s);
   }
@@ -1052,11 +1456,11 @@
 
   dom.llmConfigBtn.addEventListener('click', () => {
     if (!state) return;
+    closePopover(dom.sessionMenu, false);
     llmProfilesKey = '';
     dom.llmModalStatus.textContent = '';
     dom.llmModalApply.disabled = false;
-    dom.llmModal.showModal();
-    // Poblar al abrir: con la sesión en reposo no llega push SSE.
+    openModalFrom(dom.llmModal, dom.sessionBtn);
     populateLlmModalInputs(state);
     syncLlmProviderAvailability(state);
     renderLlmProfiles(state);
@@ -1086,7 +1490,7 @@
   });
 
   // Workspace Trust Dialog
-  dom.trustPill.addEventListener('click', () => dom.trustDialog.showModal());
+  dom.trustPill.addEventListener('click', () => openModalFrom(dom.trustDialog, dom.trustPill));
   dom.trustDialogClose.addEventListener('click', () => dom.trustDialog.close());
   dom.trustCancelBtn.addEventListener('click', () => dom.trustDialog.close());
   dom.trustApproveBtn.addEventListener('click', () => {
@@ -1379,39 +1783,131 @@
     }
   }
 
-  // `FIX-51`: canal único de anuncios para lectores de pantalla: una región
-  // `aria-live="polite"` central (`#sr-status`) y `announce()` compartido
-  // (51/50/52/53) — el transcript `#messages` ya no es live region.
-  function announce(message) {
-    const el = dom.srStatus;
-    if (!el || !message) return;
-    // Vaciar antes de escribir permite re-anunciar un texto idéntico
-    // (p. ej. dos aprobaciones consecutivas del mismo tool).
-    el.textContent = '';
-    el.textContent = message;
+  // ── Two-level announcement queue (add-announce-queue) ──────────────────────
+  const announceState = {
+    high: [],
+    normal: [],
+    flushTimer: null,
+    lastHighAt: 0,
+  };
+
+  function resolveLiveTarget(priority) {
+    const openDialogs = Array.from(document.querySelectorAll('dialog[open]'));
+    for (let i = openDialogs.length - 1; i >= 0; i--) {
+      const sr = openDialogs[i].querySelector('[data-sr]');
+      if (sr) return sr;
+    }
+    return priority === 'high' ? dom.srAlert : dom.srStatus;
   }
 
-  // `FIX-51`: cada aprobación se anuncia UNA vez (keyed por la `request`
-  // única del servidor); los ticks de estado repetidos no re-anuncian.
+  function formatBucket(items) {
+    const dedup = [];
+    const seen = new Set();
+    for (const item of items) {
+      if (seen.has(item.msg)) continue;
+      seen.add(item.msg);
+      dedup.push(item);
+    }
+    if (dedup.length <= 3) return dedup.map((x) => x.msg).join(' ');
+    const pinned = dedup.filter((x) => x.pinned);
+    const regular = dedup.filter((x) => !x.pinned);
+    const keepSlots = Math.max(0, 3 - pinned.length);
+    const keptRegular = keepSlots > 0 ? regular.slice(-keepSlots) : [];
+    const collapsedCount = regular.length - keptRegular.length;
+    const out = pinned.concat(keptRegular).map((x) => x.msg);
+    if (collapsedCount > 0) out.push(`${collapsedCount} more updates`);
+    return out.join(' ');
+  }
+
+  function writeAnnouncement(text, priority) {
+    if (!text) return;
+    if (typeof document.ariaNotify === 'function') {
+      try {
+        document.ariaNotify(text, { priority: priority === 'high' ? 'high' : 'normal' });
+        return;
+      } catch (_) {}
+    }
+    const target = resolveLiveTarget(priority);
+    if (!target) return;
+    target.textContent = '';
+    target.textContent = text;
+  }
+
+  function flushAnnouncements() {
+    announceState.flushTimer = null;
+    if (announceState.high.length > 0) {
+      const text = formatBucket(announceState.high);
+      announceState.high = [];
+      announceState.lastHighAt = Date.now();
+      writeAnnouncement(text, 'high');
+      if (announceState.normal.length > 0) {
+        announceState.flushTimer = setTimeout(flushAnnouncements, 1000);
+      }
+      return;
+    }
+    if (announceState.normal.length > 0) {
+      const sinceHigh = Date.now() - announceState.lastHighAt;
+      if (announceState.lastHighAt > 0 && sinceHigh < 1000) {
+        announceState.flushTimer = setTimeout(flushAnnouncements, 1000 - sinceHigh);
+        return;
+      }
+      const text = formatBucket(announceState.normal);
+      announceState.normal = [];
+      writeAnnouncement(text, 'normal');
+    }
+  }
+
+  function announce(msg, opts = {}) {
+    const text = String(msg || '').trim();
+    if (!text) return;
+    const priority = opts && opts.priority === 'high' ? 'high' : 'normal';
+    const delayMs = Math.max(0, Number((opts && opts.delayMs) || 0));
+    const pinned = Boolean(opts && opts.pinned);
+    const enqueue = () => {
+      announceState[priority].push({ msg: text, pinned });
+      if (!announceState.flushTimer) {
+        announceState.flushTimer = setTimeout(flushAnnouncements, 200);
+      }
+    };
+    if (delayMs > 0) setTimeout(enqueue, delayMs);
+    else enqueue();
+  }
+
   let lastAnnouncedApprovalKey = null;
+  let untrustedAnnounced = false;
+  let ctxChipVisible = false;
+  let ctx80Announced = false;
+  const announcedFailedJobs = new Set();
+  let lastPlanSig = null;
+  let lastServicesSig = null;
+  let lastSubagentsSig = null;
 
   function renderState(s) {
-    // Top bar — `SDD-03` Fase 4: botón LLM vivo (etiqueta + modal idempotente)
     renderLlmModal(s);
-    dom.modeBtn.textContent = s.mode || 'BUILD';
-    dom.modeBtn.classList.toggle('is-plan', s.mode !== 'BUILD');
-    dom.sandboxPill.textContent = `SANDBOX:${s.sandbox_badge || 'workspace'}`;
-    dom.trustPill.classList.toggle('hidden', !s.untrusted);
-    // `SDD-07` Fase 4A: Time Debugger (TimeFreeze) — pill + barra ámbar.
+    const mode = s.mode || 'BUILD';
+    dom.modeBtn.textContent = `Mode: ${mode}`;
+    dom.modeBtn.dataset.mode = mode;
+    dom.modeBtn.classList.toggle('is-plan', mode !== 'BUILD');
+    dom.sandboxPill.textContent = s.sandbox_badge || 'workspace';
+
+    const isUntrusted = Boolean(s.untrusted);
+    dom.trustPill.classList.toggle('hidden', !isUntrusted);
+    if (isUntrusted && !untrustedAnnounced) {
+      untrustedAnnounced = true;
+      announce('Workspace untrusted: project rules and services are blocked.', { priority: 'normal' });
+    } else if (!isUntrusted) {
+      untrustedAnnounced = false;
+    }
+
     renderTimeDebugBar(s);
     updateComposerFreezeUI();
     renderDriverSelect(s);
 
     if (s.vault_label) {
-      dom.vaultPill.textContent = `vault:${s.vault_label}`;
-      dom.vaultPill.classList.remove('hidden');
+      dom.vaultPill.textContent = s.vault_label;
+      dom.vaultRow.classList.remove('hidden');
     } else {
-      dom.vaultPill.classList.add('hidden');
+      dom.vaultRow.classList.add('hidden');
     }
 
     const agents = s.agents || [];
@@ -1419,12 +1915,13 @@
     const activeBgCount = bgJobs.filter((j) => j.status === 'running').length;
     const subCount = agents.filter((a) => !a.is_root).length;
     const focused = agents.find((a) => a.id === s.focused_agent_id) || agents[0] || null;
-    const agentParts = [`Agent #${focused ? focused.id : 1}`];
-    if (subCount > 0) agentParts.push(`sub:${subCount}`);
-    if (activeBgCount > 0) agentParts.push(`bg:${activeBgCount}`);
-    dom.agentsBtn.textContent = agentParts.join(' · ');
+    dom.agentsLabel.textContent = `Agent #${focused ? focused.id : 1}`;
+    const agentMetaParts = [];
+    if (subCount > 0) agentMetaParts.push(`sub:${subCount}`);
+    if (activeBgCount > 0) agentMetaParts.push(`bg:${activeBgCount}`);
+    dom.agentsMeta.textContent = agentMetaParts.join(' · ');
 
-    // Any agent busy rotates the real orbital openOnyx emblem (like the TUI!)
+    // Any agent busy rotates the real orbital openOnyx emblem
     const anyActive = agents.some((a) =>
       ['thinking', 'acting', 'waiting_children', 'waiting_approval'].includes(a.state)
     );
@@ -1439,14 +1936,30 @@
     );
     dom.stopBtn.textContent = hasSubActive ? 'Stop sub' : 'Stop';
 
-    // Context telemetry
+    // Context telemetry + 80/75 hysteresis chip (add-topbar-conditional-chips)
     const tel = s.telemetry || {};
     const pct = Math.min(100, Math.max(0, Number(tel.context_fill_pct || 0)));
     dom.ctxBarFill.style.inlineSize = `${pct}%`;
     dom.ctxBarFill.classList.toggle('is-warn', pct >= 60 && pct < 80);
     dom.ctxBarFill.classList.toggle('is-high', pct >= 80);
     dom.ctxLabel.textContent = `ctx ${pct}%`;
-    dom.costBadge.textContent = `$${Number(tel.estimated_cost_usd || 0).toFixed(4)}`;
+    if (pct >= 80) {
+      ctxChipVisible = true;
+      if (!ctx80Announced) {
+        ctx80Announced = true;
+        announce(`Context window at ${pct}%.`, { priority: 'normal' });
+      }
+    } else if (pct < 75) {
+      ctxChipVisible = false;
+      ctx80Announced = false;
+    }
+    dom.ctxChip.classList.toggle('hidden', !ctxChipVisible);
+    if (ctxChipVisible) {
+      dom.ctxChip.textContent = pct >= 90 ? `▲ ctx ${pct}%` : `◔ ctx ${pct}%`;
+    }
+
+    const costText = `$${Number(tel.estimated_cost_usd || 0).toFixed(4)}`;
+    if (dom.costBadge.textContent !== costText) dom.costBadge.textContent = costText;
     dom.telIn.textContent = formatTokens(tel.input_tokens);
     dom.telCache.textContent = formatTokens(tel.cached_tokens);
     dom.telOut.textContent = formatTokens(tel.output_tokens);
@@ -1465,9 +1978,7 @@
       const singleLineGoal = focusedGoalFull.replace(/\s+/g, ' ');
       dom.agentBannerGoal.textContent = singleLineGoal || 'Active session';
       dom.agentBannerGoal.disabled = !focusedGoalFull;
-      dom.agentBannerGoal.title = focusedGoalFull
-        ? 'Click to view full goal'
-        : '';
+      dom.agentBannerGoal.title = focusedGoalFull ? 'Click to view full goal' : '';
     } else {
       dom.agentEmblemWrap.classList.remove('is-busy', 'is-approval');
       dom.agentEmblem.classList.remove('onyx-spinning');
@@ -1488,18 +1999,17 @@
       dom.queueBar.classList.add('hidden');
     }
 
-    // Approval dock
+    // Approval dock (never folded) + drawer approval shortcut
     if (s.pending_approval) {
       const p = s.pending_approval;
-      // `FIX-51`: anuncio único por petición (la `request` del servidor es
-      // distinta por cada aprobación pendiente).
       const approvalKey = `${p.request}:${p.agent_id}:${p.tool}`;
       if (approvalKey !== lastAnnouncedApprovalKey) {
         lastAnnouncedApprovalKey = approvalKey;
         announce(
           `Approval required: ${p.tool} requested by agent #${p.agent_id}` +
             (p.impact && p.impact.summary_line ? ` — ${p.impact.summary_line}` : '') +
-            '.'
+            '.',
+          { priority: 'normal', pinned: true }
         );
       }
       dom.approvalTool.textContent = p.tool;
@@ -1532,53 +2042,82 @@
         dom.approvalDiff.classList.add('hidden');
       }
       dom.approvalDock.classList.remove('hidden');
+      dom.drawerApprovalNote.classList.remove('hidden');
     } else {
       dom.approvalDock.classList.add('hidden');
-      lastAnnouncedApprovalKey = null; // la próxima pendiente volverá a anunciarse
+      dom.drawerApprovalNote.classList.add('hidden');
+      lastAnnouncedApprovalKey = null;
     }
 
-    // Sidebar: Plan & Services
-    if (s.plan && s.plan.trim()) {
-      dom.planBadge.textContent = 'Active';
-      dom.planBadge.classList.add('pill-live');
-      const pre = document.createElement('pre');
-      pre.className = 'plan-lines';
-      pre.textContent = s.plan;
-      dom.planBody.replaceChildren(pre);
-    } else {
-      dom.planBadge.textContent = 'Idle';
-      dom.planBadge.classList.remove('pill-live');
-      const p = document.createElement('p');
-      p.className = 'empty-note';
-      p.textContent = 'No active plan steps yet.';
-      dom.planBody.replaceChildren(p);
-    }
-
-    if (s.services && s.services.trim()) {
-      const pre = document.createElement('pre');
-      pre.className = 'services-lines';
-      pre.textContent = s.services;
-      dom.servicesBody.replaceChildren(pre);
-    } else {
-      const p = document.createElement('p');
-      p.className = 'empty-note';
-      p.textContent = 'No sprout.toml services loaded.';
-      dom.servicesBody.replaceChildren(p);
-    }
-
-    if (bgJobs.length > 0) {
-      dom.subagentsCard.classList.remove('hidden');
-      dom.subagentsBadge.textContent = `${activeBgCount} active`;
-      dom.subagentsBadge.classList.toggle('pill-live', activeBgCount > 0);
-      const list = document.createElement('div');
-      list.className = 'bg-subagents-list';
-      for (const job of bgJobs) {
-        list.append(buildSubagentCard(job, false));
+    // Sidebar: Plan, Services, Subagents with render signatures (0 mutations when unchanged)
+    const planText = typeof s.plan === 'string' ? s.plan : '';
+    if (planText !== lastPlanSig) {
+      lastPlanSig = planText;
+      const planStatusText = planText.trim() ? 'Active' : 'Idle';
+      if (dom.planBadge.textContent !== planStatusText) dom.planBadge.textContent = planStatusText;
+      if (planText.trim()) {
+        const pre = document.createElement('pre');
+        pre.className = 'plan-lines';
+        pre.textContent = planText;
+        dom.planBody.replaceChildren(pre);
+      } else {
+        const p = document.createElement('p');
+        p.className = 'empty-note';
+        p.textContent = 'No active plan steps yet.';
+        dom.planBody.replaceChildren(p);
       }
-      dom.subagentsBody.replaceChildren(list);
-    } else {
-      dom.subagentsCard.classList.add('hidden');
-      dom.subagentsBody.replaceChildren();
+    }
+
+    const servicesText = typeof s.services === 'string' ? s.services : '';
+    if (servicesText !== lastServicesSig) {
+      lastServicesSig = servicesText;
+      const trimmedSvc = servicesText.trim();
+      const svcCount = trimmedSvc ? trimmedSvc.split('\n').filter((l) => l.trim().length > 0).length : 0;
+      const svcStatusText = svcCount > 0 ? `${svcCount} ${svcCount === 1 ? 'line' : 'lines'}` : 'none';
+      if (dom.servicesStatus.textContent !== svcStatusText) dom.servicesStatus.textContent = svcStatusText;
+      if (trimmedSvc) {
+        const pre = document.createElement('pre');
+        pre.className = 'services-lines';
+        pre.textContent = servicesText;
+        dom.servicesBody.replaceChildren(pre);
+      } else {
+        const p = document.createElement('p');
+        p.className = 'empty-note';
+        p.textContent = 'No sprout.toml services loaded.';
+        dom.servicesBody.replaceChildren(p);
+      }
+    }
+
+    const subSig = JSON.stringify(
+      bgJobs.map((j) => [j.job_id, j.status, j.branch, (j.touched_files || []).length, j.goal, j.driver])
+    );
+    if (subSig !== lastSubagentsSig) {
+      lastSubagentsSig = subSig;
+      if (bgJobs.length > 0) {
+        dom.subagentsCard.classList.remove('hidden');
+        const subStatusText = `${activeBgCount} active`;
+        if (dom.subagentsBadge.textContent !== subStatusText) dom.subagentsBadge.textContent = subStatusText;
+        const list = document.createElement('div');
+        list.className = 'bg-subagents-list';
+        for (const job of bgJobs) {
+          list.append(buildSubagentCard(job, false));
+          if (job.status === 'failed') {
+            const failKey = `${job.job_id}:failed`;
+            if (!announcedFailedJobs.has(failKey)) {
+              announcedFailedJobs.add(failKey);
+              // Forced-open transiently without stealing focus or opening sidebar/drawer
+              setPanelOpenProgrammatic(dom.subagentsCard, true);
+              pendingPanelAlerts += 1;
+              updatePanelAlertsUI();
+              announce(`Background subagent #${job.job_id} failed.`, { priority: 'normal', pinned: true });
+            }
+          }
+        }
+        dom.subagentsBody.replaceChildren(list);
+      } else {
+        dom.subagentsCard.classList.add('hidden');
+        dom.subagentsBody.replaceChildren();
+      }
     }
 
     // Conversation & transparent trace stream
