@@ -1546,7 +1546,79 @@ button.pill:active {
   font-size: 0.82rem;
 }
 
-.plan-lines,
+.plan-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.plan-expl {
+  margin: 0 0 0.2rem;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  color: var(--ink-secondary);
+}
+
+.plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  padding: 0.24rem 0.48rem;
+  border-radius: 6px;
+  border-inline-start: 2px solid transparent;
+}
+
+.plan-marker {
+  flex: 0 0 auto;
+  font-weight: 700;
+  white-space: pre;
+}
+
+.plan-text {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.plan-step--pass {
+  color: var(--ink-primary);
+}
+
+.plan-step--pass .plan-marker {
+  color: var(--emerald);
+  padding: 0 0.25rem;
+  border-radius: 4px;
+  background: var(--emerald-soft);
+}
+
+.plan-step--active {
+  color: var(--ink-primary);
+  background: var(--accent-soft);
+  border-inline-start-color: var(--accent);
+  font-weight: 600;
+}
+
+.plan-step--active .plan-marker {
+  color: var(--accent);
+}
+
+.plan-step--pending {
+  color: var(--ink-secondary);
+}
+
+@media (forced-colors: active) {
+  .plan-step--pass .plan-marker {
+    border: 1px solid CanvasText;
+  }
+  .plan-step--active {
+    border-inline-start: 3px solid Highlight;
+  }
+}
+
 .services-lines {
   margin: 0;
   font-family: var(--font-mono);

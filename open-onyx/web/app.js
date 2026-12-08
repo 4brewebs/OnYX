@@ -2056,10 +2056,38 @@
       const planStatusText = planText.trim() ? 'Active' : 'Idle';
       if (dom.planBadge.textContent !== planStatusText) dom.planBadge.textContent = planStatusText;
       if (planText.trim()) {
-        const pre = document.createElement('pre');
-        pre.className = 'plan-lines';
-        pre.textContent = planText;
-        dom.planBody.replaceChildren(pre);
+        const list = document.createElement('div');
+        list.className = 'plan-lines';
+        for (const rawLine of planText.split(/\r?\n/)) {
+          if (!rawLine.trim()) continue;
+          const match = rawLine.match(/^\s*(\[(x|>| )\])\s*(.*)$/);
+          if (match) {
+            const marker = match[1];
+            const stepText = match[3];
+            const stateClass =
+              marker === '[x]'
+                ? 'plan-step--pass'
+                : marker === '[>]'
+                  ? 'plan-step--active'
+                  : 'plan-step--pending';
+            const row = document.createElement('div');
+            row.className = `plan-step ${stateClass}`;
+            const badge = document.createElement('span');
+            badge.className = 'plan-marker';
+            badge.textContent = marker;
+            const textSpan = document.createElement('span');
+            textSpan.className = 'plan-text';
+            textSpan.textContent = stepText;
+            row.append(badge, textSpan);
+            list.appendChild(row);
+          } else {
+            const expl = document.createElement('div');
+            expl.className = 'plan-expl';
+            expl.textContent = rawLine;
+            list.appendChild(expl);
+          }
+        }
+        dom.planBody.replaceChildren(list);
       } else {
         const p = document.createElement('p');
         p.className = 'empty-note';
