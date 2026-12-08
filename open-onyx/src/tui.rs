@@ -1870,8 +1870,14 @@ impl TuiInner {
         let sandbox_badge = self
             .policy
             .as_ref()
-            .map(|p| p.sandbox.mode.effective_badge(native_driver))
-            .unwrap_or("workspace");
+            .map(|p| {
+                let mech =
+                    onyx_workspace::detect_process_limit_mechanism(&p.sandbox, native_driver);
+                p.sandbox
+                    .mode
+                    .effective_badge_with_process_limit(native_driver, mech)
+            })
+            .unwrap_or_else(|| "workspace".to_string());
         // `issue-43`: si se aprueba un `shell_exec` y el sandbox efectivo no
         // aísla FS/red, se muestra la nota en el prompt de aprobación.
         let approval_sandbox_note = if approval_snapshot
@@ -1891,7 +1897,7 @@ impl TuiInner {
             .is_some_and(|p| !p.trust.is_fully_trusted());
         let header_title = format_header_title_with_trust(
             mode_label,
-            sandbox_badge,
+            &sandbox_badge,
             untrusted,
             &model_display,
             live_effort,

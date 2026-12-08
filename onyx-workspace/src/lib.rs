@@ -38,12 +38,17 @@ pub use policy::{
     is_secret_like_rel_path,
 };
 pub use sandbox::{
-    ContainerCli, NetworkPolicy, ProcessJob, ProcessLimits, ResolvedProcessBinary,
-    SandboxCapabilities, SandboxConfig, SandboxDriverKind, SandboxMode, SandboxPatch,
-    apply_sanitized_env, apply_sanitized_env_for_external_harness, clean_process_path,
-    configure_process_isolation, detect_container_cli, detect_sandbox_capabilities,
-    ensure_sandbox_tmp_dir, is_sensitive_env_key, prepare_sandboxed_shell_command,
-    resolve_process_binary, resolve_process_binary_in, validate_oci_image_ref,
+    ContainerCli, JobCgroup, NetworkPolicy, ProcessJob, ProcessLimitMechanism, ProcessLimits,
+    ResolvedProcessBinary, SandboxCapabilities, SandboxConfig, SandboxDriverKind, SandboxMode,
+    SandboxPatch, apply_sanitized_env, apply_sanitized_env_for_external_harness,
+    build_cgroup_wrapped_command, clean_process_path, configure_process_isolation,
+    count_uid_tasks_in_proc, current_rlimit_nproc_hard, current_uid_tasks, detect_container_cli,
+    detect_process_limit_mechanism, detect_sandbox_capabilities, detect_writable_cgroup_v2_dir_in,
+    effective_process_limit_value, ensure_sandbox_tmp_dir, is_sensitive_env_key, job_task_limit,
+    parse_cgroup_v2_rel_path, parse_proc_limits_nproc_hard, parse_proc_status_uid_and_threads,
+    prepare_sandboxed_shell_command, prepare_sandboxed_shell_command_with_cgroup,
+    resolve_process_binary, resolve_process_binary_in, select_process_limit_mechanism,
+    shared_task_limit, validate_oci_image_ref,
 };
 pub use sprout::{
     ServiceKind, ServiceStatus, SproutAudit, SproutConfig, SproutServiceSpec, SproutSupervisor,

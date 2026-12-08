@@ -76,7 +76,8 @@ env_passthrough = ["RUST_LOG", "RUST_BACKTRACE"]
 allow_read_paths = []
 # Resource limits for child processes
 max_memory_mb = 4096
-max_pids = 128
+# Tasks (processes + threads) per job; default is max(1024, 32 * nproc), floor 1024
+# max_pids = 1024
 # OCI image when mode = "strict-container" (optional)
 # container_image = "rust:1.85-slim"
 
@@ -276,6 +277,17 @@ Before spawning any child process:
 2. Strips **all** secret-bearing variables (`*_API_KEY`, `*_TOKEN`, `AWS_*`, etc.), ensuring `shell_exec` cannot read your `GEMINI_API_KEY` or `OPENAI_API_KEY`.
 3. Redirects `TMP`/`TEMP`/`TMPDIR` to a session-scoped temp directory.
 4. Scrubs all captured output through `scrub_secrets` before returning to the LLM or recording to transcripts.
+
+### Task Limit (`max_pids`): Unit, Default & Mechanisms (`FIX-100`)
+- **Unit:** `max_pids` limits **tasks (processes + threads)**, not just process PIDs.
+- **Default:** `max(1024, 32 × nproc)` (where `nproc = std::thread::available_parallelism()`, falling back to `1024` if unreadable). An explicit `max_pids` in `.onyx/config.toml` wins for per-job mechanisms (`cgroup` and `userns`).
+- **Unix mechanism ladder** (first available is used across `shell_exec`, `[verify]`, and Sprout):
+  1. **`cgroup` (per job):** on Linux with a delegated, writable cgroup v2 carrying the `pids` controller, creates a per-job child cgroup `<own cgroup>/onyx-job-<id>` with `pids.max = max_pids` and removes it after exit.
+  2. **`userns` (per job):** on Linux with `bwrap` (`workspace-write`) and no writable cgroup, enforces `prlimit --nproc=N:N --` **inside** the job's new user namespace (isolated counter; `RLIMIT_NPROC` is never inherited from outside). If `prlimit` is missing from `PATH`, the job runs without a task limit and `doctor` warns `none`.
+  3. **`uid+margin` (per user, fallback):** in `--sandbox off`, on Linux without `bwrap`, and on macOS, sets `RLIMIT_NPROC = min(hard, current uid tasks + max(2048, 64 × nproc))` (2048 margin if `nproc` is unreadable), recomputed on every spawn.
+- **Caveat for `--sandbox off` (and `uid+margin` fallback):** this limit is **per user, not per job** — it stops fork bombs without breaking normal commands on busy hosts, but does not give an isolated per-job counter.
+- **`strict-container` & Windows:** unchanged (OCI `--pids-limit` and Win32 Job Object active process limit, both per job).
+- **Visibility:** `openonyx doctor` and the `[SANDBOX:...]` badge report the active mechanism (`cgroup`, `userns`, `uid+margin`, or `none`) and whether it is per job or per user.
 
 ### Platform Drivers & RAII `ProcessJob`
 - **Windows (`win32-job`)**: wraps commands in a **Win32 Job Object** with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` plus memory/PID limits so timeouts or exiting `openonyx` cleanly terminate the entire child tree.

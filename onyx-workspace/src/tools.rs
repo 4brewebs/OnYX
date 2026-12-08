@@ -18,8 +18,8 @@ use crate::impact::{
 };
 use crate::policy::{PermissionDecision, WorkspacePolicy, compile_glob_regex};
 use crate::sandbox::{
-    ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
-    prepare_sandboxed_shell_command,
+    JobCgroup, ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
+    prepare_sandboxed_shell_command_with_cgroup,
 };
 use crate::sprout::SproutSupervisor;
 use crate::state::WorkspaceMode;
@@ -1705,22 +1705,28 @@ impl WorkspaceTools {
             return Err("command cannot be empty".to_string());
         }
         let sandbox_tmp = ensure_sandbox_tmp_dir(&self.policy.root)?;
-        let cmd = prepare_sandboxed_shell_command(
+        let (cmd, job_cgroup) = prepare_sandboxed_shell_command_with_cgroup(
             &self.policy.sandbox,
             &self.policy.root,
             &sandbox_tmp,
             &args.command,
         )?;
-        let (code, stdout, stderr) = self.exec_bounded_raw(cmd, "shell command")?;
+        let (code, stdout, stderr) =
+            self.exec_bounded_raw_with_cgroup(cmd, "shell command", job_cgroup)?;
         self.clear_seen_reads();
         let combined = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
         Ok(truncate_utf8(&combined, self.policy.max_output_bytes))
     }
 
-    fn exec_bounded_raw(
+    fn exec_bounded_raw(&self, cmd: Command, label: &str) -> Result<(i32, String, String), String> {
+        self.exec_bounded_raw_with_cgroup(cmd, label, None)
+    }
+
+    fn exec_bounded_raw_with_cgroup(
         &self,
         mut cmd: Command,
         label: &str,
+        job_cgroup: Option<JobCgroup>,
     ) -> Result<(i32, String, String), String> {
         cmd.current_dir(clean_process_path(&self.policy.root))
             .stdout(Stdio::piped())
@@ -1730,7 +1736,8 @@ impl WorkspaceTools {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {label}: {e}"))?;
-        let mut job = ProcessJob::assign(&child, self.policy.sandbox.limits());
+        let mut job =
+            ProcessJob::assign_with_cgroup(&child, self.policy.sandbox.limits(), job_cgroup);
         let out_handle = read_pipe_capped(child.stdout.take(), self.policy.max_output_bytes);
         let err_handle = read_pipe_capped(child.stderr.take(), self.policy.max_output_bytes);
         let deadline = Instant::now() + self.policy.command_timeout;
@@ -1799,7 +1806,7 @@ impl WorkspaceTools {
             return Err("command cannot be empty".to_string());
         }
         let sandbox_tmp = ensure_sandbox_tmp_dir(&self.policy.root)?;
-        let mut cmd = prepare_sandboxed_shell_command(
+        let (mut cmd, job_cgroup) = prepare_sandboxed_shell_command_with_cgroup(
             &self.policy.sandbox,
             &self.policy.root,
             &sandbox_tmp,
@@ -1813,7 +1820,8 @@ impl WorkspaceTools {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn shell command: {e}"))?;
-        let mut job = ProcessJob::assign(&child, self.policy.sandbox.limits());
+        let mut job =
+            ProcessJob::assign_with_cgroup(&child, self.policy.sandbox.limits(), job_cgroup);
         let out_handle = read_pipe_capped(child.stdout.take(), self.policy.max_output_bytes);
         let err_handle = read_pipe_capped(child.stderr.take(), self.policy.max_output_bytes);
         let deadline = Instant::now() + self.policy.command_timeout;

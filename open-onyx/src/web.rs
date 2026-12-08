@@ -1752,9 +1752,14 @@ impl WebRuntimeInner {
         let sandbox_badge = self
             .policy
             .as_ref()
-            .map(|p| p.sandbox.mode.effective_badge(self.native_driver))
-            .unwrap_or("workspace")
-            .to_string();
+            .map(|p| {
+                let mech =
+                    onyx_workspace::detect_process_limit_mechanism(&p.sandbox, self.native_driver);
+                p.sandbox
+                    .mode
+                    .effective_badge_with_process_limit(self.native_driver, mech)
+            })
+            .unwrap_or_else(|| "workspace".to_string());
         let untrusted = self
             .policy
             .as_ref()
