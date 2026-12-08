@@ -1,19 +1,34 @@
 <div align="center">
 
+<img src="open-onyx/web/icon.svg" width="88" height="88" alt="openOnyx logo" />
+
 # openOnyx
 
 ### The deterministic coding agent where time is a first-class citizen.
 
-**CLI · TUI · embedded Web PWA — built on the OnYX microkernel**
+**CLI · TUI · Embedded Web PWA — built on the OnYX microkernel**
 
-[![CI](https://github.com/4brewebs/OnYX/actions/workflows/ci.yml/badge.svg)](https://github.com/4brewebs/OnYX/actions/workflows/ci.yml)
-[![Manual ES/EN](https://img.shields.io/badge/docs-Manual%20ES%2FEN-1f6feb?style=for-the-badge)](https://4brewebs.github.io/OnYX/)
-[![Rust](https://img.shields.io/badge/rust-1.85%20%E2%80%A2%20edition%202024-orange)](https://www.rust-lang.org)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+[![CI](https://img.shields.io/github/actions/workflow/status/4brewebs/OnYX/ci.yml?style=for-the-badge&label=CI&labelColor=1c1814)](https://github.com/4brewebs/OnYX/actions/workflows/ci.yml)
+[![Manual ES/EN](https://img.shields.io/badge/Docs-Manual%20ES%2FEN-e5c284?style=for-the-badge&labelColor=1c1814)](https://4brewebs.github.io/OnYX/)
+[![Rust](https://img.shields.io/badge/Rust-1.85%20%E2%80%A2%202024-c96c2a?style=for-the-badge&labelColor=1c1814)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-1f6feb?style=for-the-badge&labelColor=1c1814)](LICENSE-MIT)
+
+<p>
+  <strong>🌐 Language:</strong>
+  <code>English</code> ·
+  <a href="README_es.md">🇪🇸 Español</a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#why-openonyx">Why openOnyx</a> ·
+  <a href="#feature-map">Feature Map</a> ·
+  <a href="#security-honestly-stated">Security</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="https://4brewebs.github.io/OnYX/">User Manual</a>
+</p>
 
 </div>
-
-> 🇪🇸 **[Leer este README en español](README_es.md)**
 
 ---
 
@@ -26,6 +41,29 @@ The timeline is the product:
 - ⏱ **Time travel** — milestone snapshots (`snapshots.onyxpack`), `/rewind`, `/fork`, `chat --resume --tick`, and transactional `/undo` that never moves `HEAD` or your staging index.
 - ⏸ **TimeFreeze debugger** — pause the agent at any tick (`Alt+←/→`, `Ctrl+T` in the TUI; the `#tick-pill` in the Web UI), step through ticks with zero tokens, run sandboxed `!cmd` while time is frozen, and perform memory surgery on the frozen graph — 100 % ephemeral until you confirm the branch.
 - 🔁 **Deterministic replay** — `ONYXTR2` transcripts replay with **0 network calls and 0 disk writes**; `openonyx bench` compares live and replayed models from the *identical* tick.
+
+<div align="center">
+
+| Web PWA Workspace *(UI preview)* | Glass-Box Graph · Timeline Lanes *(UI preview)* |
+| :---: | :---: |
+| <img src="design/add-collapsible-side-panels/02-escritorio-desplegado.png" alt="openOnyx Web PWA Workspace preview" width="420" /> | <img src="design/add-graph-lanes-grid/04-grafo-carriles.png" alt="Glass-Box Graph timeline lanes preview" width="420" /> |
+
+</div>
+
+<details>
+<summary><strong>📑 Table of Contents</strong></summary>
+
+- [Why openOnyx](#why-openonyx)
+- [Quick start](#quick-start)
+- [Feature map](#feature-map)
+- [Security, honestly stated](#security-honestly-stated)
+- [Architecture](#architecture)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Roadmap](#roadmap-what-does-not-exist-yet)
+- [License](#license)
+
+</details>
 
 ## Why openOnyx
 
@@ -40,25 +78,51 @@ The timeline is the product:
 
 ## Quick start
 
-```bash
-# Install (requires Rust ≥ 1.85 and git on PATH)
-cargo install open-onyx
-# From source (repo root): cargo install --path open-onyx
+> Requires **Rust ≥ 1.85** (`edition 2024`) and `git` on `PATH`.
 
-# Pick any provider
-$env:GEMINI_API_KEY  = "..."    # Google AI Studio        (PowerShell)
-# export GEMINI_API_KEY="..."   # Linux / macOS
-# --provider openai  → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
-# --provider anthropic → native Messages API (prompt caching + extended thinking)
+<details open>
+<summary><strong>Linux / macOS (bash / zsh)</strong></summary>
+
+```bash
+cargo install open-onyx
+# Or from source (repo root): cargo install --path open-onyx
+
+export GEMINI_API_KEY="..."     # Google AI Studio
+# --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
+# --provider anthropic          → native Messages API (prompt caching + extended thinking)
 
 openonyx chat --auto-save
 ```
 
-Thirty-second tour: `Tab` toggles **PLAN**/**BUILD** (Plan is unconditionally read-only) · approve or deny the diff previews (`y`/`n`) · `/undo` reverts the last effect transactionally · `Alt+←`/`Alt+→` scrubs time · `F1..F5` switches views (Chat, Agents, Sprout, Plan & Diff, Timeline) · `Ctrl+K` opens the command palette · `!cmd` runs a sandboxed command even mid-freeze.
+</details>
+
+<details>
+<summary><strong>Windows (PowerShell)</strong></summary>
+
+```powershell
+cargo install open-onyx
+# Or from source (repo root): cargo install --path open-onyx
+
+$env:GEMINI_API_KEY = "..."     # Google AI Studio
+# --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
+# --provider anthropic          → native Messages API (prompt caching + extended thinking)
+
+openonyx chat --auto-save
+```
+
+</details>
+
+> [!TIP]
+> **Thirty-second tour:** `Tab` toggles **PLAN**/**BUILD** (Plan is unconditionally read-only) · approve or deny diff previews (`y`/`n`) · `/undo` reverts the last effect transactionally · `Alt+←`/`Alt+→` scrubs time · `F1..F5` switches views (Chat, Agents, Sprout, Plan & Diff, Timeline) · `Ctrl+K` opens the command palette · `!cmd` runs a sandboxed command even mid-freeze.
 
 Full walkthrough: [01 · First Steps](docs/manual/01-first-steps.md) (EN) · [01 · Primeros pasos](docs/manual/01-primeros-pasos.md) (ES)
 
 ## Feature map
+
+Core pillars: **Time travel & TimeFreeze** · **Multi-agent worktrees** · **TUI 2.0 (`F1..F5`)** · **Pure-`std` Web PWA & Glass-Box Graph** · **Scent 2.0 (7-language AST)** · **Sprout orchestration** · **MCP & Verify-on-Edit**.
+
+<details>
+<summary><strong>Explore the full 10-area Feature Map</strong></summary>
 
 | Area | What you get | Read |
 | --- | --- | --- |
@@ -73,7 +137,12 @@ Full walkthrough: [01 · First Steps](docs/manual/01-first-steps.md) (EN) · [01
 | Verify-on-Edit | `[[verify.rules]]` run after each `fs_edit`/`fs_write` in the sandbox; `[verify: PASS/FAIL/BLOCKED]` injected into the observation | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
 | Providers & skills | Gemini / OpenAI-compatible (incl. Ollama, vLLM, LM Studio) / native Anthropic; `ONYX.md` / `AGENTS.md` instructions; custom skills | [01](docs/manual/01-first-steps.md) |
 
+</details>
+
 ## Security, honestly stated
+
+> [!IMPORTANT]
+> **`PLAN` mode is unconditionally read-only** (even `allow` rules and `--auto-approve` cannot mutate state). On Windows, `workspace-write` runs as `env+job (no-FS)` (no kernel FS isolation), so `--auto-approve` is **refused at startup** unless you explicitly pass `--allow-unconfined-auto-approve`.
 
 - **Modes.** `PLAN` blocks every mutation unconditionally (even `allow` rules, even `--auto-approve`); `BUILD` is the working mode; `EXPLORE` is read-only analysis.
 - **Permissions.** Declarative `.onyx/config.toml` with precedence `deny > ask > allow`. `deny` rules survive `--auto-approve` (only `--ignore-deny` bypasses them).
@@ -86,21 +155,25 @@ Full model and tuning: [03 · Modes, Permissions & OS Sandbox](docs/manual/03-mo
 
 ## Architecture
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  open-onyx · `openonyx`                                       │
-│  CLI · TUI (ratatui) · Web PWA (pure-std HTTP/1.1 + SSE)     │
-├──────────────────────────────────────────────────────────────┤
-│  onyx-workspace                                               │
-│  policy · permissions · OS sandbox · tools · subagents       │
-│  sprout · MCP client · Git checkpoints · Workspace Trust     │
-├──────────────────────────────────────────────────────────────┤
-│  onyx-soul-agents · AgentHost runtime · bridges · replay     │
-├──────────────────────────────────────────────────────────────┤
-│  onyx-soul · onyx-core · deterministic microkernel           │
-│  EAV world graph + tick clock + sealed ONYXTR2 transcripts   │
-└──────────────────────────────────────────────────────────────┘
-  + onyx-scent · Scent 2.0 multilanguage AST engine (7 languages)
+```mermaid
+flowchart TB
+    App["<b>open-onyx · openonyx</b><br/>CLI · Ratatui TUI 2.0 · TimeFreeze · Pure-std Web PWA &amp; Glass-Box Graph"]
+    Ws["<b>onyx-workspace</b><br/>Policy · Permissions · OS Sandbox · Tools · Subagents · Sprout · MCP · Trust"]
+    Agents["<b>onyx-soul-agents</b><br/>AgentHost runtime · Bridges · Replay · Multi-model bench"]
+    Soul["<b>onyx-soul · onyx-core</b><br/>Deterministic microkernel · EAV world graph · Tick clock · Sealed ONYXTR2 transcripts"]
+    Scent["<b>onyx-scent</b><br/>Scent 2.0 AST engine (7 languages)"]
+
+    App --> Ws
+    Ws --> Agents
+    Agents --> Soul
+    App -.-> Scent
+    Ws -.-> Scent
+
+    style App fill:#1c1814,stroke:#e5c284,color:#f5ead8
+    style Ws fill:#26211c,stroke:#c96c2a,color:#f5ead8
+    style Agents fill:#1f2937,stroke:#60a5fa,color:#f3f4f6
+    style Soul fill:#111827,stroke:#34d399,color:#f3f4f6
+    style Scent fill:#1f2937,stroke:#a78bfa,color:#f3f4f6
 ```
 
 Per-crate technical READMEs: [`open-onyx`](open-onyx/README.md) · [`onyx-workspace`](onyx-workspace/README.md)
@@ -138,6 +211,16 @@ Licensed under either of [MIT license](LICENSE-MIT) or [Apache License, Version 
 
 <div align="center">
 
+<img src="open-onyx/web/icon.svg" width="36" height="36" alt="openOnyx" />
+
 **Rewind is a feature.** ⏱
+
+<p>
+  <a href="https://4brewebs.github.io/OnYX/">User Manual</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="LICENSE-MIT">MIT License</a> ·
+  <a href="LICENSE-APACHE">Apache 2.0</a>
+</p>
 
 </div>
