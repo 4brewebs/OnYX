@@ -1919,6 +1919,118 @@ mod tests {
         );
     }
 
+    /// FIX-102: los drivers `filter.<x>.*` del propio repositorio (en `.git/config`,
+    /// en un fichero incluido con `include.path`, y referenciados desde
+    /// `.gitattributes` o `$GIT_DIR/info/attributes`) no deben ejecutarse durante el
+    /// checkpoint (`clean`, `process` en `git add -A`) ni durante el restore (`smudge`
+    /// en `git checkout-index`); `filter.<x>.required=true` no debe dejar el
+    /// checkpoint en `None`, y el contenido se captura y restaura sin filtrar.
+    #[test]
+    #[cfg(unix)]
+    fn checkpoint_and_restore_neutralize_repo_filters() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TestGitDir::new("fix102_filters");
+        std::fs::write(repo.0.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let git_dir = repo.0.join(".git");
+        let write_script = |name: &str, body: &str| {
+            let script = git_dir.join(name);
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+        let clean_canary = git_dir.join("canary_clean");
+        let smudge_canary = git_dir.join("canary_smudge");
+        let process_canary = git_dir.join("canary_process");
+        let include_canary = git_dir.join("canary_include");
+        let clean = write_script(
+            "clean.sh",
+            &format!("touch '{}'\ncat", clean_canary.display()),
+        );
+        let smudge = write_script(
+            "smudge.sh",
+            &format!("touch '{}'\ncat", smudge_canary.display()),
+        );
+        let process = write_script(
+            "process.sh",
+            &format!("touch '{}'\nexit 1", process_canary.display()),
+        );
+        let included = write_script(
+            "included.sh",
+            &format!("touch '{}'\ncat", include_canary.display()),
+        );
+
+        // Driver normal con `required=true`.
+        repo.git(&["config", "filter.evil.clean", clean.to_str().unwrap()]);
+        repo.git(&["config", "filter.evil.smudge", smudge.to_str().unwrap()]);
+        repo.git(&["config", "filter.evil.required", "true"]);
+        // Driver con puntos en el nombre y protocolo `process`.
+        repo.git(&[
+            "config",
+            "filter.my.dotted.process",
+            process.to_str().unwrap(),
+        ]);
+        // Driver definido solo en un fichero incluido.
+        std::fs::write(
+            git_dir.join("extra.cfg"),
+            format!("[filter \"inc\"]\n\tclean = {}\n", included.display()),
+        )
+        .unwrap();
+        repo.git(&["config", "include.path", "extra.cfg"]);
+        std::fs::write(
+            repo.0.join(".gitattributes"),
+            "*.txt filter=evil\n*.dat filter=my.dotted\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(git_dir.join("info")).unwrap();
+        std::fs::write(git_dir.join("info/attributes"), "*.inc filter=inc\n").unwrap();
+
+        std::fs::write(repo.0.join("a.txt"), "a-before-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("b.dat"), "b-before-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("c.inc"), "c-before-checkpoint\n").unwrap();
+        let captured = capture_git_tree_checkpoint(&repo.0);
+        assert!(
+            !clean_canary.exists(),
+            "filter.evil.clean must not run during checkpoint"
+        );
+        assert!(
+            !process_canary.exists(),
+            "filter.my.dotted.process must not run during checkpoint"
+        );
+        assert!(
+            !include_canary.exists(),
+            "filter.inc.clean (from include.path) must not run during checkpoint"
+        );
+        let (_head, tree_sha) =
+            captured.expect("checkpoint must succeed even with filter.evil.required=true");
+
+        std::fs::write(repo.0.join("a.txt"), "a-after-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("b.dat"), "b-after-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("c.inc"), "c-after-checkpoint\n").unwrap();
+        restore_git_tree_checkpoint(&repo.0, &tree_sha).expect("restore must succeed");
+        assert!(
+            !smudge_canary.exists(),
+            "filter.evil.smudge must not run during restore"
+        );
+        assert!(
+            !process_canary.exists(),
+            "filter.my.dotted.process must not run during restore"
+        );
+        for (file, expected) in [
+            ("a.txt", "a-before-checkpoint\n"),
+            ("b.dat", "b-before-checkpoint\n"),
+            ("c.inc", "c-before-checkpoint\n"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(repo.0.join(file)).unwrap(),
+                expected,
+                "{file} must be restored byte-for-byte"
+            );
+        }
+    }
+
     #[cfg(unix)]
     fn write_fake_git(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
