@@ -44,6 +44,9 @@ use crate::subagent::{
 use crate::time_debug::TimeDebugState;
 use crate::tui_input::WorkspaceFileIndex;
 use crate::vault::session_display_label;
+use crate::workspace_view::{
+    StatusResult, WS_FRESH_WAIT_MS, WorkspaceWatch, serialize_live_status,
+};
 
 pub const DEFAULT_WEB_BIND: &str = "127.0.0.1:8787";
 pub const MIN_EXPLICIT_API_KEY_LEN: usize = 16;
@@ -690,6 +693,8 @@ struct WebHub {
     /// caliente vía `with_session_storage`; `Mutex` porque el `WebDriver`
     /// se construye antes del vault).
     graph_snapshot_store: Mutex<Option<SharedPackStore>>,
+    /// Watcher de solo lectura de cambios del workspace (`onyx.web.workspace.v1`).
+    workspace_watch: Arc<WorkspaceWatch>,
 }
 
 /// `SDD-12` Fase 2: proyección cacheada del Glass-Box. `live` es la última
@@ -761,6 +766,9 @@ impl WebHub {
         workspace_root: Option<PathBuf>,
         policy: Option<WorkspacePolicy>,
     ) -> Result<Arc<Self>, String> {
+        let quit = Arc::new(AtomicBool::new(false));
+        let workspace_watch =
+            WorkspaceWatch::spawn_live(workspace_root.clone(), policy.clone(), Arc::clone(&quit))?;
         Ok(Arc::new(Self {
             api_key: config.api_key.clone(),
             sessions: Mutex::new(Vec::new()),
@@ -788,7 +796,7 @@ impl WebHub {
             }),
             state_cv: Condvar::new(),
             input_cv: Condvar::new(),
-            quit: Arc::new(AtomicBool::new(false)),
+            quit,
             sse_clients: AtomicUsize::new(0),
             time_debug: Mutex::new(None),
             time_scrub_dirty: AtomicBool::new(false),
@@ -802,6 +810,7 @@ impl WebHub {
             graph_cv: Condvar::new(),
             session_tick: Arc::new(AtomicU64::new(0)),
             graph_snapshot_store: Mutex::new(None),
+            workspace_watch,
         }))
     }
 
@@ -1487,6 +1496,8 @@ impl WebDriver {
                     hub.quit.store(true, Ordering::Release);
                     hub.state_cv.notify_all();
                     hub.input_cv.notify_all();
+                    hub.graph_cv.notify_all();
+                    hub.workspace_watch.notify_shutdown();
                 }
             })
             .expect("failed to spawn serve shutdown watcher")
@@ -1501,6 +1512,7 @@ impl Drop for WebDriver {
         // `SDD-12` Fase 2: despierta los hilos SSE del Glass-Box para que
         // vean `quit` y cierren sin esperar al keepalive.
         self.hub.graph_cv.notify_all();
+        self.hub.workspace_watch.notify_shutdown();
     }
 }
 
@@ -2551,40 +2563,18 @@ fn dispatch_http_request<W: Write>(
             None => false,
         };
         let cookie_auth = extract_session_cookie(req).is_some();
-        if let Some(site) = req.headers.get("sec-fetch-site") {
-            let s = site.trim().to_ascii_lowercase();
-            // Cross-site / same-site POST: solo se permite con Bearer VÁLIDO cuyo
-            // `Origin` sea el `--cors-origin` configurado (`cors_header` solo lleva
-            // valor cuando el Origin de la petición lo empareja) o Fetch Metadata
-            // same-origin/none.
-            let allowed = matches!(s.as_str(), "same-origin" | "none")
-                || (bearer_valid && cors_header.is_some());
-            if !allowed {
-                write_json_error(
-                    out,
-                    403,
-                    "Forbidden",
-                    "cross-site POST blocked by Sec-Fetch-Site policy",
-                    &base_extra,
-                )?;
-                return Ok(None);
-            }
+        if !enforce_fetch_metadata_and_origin(
+            req,
+            hub,
+            bearer_valid,
+            cookie_auth,
+            cors_header.as_ref(),
+            &base_extra,
+            out,
+        )? {
+            return Ok(None);
         }
         if cookie_auth {
-            if let Some(origin) = req.headers.get("origin") {
-                // FIX-94: sin Fetch Metadata, la guarda mira `Origin`: debe ser el
-                // propio host o el `--cors-origin` configurado.
-                if !origin_matches_own_host(origin, req, hub.secure_mode) && cors_header.is_none() {
-                    write_json_error(
-                        out,
-                        403,
-                        "Forbidden",
-                        "POST blocked: foreign Origin",
-                        &base_extra,
-                    )?;
-                    return Ok(None);
-                }
-            }
             // FIX-42: un POST autenticado por cookie exige
             // `Content-Type: application/json` (un formulario HTML cross-site
             // `enctype="text/plain"` sin Fetch Metadata no puede ejecutar
@@ -2741,7 +2731,58 @@ fn dispatch_http_request<W: Write>(
         }
     }
 
+    // D-6: Fetch Metadata + Origin guard únicamente en `GET /api/v1/workspace/*`
+    // (tras validar autenticación; los GET existentes como `/api/v1/state` no cambian).
+    if req.method == "GET" && req.path.starts_with("/api/v1/workspace/") {
+        let bearer_valid = extract_bearer_token(req).is_some();
+        let cookie_auth = !bearer_valid && extract_session_cookie(req).is_some();
+        if !enforce_fetch_metadata_and_origin(
+            req,
+            hub,
+            bearer_valid,
+            cookie_auth,
+            cors_header.as_ref(),
+            &base_extra,
+            out,
+        )? {
+            return Ok(None);
+        }
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/v1/workspace/status") => {
+            let want_fresh = parse_query_param(&req.query, "fresh").as_deref() == Some("1");
+            let wait = Duration::from_millis(WS_FRESH_WAIT_MS);
+            let snap = if want_fresh {
+                hub.workspace_watch.fresh(wait)
+            } else {
+                hub.workspace_watch.initial_or_current(wait)
+            };
+            let body = match snap {
+                Some(s) => s.json.clone(),
+                None => {
+                    let reason = if hub.workspace_root.is_none() {
+                        "no_workspace"
+                    } else {
+                        "git_error"
+                    };
+                    serialize_live_status(
+                        hub.workspace_watch.boot(),
+                        0,
+                        &StatusResult::unavailable(reason),
+                    )
+                }
+            };
+            write_http_response(
+                out,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                &base_extra,
+            )?;
+            Ok(None)
+        }
         ("GET", "/api/v1/state") => {
             let body = hub
                 .state
@@ -3835,6 +3876,51 @@ fn percent_decode(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Guardas Fetch Metadata (`Sec-Fetch-Site`) + `Origin` (`FIX-37/94`, `D-6`)
+/// compartidas entre los `POST` mutantes y los `GET /api/v1/workspace/*`.
+/// Devuelve `Ok(true)` si la petición pasa, `Ok(false)` si ya respondió 403.
+fn enforce_fetch_metadata_and_origin<W: Write>(
+    req: &HttpRequest,
+    hub: &WebHub,
+    bearer_valid: bool,
+    cookie_auth: bool,
+    cors_header: Option<&String>,
+    base_extra: &[(&str, String)],
+    out: &mut W,
+) -> io::Result<bool> {
+    let method = req.method.as_str();
+    if let Some(site) = req.headers.get("sec-fetch-site") {
+        let s = site.trim().to_ascii_lowercase();
+        let allowed =
+            matches!(s.as_str(), "same-origin" | "none") || (bearer_valid && cors_header.is_some());
+        if !allowed {
+            write_json_error(
+                out,
+                403,
+                "Forbidden",
+                &format!("cross-site {method} blocked by Sec-Fetch-Site policy"),
+                base_extra,
+            )?;
+            return Ok(false);
+        }
+    }
+    if cookie_auth {
+        if let Some(origin) = req.headers.get("origin") {
+            if !origin_matches_own_host(origin, req, hub.secure_mode) && cors_header.is_none() {
+                write_json_error(
+                    out,
+                    403,
+                    "Forbidden",
+                    &format!("{method} blocked: foreign Origin"),
+                    base_extra,
+                )?;
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn write_json_error<W: Write>(
