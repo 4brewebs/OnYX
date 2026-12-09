@@ -18,7 +18,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -1082,6 +1082,333 @@ fn hash_opt_i128(h: &mut blake3::Hasher, v: Option<i128>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsCause {
+    Initial,
+    Tool,
+    Tick,
+    Rewind,
+    Fresh,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveSnapshot {
+    pub boot: String,
+    pub rev: u64,
+    pub result: StatusResult,
+    pub json: String,
+}
+
+#[derive(Serialize)]
+struct LiveStatusResponse<'a> {
+    schema: &'static str,
+    boot: &'a str,
+    rev: u64,
+    view: LiveViewTag,
+    view_id: String,
+    available: bool,
+    reason: Option<&'static str>,
+    base: &'static str,
+    files: &'a [WsFile],
+    total: u64,
+    truncated: bool,
+    hidden: u64,
+    limits: WorkspaceLimits,
+}
+
+#[derive(Serialize)]
+struct LiveViewTag {
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct WorkspaceLimits {
+    max_files: usize,
+    max_diff_bytes: usize,
+    max_diff_lines: usize,
+    max_line_chars: usize,
+}
+
+pub fn serialize_live_status(boot: &str, rev: u64, result: &StatusResult) -> String {
+    let payload = LiveStatusResponse {
+        schema: "onyx.web.workspace.v1",
+        boot,
+        rev,
+        view: LiveViewTag { kind: "live" },
+        view_id: format!("live:{boot}:{rev}"),
+        available: result.available,
+        reason: result.reason,
+        base: result.base,
+        files: &result.files,
+        total: result.total,
+        truncated: result.truncated,
+        hidden: result.hidden,
+        limits: WorkspaceLimits {
+            max_files: MAX_WS_FILES,
+            max_diff_bytes: MAX_WS_DIFF_BYTES,
+            max_diff_lines: MAX_WS_DIFF_LINES,
+            max_line_chars: MAX_WS_LINE_CHARS,
+        },
+    };
+    serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1")
+}
+
+fn generate_boot_id() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    crate::web::fill_os_random(&mut bytes)?;
+    let mut hex = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+struct WatchState {
+    pending: bool,
+    pending_cause: Option<WsCause>,
+    pending_tick: u64,
+    request_seq: u64,
+    completed_seq: u64,
+    rev: u64,
+    snapshot: Option<Arc<LiveSnapshot>>,
+    last_computed_at: Option<Instant>,
+}
+
+/// Watcher de workspace en hilo dedicado (`onyx-ws-watch`).
+pub struct WorkspaceWatch {
+    boot: String,
+    state: Arc<Mutex<WatchState>>,
+    cv: Arc<Condvar>,
+    git_lock: Arc<Mutex<()>>,
+    quit: Arc<AtomicBool>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl WorkspaceWatch {
+    pub fn spawn_live(
+        workspace_root: Option<PathBuf>,
+        policy: Option<WorkspacePolicy>,
+        quit: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, String> {
+        let boot = generate_boot_id()?;
+        let compute: Box<dyn Fn(&WsView) -> StatusResult + Send> = Box::new(move |view| {
+            let Some(ref root) = workspace_root else {
+                return StatusResult::unavailable("no_workspace");
+            };
+            let runner = GitRunner::new(root.clone());
+            compute_status(&runner, policy.as_ref(), view)
+        });
+        Self::spawn_with(boot, quit, compute, Box::new(Instant::now))
+    }
+
+    pub fn spawn_with(
+        boot: String,
+        quit: Arc<AtomicBool>,
+        compute: Box<dyn Fn(&WsView) -> StatusResult + Send>,
+        clock: Box<dyn Fn() -> Instant + Send>,
+    ) -> Result<Arc<Self>, String> {
+        let state = Arc::new(Mutex::new(WatchState {
+            pending: false,
+            pending_cause: None,
+            pending_tick: 0,
+            request_seq: 0,
+            completed_seq: 0,
+            rev: 0,
+            snapshot: None,
+            last_computed_at: None,
+        }));
+        let cv = Arc::new(Condvar::new());
+        let git_lock = Arc::new(Mutex::new(()));
+
+        let w_boot = boot.clone();
+        let w_state = Arc::clone(&state);
+        let w_cv = Arc::clone(&cv);
+        let w_git = Arc::clone(&git_lock);
+        let w_quit = Arc::clone(&quit);
+
+        let handle = thread::Builder::new()
+            .name("onyx-ws-watch".into())
+            .spawn(move || {
+                loop {
+                    let target_seq = {
+                        let mut guard = match w_state.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while !guard.pending && !w_quit.load(Ordering::Acquire) {
+                            guard = match w_cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if w_quit.load(Ordering::Acquire) {
+                            break;
+                        }
+                        guard.pending = false;
+                        let _cause = guard.pending_cause.take();
+                        guard.request_seq
+                    };
+
+                    // Un solo proceso git del panel a la vez.
+                    let result = {
+                        let _git_guard = match w_git.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        compute(&WsView::Live)
+                    };
+                    let now = clock();
+
+                    let mut guard = match w_state.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    let changed = match guard.snapshot.as_ref() {
+                        None => true,
+                        Some(prev) => prev.result.digest != result.digest,
+                    };
+                    if changed {
+                        guard.rev = guard.rev.saturating_add(1);
+                    }
+                    let rev = guard.rev;
+                    let json = serialize_live_status(&w_boot, rev, &result);
+                    guard.snapshot = Some(Arc::new(LiveSnapshot {
+                        boot: w_boot.clone(),
+                        rev,
+                        result,
+                        json,
+                    }));
+                    guard.last_computed_at = Some(now);
+                    if target_seq > guard.completed_seq {
+                        guard.completed_seq = target_seq;
+                    }
+                    w_cv.notify_all();
+                }
+            })
+            .map_err(|e| format!("failed to spawn onyx-ws-watch thread: {e}"))?;
+
+        Ok(Arc::new(Self {
+            boot,
+            state,
+            cv,
+            git_lock,
+            quit,
+            worker: Mutex::new(Some(handle)),
+        }))
+    }
+
+    pub fn boot(&self) -> &str {
+        &self.boot
+    }
+
+    pub fn git_lock(&self) -> &Arc<Mutex<()>> {
+        &self.git_lock
+    }
+
+    /// Nunca bloquea en I/O: solo adquiere el mutex de estado, marca pendiente y notifica.
+    pub fn trigger(&self, cause: WsCause, session_tick: u64) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.pending = true;
+        guard.pending_cause = Some(cause);
+        guard.pending_tick = session_tick;
+        guard.request_seq = guard.request_seq.saturating_add(1);
+        self.cv.notify_all();
+    }
+
+    pub fn current(&self) -> Option<Arc<LiveSnapshot>> {
+        let guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.snapshot.clone()
+    }
+
+    /// Devuelve el último resultado cacheado si existe; si aún no se ha calculado ninguno,
+    /// dispara `WsCause::Initial` y espera hasta `wait`.
+    pub fn initial_or_current(&self, wait: Duration) -> Option<Arc<LiveSnapshot>> {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(ref snap) = guard.snapshot {
+            return Some(Arc::clone(snap));
+        }
+        if !guard.pending {
+            guard.pending = true;
+            guard.pending_cause = Some(WsCause::Initial);
+            guard.request_seq = guard.request_seq.saturating_add(1);
+            self.cv.notify_all();
+        }
+        let target_seq = guard.request_seq.max(1);
+        let deadline = Instant::now() + wait;
+        while guard.snapshot.is_none()
+            && guard.completed_seq < target_seq
+            && !self.quit.load(Ordering::Acquire)
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, timeout_res) = match self.cv.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+        guard.snapshot.clone()
+    }
+
+    /// Dispara un recálculo `WsCause::Fresh` y espera hasta `wait`; en timeout devuelve
+    /// el último resultado cacheado sin cambios.
+    pub fn fresh(&self, wait: Duration) -> Option<Arc<LiveSnapshot>> {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.pending = true;
+        guard.pending_cause = Some(WsCause::Fresh);
+        guard.request_seq = guard.request_seq.saturating_add(1);
+        let target_seq = guard.request_seq;
+        self.cv.notify_all();
+
+        let deadline = Instant::now() + wait;
+        while guard.completed_seq < target_seq && !self.quit.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, timeout_res) = match self.cv.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+        guard.snapshot.clone()
+    }
+
+    pub fn notify_shutdown(&self) {
+        self.cv.notify_all();
+    }
+
+    pub fn join(&self) {
+        if let Ok(mut slot) = self.worker.lock() {
+            if let Some(handle) = slot.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1565,5 +1892,157 @@ mod tests {
         let classified = classify_untracked(tmp.path(), "pipe_in".to_string());
         assert!(classified.is_some());
         assert_eq!(classified.unwrap().kind, WsKind::Binary);
+    }
+
+    fn fake_result(hidden: u64, head_oid: &str) -> StatusResult {
+        let mut res = StatusResult {
+            available: true,
+            reason: None,
+            base: "HEAD",
+            head_oid: Some(head_oid.to_string()),
+            files: Vec::new(),
+            total: 0,
+            truncated: false,
+            hidden,
+            digest: [0u8; 32],
+        };
+        res.digest = compute_digest(&res);
+        res
+    }
+
+    #[test]
+    fn unchanged_digest_does_not_bump_rev() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let watch = WorkspaceWatch::spawn_with(
+            "0123456789abcdef".to_string(),
+            Arc::clone(&quit),
+            Box::new(move |_| {
+                calls_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(0, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        let first = watch.fresh(Duration::from_secs(2)).expect("first snapshot");
+        let second = watch
+            .fresh(Duration::from_secs(2))
+            .expect("second snapshot");
+        assert_eq!(first.rev, 1);
+        assert_eq!(second.rev, 1);
+        assert_eq!(first.boot, "0123456789abcdef");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn changed_digest_bumps_rev() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let step = Arc::new(AtomicU64::new(0));
+        let step_cl = Arc::clone(&step);
+        let watch = WorkspaceWatch::spawn_with(
+            "fedcba9876543210".to_string(),
+            Arc::clone(&quit),
+            Box::new(move |_| {
+                let n = step_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(n, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        let first = watch.fresh(Duration::from_secs(2)).unwrap();
+        let second = watch.fresh(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.rev, 1);
+        assert_eq!(second.rev, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&second.json).unwrap();
+        assert_eq!(parsed["schema"], "onyx.web.workspace.v1");
+        assert_eq!(parsed["view_id"], "live:fedcba9876543210:2");
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn fresh_waits_for_result_and_times_out_with_cached() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_cl = Arc::clone(&gate);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+
+        let watch = WorkspaceWatch::spawn_with(
+            "1111222233334444".to_string(),
+            Arc::clone(&quit),
+            Box::new(move |_| {
+                let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    let (lock, cv) = &*gate_cl;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                }
+                fake_result(n, "bbbbbbbbbbbbbbbb")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        let cached = watch.fresh(Duration::from_secs(2)).unwrap();
+        assert_eq!(cached.rev, 1);
+
+        // El segundo cálculo queda bloqueado en `gate`: fresh debe vencer y devolver el cacheado.
+        let start = Instant::now();
+        let timed_out = watch.fresh(Duration::from_millis(120)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(timed_out.rev, 1);
+
+        // Liberar el gate y verificar que el nuevo resultado sí se publica.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if watch.current().is_some_and(|s| s.rev == 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(watch.current().unwrap().rev, 2);
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn watch_thread_exits_on_quit() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let watch = WorkspaceWatch::spawn_with(
+            "abcdef0123456789".to_string(),
+            Arc::clone(&quit),
+            Box::new(|_| fake_result(0, "cccccccccccccccc")),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "onyx-ws-watch must join within 1 s, took {:?}",
+            start.elapsed()
+        );
     }
 }

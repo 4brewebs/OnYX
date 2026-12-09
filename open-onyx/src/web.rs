@@ -363,7 +363,7 @@ pub fn generate_ephemeral_api_key() -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     #[link(name = "bcrypt")]
     unsafe extern "system" {
@@ -390,7 +390,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     let mut f = std::fs::File::open("/dev/urandom")
         .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
     f.read_exact(buf)
