@@ -37,7 +37,11 @@ jobs:
             echo "no apparmor userns restriction on this runner, skipping"
           fi
       - run: cargo test --workspace --locked
+        env:
+          ONYX_REQUIRE_CHROME: "1"
       - run: cargo test --workspace --release --locked
+        env:
+          ONYX_REQUIRE_CHROME: "1"
       - run: cargo clippy -p onyx-scent --features cli --all-targets --locked -- -D warnings
       - run: cargo test -p onyx-scent --features cli --locked
       - name: Comprobar documentación
