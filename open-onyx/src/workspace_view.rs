@@ -1774,7 +1774,7 @@ mod tests {
         fs::write(tmp.path().join("snapshots/snap.bin"), "ignored\n").unwrap();
         fs::write(tmp.path().join("private.txt"), "denied\n").unwrap();
 
-        let mut policy = WorkspacePolicy::new(tmp.path().to_path_buf()).unwrap();
+        let mut policy = WorkspacePolicy::new(tmp.path()).unwrap();
         policy.permissions.deny.push("fs_read(private.txt)".into());
 
         let runner = GitRunner::new(tmp.path().to_path_buf());
