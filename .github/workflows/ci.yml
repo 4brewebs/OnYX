@@ -29,7 +29,13 @@ jobs:
       # Los runners Ubuntu >= 24.04 bloquean por AppArmor los namespaces de usuario
       # sin privilegios; los tests de vps_audit los necesitan (unshare --user).
       - name: Permitir namespaces de usuario sin privilegios
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            echo "apparmor userns restriction found, disabling it"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "no apparmor userns restriction on this runner, skipping"
+          fi
       - run: cargo test --workspace --locked
       - run: cargo test --workspace --release --locked
       - run: cargo clippy -p onyx-scent --features cli --all-targets --locked -- -D warnings
