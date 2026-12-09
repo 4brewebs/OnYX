@@ -378,6 +378,74 @@ fn run_git_with_input(
     }
 }
 
+/// Argumentos `-c` que neutralizan todos los drivers `filter.<x>` que git ve en `root`
+/// (FIX-102).
+///
+/// Los `filter.<x>.clean`/`smudge`/`process` son programas que git ejecuta por sí
+/// mismo en `git add` (clean, process) y `git checkout-index` (smudge, process) para
+/// cada ruta cuyo atributo `filter=<x>` venga de `.gitattributes` del árbol,
+/// `$GIT_DIR/info/attributes` o `core.attributesFile`. Los atributos del árbol no se
+/// pueden desactivar, así que se neutraliza el otro extremo: el driver. Se enumeran con
+/// `git config --includes -z --list` (lee `.git/config`, `config.worktree` y los
+/// ficheros de `include.path`/`includeIf`; no ejecuta programas; la config global y la
+/// del sistema ya están fuera por [`git_cmd`]) y, por cada `<x>`, se añade
+/// `-c filter.<x>.clean= -c filter.<x>.smudge= -c filter.<x>.process=
+/// -c filter.<x>.required=false`: un comando vacío desactiva el driver y
+/// `required=false` evita que git aborte (lo que dejaría sin checkpoint a cualquier
+/// repo que lo pida). La línea de comandos tiene la máxima precedencia en git.
+///
+/// Devuelve `None` (y el llamador no hace checkpoint/restore) si la config no se puede
+/// leer o si un nombre de driver no se puede pasar con seguridad por `-c` (contiene
+/// `=`, que git usaría como separador, o no es UTF-8).
+///
+/// Límite conocido: la config se lee una vez por checkpoint/restore; un proceso que
+/// reescriba `.git/config` entre esta lectura y el `git add` (TOCTOU) podría colar un
+/// driver nuevo.
+fn repo_filter_neutralizers(root: &Path) -> Option<Vec<String>> {
+    let out = run_git(
+        git_cmd(root).args(["config", "--includes", "-z", "--list"]),
+        CHECKPOINT_GIT_TIMEOUT_SHORT,
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for entry in out.stdout.split(|b| *b == 0) {
+        // Con `-z`, cada entrada es `clave\nvalor` (o solo `clave` si no tiene valor).
+        let key = entry.split(|b| *b == b'\n').next().unwrap_or_default();
+        // git imprime la sección y la variable en minúsculas; la subsección (el nombre
+        // del driver) conserva mayúsculas y puede contener puntos.
+        let Some(rest) = key.strip_prefix(b"filter.") else {
+            continue;
+        };
+        let Some(dot) = rest.iter().rposition(|b| *b == b'.') else {
+            continue; // `filter.<var>` sin subsección: no define ningún driver.
+        };
+        let name = std::str::from_utf8(&rest[..dot]).ok()?;
+        if name.contains('=') {
+            return None;
+        }
+        names.insert(name.to_string());
+    }
+    let mut args = Vec::with_capacity(names.len() * 8);
+    for name in names {
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.{setting}"));
+        }
+    }
+    Some(args)
+}
+
+/// [`git_cmd`] más los `-c` de [`repo_filter_neutralizers`]: el comando de todas las
+/// llamadas git de checkpoint y restore sobre el repositorio de `root`.
+fn checkpoint_git_cmd(root: &Path, filter_neutralizers: &[String]) -> Command {
+    let mut cmd = git_cmd(root);
+    cmd.args(filter_neutralizers);
+    cmd
+}
+
 /// Captura `(head_sha, tree_sha)` del árbol de trabajo actual sin mutar `HEAD`,
 /// el índice real de Git ni crear commits (`GIT_INDEX_FILE` temporal + `git add -A` + `git write-tree`).
 /// Funciona incluso antes del primer commit (`head_sha` vacío).
@@ -405,9 +473,10 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
     if !in_repo {
         return None;
     }
+    let filters = repo_filter_neutralizers(root)?;
 
     let head_sha = run_git(
-        git_cmd(root).args(["rev-parse", "--verify", "HEAD"]),
+        checkpoint_git_cmd(root, &filters).args(["rev-parse", "--verify", "HEAD"]),
         CHECKPOINT_GIT_TIMEOUT_SHORT,
     )
     .ok()
@@ -435,7 +504,7 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
         ":(exclude)*.tr",
     ];
     add_args.extend_from_slice(extra_excludes);
-    let mut add_cmd = git_cmd(root);
+    let mut add_cmd = checkpoint_git_cmd(root, &filters);
     add_cmd.args(&add_args).env("GIT_INDEX_FILE", &temp_index);
     let add_ok = run_git(&mut add_cmd, CHECKPOINT_GIT_TIMEOUT)
         .map(|o| o.status.success())
@@ -445,7 +514,7 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
         return None;
     }
 
-    let mut tree_cmd = git_cmd(root);
+    let mut tree_cmd = checkpoint_git_cmd(root, &filters);
     tree_cmd
         .args(["write-tree"])
         .env("GIT_INDEX_FILE", &temp_index);
@@ -511,6 +580,16 @@ impl Drop for TempFileGuard {
 /// usando un `GIT_INDEX_FILE` temporal, sin mutar `HEAD`, sin tocar `.git/index` y sin
 /// alterar ninguna ruta fuera del prefijo del workspace (`FIX-101`).
 pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), String> {
+    let filters = repo_filter_neutralizers(root)
+        .ok_or_else(|| "failed to read git config to neutralize repository filters".to_string())?;
+    restore_git_tree_checkpoint_with(root, tree_sha, &filters)
+}
+
+fn restore_git_tree_checkpoint_with(
+    root: &Path,
+    tree_sha: &str,
+    filters: &[String],
+) -> Result<(), String> {
     static RESTORE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let nanos = std::time::SystemTime::now()
@@ -525,7 +604,7 @@ pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), St
 
     // 1. Carga `tree_sha` exclusivamente en el índice temporal (valida `tree_sha`,
     //    soporta HEAD nonato y árbol vacío, y nunca abre `.git/index`).
-    let mut read_cmd = git_cmd(root);
+    let mut read_cmd = checkpoint_git_cmd(root, filters);
     read_cmd
         .args(["read-tree", tree_sha])
         .env("GIT_INDEX_FILE", &temp_index.0);
@@ -537,7 +616,7 @@ pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), St
 
     // 2. Enumera solo las entradas bajo el prefijo de `root` (`-- .`), separadas por NUL.
     //    Aunque `tree_sha` contuviera rutas fuera del workspace, nunca se materializan.
-    let mut list_cmd = git_cmd(root);
+    let mut list_cmd = checkpoint_git_cmd(root, filters);
     list_cmd
         .args(["ls-files", "-z", "--", "."])
         .env("GIT_INDEX_FILE", &temp_index.0);
@@ -551,7 +630,7 @@ pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), St
     }
 
     // 3. Materializa solo las rutas del prefijo sobre el árbol de trabajo sin tocar `.git/index`.
-    let mut checkout_cmd = git_cmd(root);
+    let mut checkout_cmd = checkpoint_git_cmd(root, filters);
     checkout_cmd
         .args(["checkout-index", "-f", "-z", "--stdin"])
         .env("GIT_INDEX_FILE", &temp_index.0);
@@ -580,7 +659,9 @@ pub fn restore_git_tree_checkpoint_for_targets(
     tree_sha: &str,
     candidate_created_targets: &[&str],
 ) -> Result<(), String> {
-    restore_git_tree_checkpoint(root, tree_sha)?;
+    let filters = repo_filter_neutralizers(root)
+        .ok_or_else(|| "failed to read git config to neutralize repository filters".to_string())?;
+    restore_git_tree_checkpoint_with(root, tree_sha, &filters)?;
     for raw_target in candidate_created_targets {
         let norm = normalize_rel_path(raw_target);
         if norm.is_empty()
@@ -598,7 +679,14 @@ pub fn restore_git_tree_checkpoint_for_targets(
             continue;
         }
         let existed_in_tree = run_git(
-            git_cmd(root).args(["ls-tree", "-r", "--name-only", tree_sha, "--", &norm]),
+            checkpoint_git_cmd(root, &filters).args([
+                "ls-tree",
+                "-r",
+                "--name-only",
+                tree_sha,
+                "--",
+                &norm,
+            ]),
             CHECKPOINT_GIT_TIMEOUT_SHORT,
         )
         .ok()
