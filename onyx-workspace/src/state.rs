@@ -227,8 +227,10 @@ pub struct RecordedEffect {
 /// antes de mutar disco) y `WorkspaceLedgerSystem` (que sella el checkpoint en el grafo).
 pub type PendingCheckpoints = Arc<Mutex<HashMap<(u64, String, String), (String, String)>>>;
 
-/// Tiempo máximo para `git add -A` en el checkpoint (repositorios grandes).
-/// El resto de llamadas git del checkpoint/restore usan
+/// Tiempo máximo para los comandos git que recorren o escriben todo el árbol:
+/// `git add -A` en el checkpoint y `git checkout-index` en el restore
+/// (repositorios grandes; un `checkout-index` cortado a medias deja el restore
+/// parcial). El resto de llamadas git del checkpoint/restore usan
 /// [`CHECKPOINT_GIT_TIMEOUT_SHORT`].
 pub(crate) const CHECKPOINT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -722,7 +724,7 @@ fn restore_git_tree_checkpoint_with(
     checkout_cmd
         .args(["checkout-index", "-f", "-z", "--stdin"])
         .env("GIT_INDEX_FILE", &temp_index.0);
-    let out = run_git_with_input(&mut checkout_cmd, timeouts.short, Some(&list_out.stdout))
+    let out = run_git_with_input(&mut checkout_cmd, timeouts.long, Some(&list_out.stdout))
         .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
