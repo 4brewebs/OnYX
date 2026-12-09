@@ -12,6 +12,7 @@ use onyx_soul_agents::{
 };
 use serde_json::Value as JsonValue;
 
+use crate::sandbox::{ProcessJob, ProcessLimits, configure_process_isolation};
 use crate::worktree::SubagentProposal;
 
 /// Modo operativo del agente sobre el repositorio.
@@ -234,6 +235,20 @@ pub(crate) const CHECKPOINT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tiempo máximo para el resto de llamadas git del checkpoint/restore.
 pub(crate) const CHECKPOINT_GIT_TIMEOUT_SHORT: Duration = Duration::from_secs(5);
 
+/// Plazos de una operación de checkpoint/restore: `long` para los comandos que
+/// recorren o escriben todo el árbol, `short` para el resto. Solo los tests
+/// usan valores distintos de [`CHECKPOINT_GIT_TIMEOUTS`].
+#[derive(Debug, Clone, Copy)]
+struct CheckpointGitTimeouts {
+    long: Duration,
+    short: Duration,
+}
+
+const CHECKPOINT_GIT_TIMEOUTS: CheckpointGitTimeouts = CheckpointGitTimeouts {
+    long: CHECKPOINT_GIT_TIMEOUT,
+    short: CHECKPOINT_GIT_TIMEOUT_SHORT,
+};
+
 /// Construye un comando `git` endurecido para checkpoint y restore (FIX-102).
 ///
 /// Un repositorio hostil puede fijar en su `.git/config` programas que git
@@ -256,6 +271,12 @@ pub(crate) fn git_cmd(root: &Path) -> Command {
     if let Ok(home) = std::env::var("HOME") {
         cmd.env("HOME", home);
     }
+    #[cfg(test)]
+    tests::TEST_GIT_PATH.with(|p| {
+        if let Some(path) = p.borrow().as_ref() {
+            cmd.env("PATH", path);
+        }
+    });
     if cfg!(windows) {
         if let Ok(system_root) = std::env::var("SystemRoot") {
             cmd.env("SystemRoot", system_root);
@@ -290,13 +311,23 @@ pub(crate) fn git_cmd(root: &Path) -> Command {
     cmd
 }
 
+/// Margen mínimo para recoger stdout/stderr una vez que git ha terminado.
+const GIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
 /// Ejecuta un comando git endurecido con un límite de tiempo, sin crates.
 ///
 /// Genera el proceso con salida y error por tubería (hilos lectores para no
-/// bloquearse si las tuberías se llenan) y sondea `try_wait` cada 10 ms; al
-/// cumplirse el plazo mata el proceso y devuelve un error `TimedOut` en vez
-/// de colgarse. La entrada estándar es la que el llamador haya fijado en
-/// `cmd` (nula por defecto en [`git_cmd`]).
+/// bloquearse si las tuberías se llenan) en su propio grupo de procesos / Job
+/// Object ([`ProcessJob`], el mismo mecanismo que `shell_exec`), y sondea
+/// `try_wait` cada 10 ms. Al cumplirse el plazo mata el árbol entero (grupo en
+/// Unix, Job Object o `taskkill /T` en Windows) y devuelve un error `TimedOut`
+/// en vez de colgarse. Cuando git termina, también se mata lo que quede vivo en
+/// su grupo (p. ej. un proceso lanzado en segundo plano que heredó las
+/// tuberías), y la recogida de la salida tiene plazo: si un descendiente que
+/// escapó del grupo (`setsid`) mantiene abierta una tubería más allá del plazo
+/// (o de [`GIT_PIPE_DRAIN_GRACE`] si ya se agotó), devuelve `TimedOut`. La
+/// entrada estándar es la que el llamador haya fijado en `cmd` (nula por
+/// defecto en [`git_cmd`]).
 fn run_git(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
     run_git_with_input(cmd, timeout, None)
 }
@@ -313,69 +344,109 @@ fn run_git_with_input(
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    configure_process_isolation(cmd, true);
     let mut child = cmd.spawn()?;
-    let mut stdout = child.stdout.take().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::Other, "git stdout was not piped")
-    })?;
-    let mut stderr = child.stderr.take().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::Other, "git stderr was not piped")
-    })?;
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        buf
-    });
-    let writer_thread = match (input, child.stdin.take()) {
-        (Some(bytes), Some(mut stdin)) => {
-            let bytes = bytes.to_vec();
-            Some(std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            }))
-        }
-        _ => None,
-    };
+    let mut job = ProcessJob::assign_with_cgroup(&child, ProcessLimits::default(), None);
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
+    // El escritor nunca se espera: si git (o un descendiente huido) no lee la
+    // entrada, `write_all` falla con EPIPE al morir el proceso o el hilo queda
+    // desacoplado; en ningún caso bloquea al llamador.
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
     let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait()? {
-            Some(status) => {
-                let stdout = stdout_thread.join().unwrap_or_default();
-                let stderr = stderr_thread.join().unwrap_or_default();
-                if let Some(writer) = writer_thread {
-                    let _ = writer.join();
-                }
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // No se hace `join` de los hilos lectores/escritor aquí:
-                    // un hijo del proceso muerto (p. ej. el `sleep` de un
-                    // `git` falso) puede mantener la tubería abierta y el
-                    // `join` bloquearía hasta que terminase. Al soltar los
-                    // `JoinHandle` los hilos quedan desacoplados y terminan
-                    // solos cuando la tubería se cierre.
-                    drop(stdout_thread);
-                    drop(stderr_thread);
-                    drop(writer_thread);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "git command timed out",
-                    ));
-                }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            Ok(None) => {
+                kill_git_tree(&mut child, job.as_mut());
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "git command timed out",
+                ));
+            }
+            Err(e) => {
+                kill_git_tree(&mut child, job.as_mut());
+                return Err(e);
+            }
+        }
+    };
+    // git ya terminó: nada de lo que lanzó debe sobrevivirle (ni retener las
+    // tuberías). `terminate` es idempotente y el `Drop` del job lo repetiría.
+    if let Some(job) = job.as_mut() {
+        job.terminate();
+    }
+    let drain_deadline = Instant::now()
+        + deadline
+            .saturating_duration_since(Instant::now())
+            .max(GIT_PIPE_DRAIN_GRACE);
+    let stdout = recv_pipe_until(&stdout_rx, drain_deadline)?;
+    let stderr = recv_pipe_until(&stderr_rx, drain_deadline)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Lee una tubería completa en un hilo y entrega el resultado por canal, para
+/// que el llamador pueda esperar con plazo ([`recv_pipe_until`]).
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Espera el contenido de una tubería hasta `deadline`; `TimedOut` si algún
+/// descendiente sigue reteniéndola. Si el lector desaparece sin enviar
+/// (no debería: no hace `panic`), se trata como salida vacía.
+fn recv_pipe_until(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => Ok(buf),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "git output pipe still held open by a descendant after the deadline",
+        )),
+    }
+}
+
+/// Mata git y todo su árbol: el grupo de procesos (Unix) o el Job Object
+/// (Windows) de [`ProcessJob`]; si en Windows no se pudo crear el job, cae a
+/// `taskkill /F /T`, como `tools.rs` (`exec_bounded_raw_with_cgroup`).
+fn kill_git_tree(child: &mut std::process::Child, job: Option<&mut ProcessJob>) {
+    if let Some(job) = job {
+        job.terminate();
+    } else {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &child.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Argumentos `-c` que neutralizan todos los drivers `filter.<x>` que git ve en `root`
@@ -462,11 +533,19 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
     root: &Path,
     extra_excludes: &[&str],
 ) -> Option<(String, String)> {
+    capture_git_tree_checkpoint_with(root, extra_excludes, CHECKPOINT_GIT_TIMEOUTS)
+}
+
+fn capture_git_tree_checkpoint_with(
+    root: &Path,
+    extra_excludes: &[&str],
+    timeouts: CheckpointGitTimeouts,
+) -> Option<(String, String)> {
     static CKPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let in_repo = run_git(
         git_cmd(root).args(["rev-parse", "--is-inside-work-tree"]),
-        CHECKPOINT_GIT_TIMEOUT_SHORT,
+        timeouts.short,
     )
     .ok()
     .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
@@ -477,7 +556,7 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
 
     let head_sha = run_git(
         checkpoint_git_cmd(root, &filters).args(["rev-parse", "--verify", "HEAD"]),
-        CHECKPOINT_GIT_TIMEOUT_SHORT,
+        timeouts.short,
     )
     .ok()
     .filter(|o| o.status.success())
@@ -491,6 +570,10 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
     let seq = CKPT_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_index =
         std::env::temp_dir().join(format!("onyx_git_idx_{}_{nanos}_{seq}", std::process::id()));
+    // Borra el índice temporal y su `.lock` en cualquier salida: un `git add`
+    // muerto por timeout deja `<índice>.lock` (git no llega a soltarlo).
+    let _index_guard = TempFileGuard(temp_index.clone());
+    let _lock_guard = TempFileGuard(lock_path_for(&temp_index));
 
     let mut add_args: Vec<&str> = vec![
         "add",
@@ -506,11 +589,10 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
     add_args.extend_from_slice(extra_excludes);
     let mut add_cmd = checkpoint_git_cmd(root, &filters);
     add_cmd.args(&add_args).env("GIT_INDEX_FILE", &temp_index);
-    let add_ok = run_git(&mut add_cmd, CHECKPOINT_GIT_TIMEOUT)
+    let add_ok = run_git(&mut add_cmd, timeouts.long)
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !add_ok {
-        let _ = std::fs::remove_file(&temp_index);
         return None;
     }
 
@@ -518,10 +600,7 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
     tree_cmd
         .args(["write-tree"])
         .env("GIT_INDEX_FILE", &temp_index);
-    let tree_out = run_git(&mut tree_cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).ok();
-    let _ = std::fs::remove_file(&temp_index);
-
-    let tree_out = tree_out?;
+    let tree_out = run_git(&mut tree_cmd, timeouts.short).ok()?;
     if !tree_out.status.success() {
         return None;
     }
@@ -570,6 +649,13 @@ pub(crate) fn parse_inline_symbols(obs_text: &str) -> Vec<String> {
 
 struct TempFileGuard(std::path::PathBuf);
 
+/// Ruta del lock que git crea junto a un índice (`<índice>.lock`).
+fn lock_path_for(index: &Path) -> std::path::PathBuf {
+    let mut lock = index.as_os_str().to_os_string();
+    lock.push(".lock");
+    std::path::PathBuf::from(lock)
+}
+
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -582,13 +668,14 @@ impl Drop for TempFileGuard {
 pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), String> {
     let filters = repo_filter_neutralizers(root)
         .ok_or_else(|| "failed to read git config to neutralize repository filters".to_string())?;
-    restore_git_tree_checkpoint_with(root, tree_sha, &filters)
+    restore_git_tree_checkpoint_with(root, tree_sha, &filters, CHECKPOINT_GIT_TIMEOUTS)
 }
 
 fn restore_git_tree_checkpoint_with(
     root: &Path,
     tree_sha: &str,
     filters: &[String],
+    timeouts: CheckpointGitTimeouts,
 ) -> Result<(), String> {
     static RESTORE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -601,6 +688,7 @@ fn restore_git_tree_checkpoint_with(
         "onyx_git_restore_idx_{}_{nanos}_{seq}",
         std::process::id()
     )));
+    let _lock_guard = TempFileGuard(lock_path_for(&temp_index.0));
 
     // 1. Carga `tree_sha` exclusivamente en el índice temporal (valida `tree_sha`,
     //    soporta HEAD nonato y árbol vacío, y nunca abre `.git/index`).
@@ -608,7 +696,7 @@ fn restore_git_tree_checkpoint_with(
     read_cmd
         .args(["read-tree", tree_sha])
         .env("GIT_INDEX_FILE", &temp_index.0);
-    let read_out = run_git(&mut read_cmd, CHECKPOINT_GIT_TIMEOUT_SHORT)
+    let read_out = run_git(&mut read_cmd, timeouts.short)
         .map_err(|e| format!("failed to run git read-tree: {e}"))?;
     if !read_out.status.success() {
         return Err(format!("git read-tree {tree_sha} failed"));
@@ -620,7 +708,7 @@ fn restore_git_tree_checkpoint_with(
     list_cmd
         .args(["ls-files", "-z", "--", "."])
         .env("GIT_INDEX_FILE", &temp_index.0);
-    let list_out = run_git(&mut list_cmd, CHECKPOINT_GIT_TIMEOUT_SHORT)
+    let list_out = run_git(&mut list_cmd, timeouts.short)
         .map_err(|e| format!("failed to run git ls-files: {e}"))?;
     if !list_out.status.success() {
         return Err(format!("git ls-files failed for checkpoint {tree_sha}"));
@@ -634,12 +722,8 @@ fn restore_git_tree_checkpoint_with(
     checkout_cmd
         .args(["checkout-index", "-f", "-z", "--stdin"])
         .env("GIT_INDEX_FILE", &temp_index.0);
-    let out = run_git_with_input(
-        &mut checkout_cmd,
-        CHECKPOINT_GIT_TIMEOUT_SHORT,
-        Some(&list_out.stdout),
-    )
-    .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
+    let out = run_git_with_input(&mut checkout_cmd, timeouts.short, Some(&list_out.stdout))
+        .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -661,7 +745,7 @@ pub fn restore_git_tree_checkpoint_for_targets(
 ) -> Result<(), String> {
     let filters = repo_filter_neutralizers(root)
         .ok_or_else(|| "failed to read git config to neutralize repository filters".to_string())?;
-    restore_git_tree_checkpoint_with(root, tree_sha, &filters)?;
+    restore_git_tree_checkpoint_with(root, tree_sha, &filters, CHECKPOINT_GIT_TIMEOUTS)?;
     for raw_target in candidate_created_targets {
         let norm = normalize_rel_path(raw_target);
         if norm.is_empty()
@@ -1782,6 +1866,14 @@ mod tests {
         );
     }
 
+    thread_local! {
+        /// `PATH` que [`git_cmd`] usa en este hilo de test en lugar del heredado
+        /// (para sustituir `git` por un script en un checkpoint completo sin tocar
+        /// el entorno del proceso, compartido por todos los tests).
+        pub(super) static TEST_GIT_PATH: std::cell::RefCell<Option<std::ffi::OsString>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     struct TestGitDir(std::path::PathBuf);
 
     impl TestGitDir {
@@ -2236,5 +2328,127 @@ mod tests {
             "a 5 s call must fail in < 7 s, took {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102: un nieto en segundo plano que hereda las tuberías no debe hacer
+    /// esperar al llamador cuando git ya ha terminado (antes: `join` sin plazo).
+    #[test]
+    #[cfg(unix)]
+    fn run_git_kills_background_grandchild_holding_pipes() {
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_git_bg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dir = write_fake_git(&dir, "#!/bin/sh\nsleep 30 &\necho done\n");
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        let start = Instant::now();
+        let out = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).expect("fake git must succeed");
+        let elapsed = start.elapsed();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "a background grandchild must not delay run_git, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102: un descendiente que escapa del grupo (`setsid`) y retiene las
+    /// tuberías no puede alargar `run_git` más allá del plazo.
+    #[test]
+    #[cfg(unix)]
+    fn run_git_bounds_pipes_held_by_escaped_descendant() {
+        let has_setsid = std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("setsid").is_file()));
+        if !has_setsid {
+            eprintln!("skipping: no `setsid` on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_git_setsid_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dir = write_fake_git(&dir, "#!/bin/sh\nsetsid sleep 30 &\nexit 0\n");
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        let start = Instant::now();
+        let res = run_git(&mut cmd, Duration::from_secs(1));
+        let elapsed = start.elapsed();
+        assert_eq!(
+            res.map(|o| o.status).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "pipes held past the deadline must surface as a timeout"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "an escaped descendant must not extend run_git past its deadline, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102 (spec «Hanging git»): si `git add -A` se cuelga, el checkpoint falla
+    /// dentro del plazo, no devuelve `tree_sha` y no deja el `.lock` del índice
+    /// temporal.
+    #[test]
+    #[cfg(unix)]
+    fn capture_returns_none_and_cleans_lock_when_git_add_hangs() {
+        let repo = TestGitDir::new("fix102_hang");
+        std::fs::write(repo.0.join("a.txt"), "a\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let parent_path = std::env::var_os("PATH").unwrap_or_default();
+        let real_git = std::env::split_paths(&parent_path)
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file())
+            .expect("a real git must be on PATH");
+        let lock_record = repo.0.join(".git/lock_path");
+        let fake_dir = write_fake_git(
+            &repo.0.join(".git"),
+            &format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do\n\
+                 \x20 if [ \"$a\" = add ]; then\n\
+                 \x20   printf '%s' \"$GIT_INDEX_FILE.lock\" > '{}'\n\
+                 \x20   : > \"$GIT_INDEX_FILE.lock\"\n\
+                 \x20   exec sleep 30\n\
+                 \x20 fi\n\
+                 done\n\
+                 exec '{}' \"$@\"\n",
+                lock_record.display(),
+                real_git.display()
+            ),
+        );
+        TEST_GIT_PATH.with(|p| *p.borrow_mut() = Some(fake_git_path(&fake_dir).into()));
+        let timeouts = CheckpointGitTimeouts {
+            long: Duration::from_secs(1),
+            short: CHECKPOINT_GIT_TIMEOUT_SHORT,
+        };
+        let start = Instant::now();
+        let res = capture_git_tree_checkpoint_with(&repo.0, &[], timeouts);
+        let elapsed = start.elapsed();
+        TEST_GIT_PATH.with(|p| *p.borrow_mut() = None);
+
+        assert_eq!(res, None, "a hanging git add must record no tree_sha");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "a 1 s git add limit must fail in < 4 s, took {elapsed:?}"
+        );
+        let lock = std::fs::read_to_string(&lock_record).expect("fake git add must have run");
+        assert!(
+            !Path::new(&lock).exists(),
+            "the temp index lock {lock} must be removed after the timeout"
+        );
     }
 }
