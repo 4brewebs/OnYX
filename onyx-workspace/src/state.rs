@@ -1956,13 +1956,18 @@ mod tests {
         );
     }
 
-    /// FIX-102: un repositorio hostil no puede ejecutar programas a través de
-    /// su `.git/config` durante el checkpoint ni durante el restore. Los
-    /// canarios son scripts en `.git/` que crearían un archivo si git los
-    /// ejecutase; con `git_cmd` endurecido no deben existir tras
-    /// checkpoint + restore.
+    /// FIX-102: un repositorio hostil no puede ejecutar su `core.fsmonitor` durante el
+    /// checkpoint (`git add -A` lo invoca) ni durante el restore. El canario es un script
+    /// en `.git/` que crearía un archivo si git lo ejecutase.
+    ///
+    /// TODO(FIX-102): aquí había también un canario de `diff.external`, retirado porque
+    /// ningún comando de checkpoint/restore produce un diff (en `develop`, sin
+    /// endurecer, tampoco se ejecutaba) y su assert no podía fallar. `git_cmd` mantiene
+    /// `-c diff.external=` como defensa en profundidad; si checkpoint/restore llegan a
+    /// usar `git diff`, añadir `--no-ext-diff --no-textconv` y un canario que lo ejerza.
     #[test]
-    fn checkpoint_and_restore_ignore_repo_fsmonitor_and_external_diff() {
+    #[cfg(unix)]
+    fn checkpoint_and_restore_ignore_repo_fsmonitor() {
         use std::os::unix::fs::PermissionsExt;
         let repo = TestGitDir::new("fix102_canary");
         std::fs::write(repo.0.join("a.txt"), "a-orig\n").unwrap();
@@ -1982,11 +1987,8 @@ mod tests {
             script
         };
         let fs_canary = repo.0.join(".git/canary_fs");
-        let diff_canary = repo.0.join(".git/canary_diff");
         let fs_script = write_canary_script("canary_fs.sh", &fs_canary);
-        let diff_script = write_canary_script("canary_diff.sh", &diff_canary);
         repo.git(&["config", "core.fsmonitor", fs_script.to_str().unwrap()]);
-        repo.git(&["config", "diff.external", diff_script.to_str().unwrap()]);
 
         std::fs::write(repo.0.join("a.txt"), "a-before-checkpoint\n").unwrap();
         let (_head, tree_sha) =
@@ -2000,10 +2002,6 @@ mod tests {
         assert!(
             !fs_canary.exists(),
             "core.fsmonitor script must not run during checkpoint/restore"
-        );
-        assert!(
-            !diff_canary.exists(),
-            "diff.external script must not run during checkpoint/restore"
         );
     }
 
