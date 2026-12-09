@@ -1,8 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use onyx_soul_agents::{
     Attr, AttrRegistry, ConceptId, Ctx, Graph, GraphView, OnyxError, OnyxEvent, OnyxSystem,
@@ -224,6 +226,158 @@ pub struct RecordedEffect {
 /// antes de mutar disco) y `WorkspaceLedgerSystem` (que sella el checkpoint en el grafo).
 pub type PendingCheckpoints = Arc<Mutex<HashMap<(u64, String, String), (String, String)>>>;
 
+/// Tiempo máximo para `git add -A` en el checkpoint (repositorios grandes).
+/// El resto de llamadas git del checkpoint/restore usan
+/// [`CHECKPOINT_GIT_TIMEOUT_SHORT`].
+pub(crate) const CHECKPOINT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tiempo máximo para el resto de llamadas git del checkpoint/restore.
+pub(crate) const CHECKPOINT_GIT_TIMEOUT_SHORT: Duration = Duration::from_secs(5);
+
+/// Construye un comando `git` endurecido para checkpoint y restore (FIX-102).
+///
+/// Un repositorio hostil puede fijar en su `.git/config` programas que git
+/// ejecutaría por sí mismo (`core.fsmonitor`, `diff.external`, textconv,
+/// pagers, ...), así que ningún proceso git del checkpoint hereda la
+/// configuración del repositorio, del usuario ni del sistema:
+/// `env_clear()` y solo se copian `PATH` y `HOME` (en Windows también
+/// `SystemRoot` y `TEMP`), `GIT_CONFIG_NOSYSTEM=1`,
+/// `GIT_CONFIG_GLOBAL` apunta al dispositivo nulo, y se fijan por línea de
+/// comandos `-c core.fsmonitor=false -c core.untrackedCache=false
+/// -c diff.external= -c color.ui=false`. La entrada estándar es nula y el
+/// directorio de trabajo es `root`. Quien necesite un índice temporal añade
+/// `GIT_INDEX_FILE` después (tras el `env_clear` de aquí).
+pub(crate) fn git_cmd(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        cmd.env("HOME", home);
+    }
+    if cfg!(windows) {
+        if let Ok(system_root) = std::env::var("SystemRoot") {
+            cmd.env("SystemRoot", system_root);
+        }
+        if let Ok(temp) = std::env::var("TEMP") {
+            cmd.env("TEMP", temp);
+        }
+    }
+    cmd.env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "color.ui=false",
+    ]);
+    cmd.stdin(Stdio::null());
+    cmd.current_dir(root);
+    cmd
+}
+
+/// Ejecuta un comando git endurecido con un límite de tiempo, sin crates.
+///
+/// Genera el proceso con salida y error por tubería (hilos lectores para no
+/// bloquearse si las tuberías se llenan) y sondea `try_wait` cada 10 ms; al
+/// cumplirse el plazo mata el proceso y devuelve un error `TimedOut` en vez
+/// de colgarse. La entrada estándar es la que el llamador haya fijado en
+/// `cmd` (nula por defecto en [`git_cmd`]).
+fn run_git(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    run_git_with_input(cmd, timeout, None)
+}
+
+/// Como [`run_git`], pero escribe `input` en la entrada estándar del proceso
+/// (para `git checkout-index -f -z --stdin`).
+fn run_git_with_input(
+    cmd: &mut Command,
+    timeout: Duration,
+    input: Option<&[u8]>,
+) -> std::io::Result<Output> {
+    use std::io::Write;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "git stdout was not piped")
+    })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "git stderr was not piped")
+    })?;
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let writer_thread = match (input, child.stdin.take()) {
+        (Some(bytes), Some(mut stdin)) => {
+            let bytes = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            }))
+        }
+        _ => None,
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let stdout = stdout_thread.join().unwrap_or_default();
+                let stderr = stderr_thread.join().unwrap_or_default();
+                if let Some(writer) = writer_thread {
+                    let _ = writer.join();
+                }
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // No se hace `join` de los hilos lectores/escritor aquí:
+                    // un hijo del proceso muerto (p. ej. el `sleep` de un
+                    // `git` falso) puede mantener la tubería abierta y el
+                    // `join` bloquearía hasta que terminase. Al soltar los
+                    // `JoinHandle` los hilos quedan desacoplados y terminan
+                    // solos cuando la tubería se cierre.
+                    drop(stdout_thread);
+                    drop(stderr_thread);
+                    drop(writer_thread);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "git command timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 /// Captura `(head_sha, tree_sha)` del árbol de trabajo actual sin mutar `HEAD`,
 /// el índice real de Git ni crear commits (`GIT_INDEX_FILE` temporal + `git add -A` + `git write-tree`).
 /// Funciona incluso antes del primer commit (`head_sha` vacío).
@@ -242,24 +396,24 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
 ) -> Option<(String, String)> {
     static CKPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let in_repo = Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
+    let in_repo = run_git(
+        git_cmd(root).args(["rev-parse", "--is-inside-work-tree"]),
+        CHECKPOINT_GIT_TIMEOUT_SHORT,
+    )
+    .ok()
+    .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
     if !in_repo {
         return None;
     }
 
-    let head_sha = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let head_sha = run_git(
+        git_cmd(root).args(["rev-parse", "--verify", "HEAD"]),
+        CHECKPOINT_GIT_TIMEOUT_SHORT,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .unwrap_or_default();
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -281,11 +435,9 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
         ":(exclude)*.tr",
     ];
     add_args.extend_from_slice(extra_excludes);
-    let add_ok = Command::new("git")
-        .args(&add_args)
-        .env("GIT_INDEX_FILE", &temp_index)
-        .current_dir(root)
-        .output()
+    let mut add_cmd = git_cmd(root);
+    add_cmd.args(&add_args).env("GIT_INDEX_FILE", &temp_index);
+    let add_ok = run_git(&mut add_cmd, CHECKPOINT_GIT_TIMEOUT)
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !add_ok {
@@ -293,12 +445,11 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
         return None;
     }
 
-    let tree_out = Command::new("git")
+    let mut tree_cmd = git_cmd(root);
+    tree_cmd
         .args(["write-tree"])
-        .env("GIT_INDEX_FILE", &temp_index)
-        .current_dir(root)
-        .output()
-        .ok();
+        .env("GIT_INDEX_FILE", &temp_index);
+    let tree_out = run_git(&mut tree_cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).ok();
     let _ = std::fs::remove_file(&temp_index);
 
     let tree_out = tree_out?;
@@ -374,11 +525,11 @@ pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), St
 
     // 1. Carga `tree_sha` exclusivamente en el índice temporal (valida `tree_sha`,
     //    soporta HEAD nonato y árbol vacío, y nunca abre `.git/index`).
-    let read_out = Command::new("git")
+    let mut read_cmd = git_cmd(root);
+    read_cmd
         .args(["read-tree", tree_sha])
-        .env("GIT_INDEX_FILE", &temp_index.0)
-        .current_dir(root)
-        .output()
+        .env("GIT_INDEX_FILE", &temp_index.0);
+    let read_out = run_git(&mut read_cmd, CHECKPOINT_GIT_TIMEOUT_SHORT)
         .map_err(|e| format!("failed to run git read-tree: {e}"))?;
     if !read_out.status.success() {
         return Err(format!("git read-tree {tree_sha} failed"));
@@ -386,11 +537,11 @@ pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), St
 
     // 2. Enumera solo las entradas bajo el prefijo de `root` (`-- .`), separadas por NUL.
     //    Aunque `tree_sha` contuviera rutas fuera del workspace, nunca se materializan.
-    let list_out = Command::new("git")
+    let mut list_cmd = git_cmd(root);
+    list_cmd
         .args(["ls-files", "-z", "--", "."])
-        .env("GIT_INDEX_FILE", &temp_index.0)
-        .current_dir(root)
-        .output()
+        .env("GIT_INDEX_FILE", &temp_index.0);
+    let list_out = run_git(&mut list_cmd, CHECKPOINT_GIT_TIMEOUT_SHORT)
         .map_err(|e| format!("failed to run git ls-files: {e}"))?;
     if !list_out.status.success() {
         return Err(format!("git ls-files failed for checkpoint {tree_sha}"));
@@ -400,36 +551,16 @@ pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), St
     }
 
     // 3. Materializa solo las rutas del prefijo sobre el árbol de trabajo sin tocar `.git/index`.
-    let mut child = Command::new("git")
+    let mut checkout_cmd = git_cmd(root);
+    checkout_cmd
         .args(["checkout-index", "-f", "-z", "--stdin"])
-        .env("GIT_INDEX_FILE", &temp_index.0)
-        .current_dir(root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
-
-    let paths_bytes = &list_out.stdout;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "failed to open stdin for git checkout-index".to_string())?;
-    let (stdin_res, out_res) = std::thread::scope(|s| {
-        let writer = s.spawn(move || {
-            use std::io::Write;
-            let res = stdin.write_all(paths_bytes);
-            drop(stdin);
-            res
-        });
-        let output = child.wait_with_output();
-        let w = writer
-            .join()
-            .map_err(|_| "stdin writer panicked".to_string())?;
-        Ok::<_, String>((w, output))
-    })?;
-
-    let out = out_res.map_err(|e| format!("failed waiting for git checkout-index: {e}"))?;
+        .env("GIT_INDEX_FILE", &temp_index.0);
+    let out = run_git_with_input(
+        &mut checkout_cmd,
+        CHECKPOINT_GIT_TIMEOUT_SHORT,
+        Some(&list_out.stdout),
+    )
+    .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -437,7 +568,6 @@ pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), St
             stderr.trim()
         ));
     }
-    stdin_res.map_err(|e| format!("failed writing paths to git checkout-index: {e}"))?;
 
     Ok(())
 }
@@ -467,14 +597,14 @@ pub fn restore_git_tree_checkpoint_for_targets(
         {
             continue;
         }
-        let existed_in_tree = Command::new("git")
-            .args(["ls-tree", "-r", "--name-only", tree_sha, "--", &norm])
-            .current_dir(root)
-            .output()
-            .ok()
-            .is_some_and(|o| {
-                o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
-            });
+        let existed_in_tree = run_git(
+            git_cmd(root).args(["ls-tree", "-r", "--name-only", tree_sha, "--", &norm]),
+            CHECKPOINT_GIT_TIMEOUT_SHORT,
+        )
+        .ok()
+        .is_some_and(|o| {
+            o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+        });
         if existed_in_tree {
             continue;
         }
@@ -1588,11 +1718,11 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) -> String {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&self.0)
-                .output()
-                .expect("git must execute");
+            // Test setup also goes through the hardened helper, so the
+            // git spawn in `git_cmd` stays the only one in this module.
+            let mut cmd = git_cmd(&self.0);
+            cmd.args(args);
+            let out = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).expect("git must execute");
             assert!(
                 out.status.success(),
                 "git {args:?} failed: {}",
@@ -1736,5 +1866,177 @@ mod tests {
             staged.lines().any(|l| l.trim() == "notes.md"),
             "notes.md must remain staged: {staged:?}"
         );
+    }
+
+    /// FIX-102: un repositorio hostil no puede ejecutar programas a través de
+    /// su `.git/config` durante el checkpoint ni durante el restore. Los
+    /// canarios son scripts en `.git/` que crearían un archivo si git los
+    /// ejecutase; con `git_cmd` endurecido no deben existir tras
+    /// checkpoint + restore.
+    #[test]
+    fn checkpoint_and_restore_ignore_repo_fsmonitor_and_external_diff() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TestGitDir::new("fix102_canary");
+        std::fs::write(repo.0.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let write_canary_script = |name: &str, canary: &std::path::Path| {
+            let script = repo.0.join(".git").join(name);
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\ntouch '{}'\n", canary.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            script
+        };
+        let fs_canary = repo.0.join(".git/canary_fs");
+        let diff_canary = repo.0.join(".git/canary_diff");
+        let fs_script = write_canary_script("canary_fs.sh", &fs_canary);
+        let diff_script = write_canary_script("canary_diff.sh", &diff_canary);
+        repo.git(&["config", "core.fsmonitor", fs_script.to_str().unwrap()]);
+        repo.git(&["config", "diff.external", diff_script.to_str().unwrap()]);
+
+        std::fs::write(repo.0.join("a.txt"), "a-before-checkpoint\n").unwrap();
+        let (_head, tree_sha) =
+            capture_git_tree_checkpoint(&repo.0).expect("checkpoint must succeed");
+        std::fs::write(repo.0.join("a.txt"), "a-after-checkpoint\n").unwrap();
+        restore_git_tree_checkpoint(&repo.0, &tree_sha).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("a.txt")).unwrap(),
+            "a-before-checkpoint\n"
+        );
+        assert!(
+            !fs_canary.exists(),
+            "core.fsmonitor script must not run during checkpoint/restore"
+        );
+        assert!(
+            !diff_canary.exists(),
+            "diff.external script must not run during checkpoint/restore"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_fake_git(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_dir = dir.join("bin");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let script = fake_dir.join("git");
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        fake_dir
+    }
+
+    #[cfg(unix)]
+    fn fake_git_path(fake_dir: &std::path::Path) -> String {
+        let parent = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{parent}", fake_dir.display())
+    }
+
+    /// FIX-102: `git_cmd` limpia el entorno, fija la configuración segura y
+    /// pasa los `-c` de endurecimiento, sin heredar variables del proceso.
+    #[test]
+    #[cfg(unix)]
+    fn git_cmd_clears_env_and_sets_safe_config() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("onyx_git_cmd_env_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args_dump = dir.join("args.txt");
+        let env_dump = dir.join("env.txt");
+        let fake_dir = write_fake_git(
+            &dir,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\n",
+                args_dump.display(),
+                env_dump.display()
+            ),
+        );
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        cmd.arg("status");
+        let out = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).expect("fake git must execute");
+        assert!(out.status.success(), "fake git must succeed");
+
+        let args = std::fs::read_to_string(&args_dump).unwrap();
+        for expected in [
+            "-c",
+            "core.fsmonitor=false",
+            "core.untrackedCache=false",
+            "diff.external=",
+            "color.ui=false",
+            "status",
+        ] {
+            assert!(
+                args.lines().any(|l| l.trim() == expected),
+                "git argv must contain {expected}: {args:?}"
+            );
+        }
+        let env_text = std::fs::read_to_string(&env_dump).unwrap();
+        let env_map: std::collections::HashMap<&str, &str> =
+            env_text.lines().filter_map(|l| l.split_once('=')).collect();
+        assert_eq!(env_map.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+        assert_eq!(env_map.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+        assert_eq!(env_map.get("GIT_OPTIONAL_LOCKS"), Some(&"0"));
+        assert_eq!(env_map.get("GIT_TERMINAL_PROMPT"), Some(&"0"));
+        assert_eq!(env_map.get("LANG"), Some(&"C"));
+        assert_eq!(env_map.get("LC_ALL"), Some(&"C"));
+        assert_eq!(env_map.get("GIT_PAGER"), Some(&"cat"));
+        assert_eq!(env_map.get("GIT_NO_LAZY_FETCH"), Some(&"1"));
+        assert!(env_map.contains_key("PATH"), "PATH must be kept");
+        assert!(env_map.contains_key("HOME"), "HOME must be kept");
+        assert!(
+            !env_map.contains_key("CARGO"),
+            "parent env must not leak into git: CARGO present"
+        );
+        assert!(
+            env_map
+                .keys()
+                .all(|k| !k.starts_with("JARVIS_") && !k.starts_with("HATCH_")),
+            "parent env must not leak into git: {env_text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102: un `git` que se cuelga debe fallar en el plazo, no colgar
+    /// el checkpoint.
+    #[test]
+    #[cfg(unix)]
+    fn git_cmd_kills_on_timeout() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_git_cmd_timeout_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dir = write_fake_git(&dir, "#!/bin/sh\nsleep 30\n");
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        cmd.arg("status");
+        let start = Instant::now();
+        let res = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT);
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "hanging git must fail, got {res:?}");
+        assert_eq!(
+            res.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "hanging git must fail with a timeout"
+        );
+        assert!(
+            elapsed < Duration::from_secs(7),
+            "a 5 s call must fail in < 7 s, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

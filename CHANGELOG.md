@@ -4,6 +4,10 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+### Security (`onyx-workspace` — FIX-102: hardened checkpoint git)
+
+- **Checkpoint and restore git no longer inherits repository-controlled config (`onyx-workspace/src/state.rs`)**: every git process run by checkpoint capture and restore now goes through a hardened `git_cmd` helper (`env_clear()` keeping only `PATH` and `HOME`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `LANG=C`/`LC_ALL=C`, null stdin, and `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external= -c color.ui=false`), with a 30 s timeout for `git add -A` and 5 s for the other calls. A hostile repository can no longer get code executed during OnYX's own checkpoint via `core.fsmonitor` or `diff.external` in its `.git/config`.
+
 ### Changed (**BREAKING — config semantics**, `onyx-workspace` & `open-onyx` — FIX-100: per-job `max_pids` task limit)
 
 - **New `max_pids` default & semantics (`onyx-workspace/src/sandbox.rs`, FIX-100)**: `SandboxConfig::default().max_pids` changes from `128` to `max(1024, 32 × nproc)` tasks (processes + threads, falling back to `1024` if `available_parallelism()` fails); explicit `max_pids` in `config.toml` keeps working for per-job mechanisms. `max_memory_mb = 4096`, `strict-container` (`--pids-limit`), and Windows Win32 Job Objects are unchanged.
