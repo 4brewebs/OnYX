@@ -1,6 +1,6 @@
 schema: spec-driven
 created: 2026-12-06
-goal: Checkpoint and restore never run repository-controlled programs (fsmonitor, external diff)
+goal: Checkpoint and restore never run repository-controlled programs (fsmonitor, filter drivers, external diff)
 affected_areas:
   - onyx-workspace/state
 x-owner: lince

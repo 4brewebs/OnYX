@@ -8,7 +8,7 @@
 
 ### Requirement: Checkpoint and restore ignore repository-controlled programs
 
-The system SHALL run every git process of checkpoint and restore without executing programs configured by the repository, the user's global or the system git configuration (fsmonitor hooks, external diff, textconv, pagers, credential prompts).
+The system SHALL run every git process of checkpoint and restore without executing programs configured by the repository, the user's global or the system git configuration (fsmonitor hooks, `filter.<x>.clean`/`smudge`/`process` drivers, external diff, textconv, pagers, credential prompts).
 
 #### Scenario: fsmonitor canary during checkpoint and restore
 
@@ -16,11 +16,11 @@ The system SHALL run every git process of checkpoint and restore without executi
 - **WHEN** the agent runs `fs_write` (checkpoint) and the user rewinds (restore)
 - **THEN** the canary file does not exist
 
-#### Scenario: external diff canary
+#### Scenario: filter driver canary
 
-- **GIVEN** a repository whose `.git/config` sets `diff.external` to a script that creates a canary file
+- **GIVEN** a repository whose config (`.git/config` or an included file) defines `filter.<x>.clean`, `smudge` or `process` as a script that creates a canary file, `filter.<x>.required=true`, and `.gitattributes` or `info/attributes` assigns `filter=<x>` to tracked paths
 - **WHEN** a checkpoint and a restore run
-- **THEN** the canary file does not exist
+- **THEN** the canary file does not exist, the checkpoint records a `tree_sha`, and the restored files match the checkpoint byte for byte
 
 ### Requirement: Bounded git processes
 
