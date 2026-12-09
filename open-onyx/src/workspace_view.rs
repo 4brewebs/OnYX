@@ -1,0 +1,1569 @@
+//! Vista de solo lectura de cambios del workspace respecto a Git (`onyx.web.workspace.v1`).
+//!
+//! Implementación pura sobre `std` + `serde`/`serde_json`/`blake3` (0 crates nuevos, 0 `unsafe`):
+//! - [`GitRunner`]: ejecuta `git` con entorno limpio, overrides `-c` defensivos, tiempo límite
+//!   y tope duro de stdout/stderr.
+//! - [`compute_status`]: calcula el estado live del workspace relativo a `HEAD` (o al árbol vacío),
+//!   confinado a `workspace_root`, ocultando secretos/ignorados/denegados sin seguir symlinks ni
+//!   abrir ficheros no regulares.
+//! - [`WorkspaceWatch`]: hilo en segundo plano (`onyx-ws-watch`) con identidad `(boot, rev)`
+//!   guiada por digest `blake3` y mutex compartido para procesos `git` del panel.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use onyx_workspace::{PermissionDecision, WorkspacePolicy, is_secret_like_rel_path};
+use serde::Serialize;
+
+pub const MAX_WS_FILES: usize = 2000;
+pub const MAX_WS_FILE_BYTES: u64 = 256 * 1024;
+pub const MAX_WS_DIFF_BYTES: usize = 64 * 1024;
+pub const MAX_WS_DIFF_LINES: usize = 2000;
+pub const MAX_WS_LINE_CHARS: usize = 2000;
+pub const WS_GIT_TIMEOUT_MS: u64 = 5000;
+pub const WS_GIT_MAX_OUTPUT: usize = 1024 * 1024;
+pub const WS_GIT_MAX_STDERR: usize = 16 * 1024;
+pub const WS_FRESH_WAIT_MS: u64 = 6000;
+pub const WS_TICK_MIN_INTERVAL_MS: u64 = 1000;
+pub const WS_HISTORY_CAP: usize = 128;
+pub const WS_TICK_CACHE: usize = 8;
+pub const WS_REDACTION_MARK: &str = "██ redacted";
+
+const BINARY_SNIFF_BYTES: usize = 8192;
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const GIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug)]
+pub struct GitRunner {
+    root: PathBuf,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    path_override: Option<OsString>,
+}
+
+#[derive(Debug)]
+pub struct GitOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GitFailure {
+    Missing,
+    Timeout,
+    OutputCap,
+    Exit { code: i32, stderr: String },
+}
+
+impl GitRunner {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            timeout: Duration::from_millis(WS_GIT_TIMEOUT_MS),
+            max_stdout: WS_GIT_MAX_OUTPUT,
+            max_stderr: WS_GIT_MAX_STDERR,
+            path_override: None,
+        }
+    }
+
+    pub fn with_limits(
+        root: PathBuf,
+        timeout: Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+    ) -> Self {
+        Self {
+            root,
+            timeout,
+            max_stdout,
+            max_stderr,
+            path_override: None,
+        }
+    }
+
+    pub fn with_path_override(mut self, path: OsString) -> Self {
+        self.path_override = Some(path);
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn run(&self, args: &[&str]) -> Result<GitOutput, GitFailure> {
+        let effective_path = self
+            .path_override
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        let git_bin = match effective_path.as_deref() {
+            Some(path_val) => resolve_git_in_path(path_val).ok_or(GitFailure::Missing)?,
+            None => return Err(GitFailure::Missing),
+        };
+
+        let mut cmd = Command::new(&git_bin);
+        cmd.env_clear();
+        if let Some(ref path_val) = effective_path {
+            cmd.env("PATH", path_val);
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            cmd.env("HOME", home);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(sys_root) = std::env::var_os("SystemRoot") {
+                cmd.env("SystemRoot", sys_root);
+            }
+            if let Some(temp) = std::env::var_os("TEMP") {
+                cmd.env("TEMP", temp);
+            }
+        }
+        cmd.env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_PAGER", "cat")
+            .env("GIT_NO_LAZY_FETCH", "1");
+
+        cmd.args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "color.ui=false",
+        ]);
+        cmd.args(args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(&self.root);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GitFailure::Missing),
+            Err(e) => {
+                return Err(GitFailure::Exit {
+                    code: -1,
+                    stderr: format!("spawn git failed: {e}"),
+                });
+            }
+        };
+
+        let capped = Arc::new(AtomicBool::new(false));
+        let stdout_rx =
+            spawn_bounded_reader(child.stdout.take(), self.max_stdout, Arc::clone(&capped));
+        let stderr_rx =
+            spawn_bounded_reader(child.stderr.take(), self.max_stderr, Arc::clone(&capped));
+
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            if capped.load(Ordering::Acquire) {
+                kill_child_tree(&mut child);
+                return Err(GitFailure::OutputCap);
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(GIT_POLL_INTERVAL);
+                }
+                Ok(None) => {
+                    kill_child_tree(&mut child);
+                    return Err(GitFailure::Timeout);
+                }
+                Err(e) => {
+                    kill_child_tree(&mut child);
+                    return Err(GitFailure::Exit {
+                        code: -1,
+                        stderr: format!("wait git failed: {e}"),
+                    });
+                }
+            }
+        };
+
+        let drain_deadline = Instant::now() + GIT_PIPE_DRAIN_GRACE;
+        let stdout = match recv_bounded(&stdout_rx, drain_deadline) {
+            Ok((buf, hit_cap)) => {
+                if hit_cap || capped.load(Ordering::Acquire) {
+                    return Err(GitFailure::OutputCap);
+                }
+                buf
+            }
+            Err(()) => return Err(GitFailure::Timeout),
+        };
+        let stderr = match recv_bounded(&stderr_rx, drain_deadline) {
+            Ok((buf, hit_cap)) => {
+                if hit_cap || capped.load(Ordering::Acquire) {
+                    return Err(GitFailure::OutputCap);
+                }
+                buf
+            }
+            Err(()) => return Err(GitFailure::Timeout),
+        };
+
+        if !status.success() {
+            return Err(GitFailure::Exit {
+                code: status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            });
+        }
+
+        Ok(GitOutput { stdout, stderr })
+    }
+}
+
+fn resolve_git_in_path(path_val: &std::ffi::OsStr) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names = ["git.exe", "git.cmd", "git.bat", "git"];
+    #[cfg(not(windows))]
+    let names = ["git"];
+
+    for dir in std::env::split_paths(path_val) {
+        for name in names {
+            let candidate = dir.join(name);
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+    capped: Arc<AtomicBool>,
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut hit_cap = false;
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len().saturating_add(n) > cap {
+                            hit_cap = true;
+                            capped.store(true, Ordering::Release);
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = tx.send((buf, hit_cap));
+    });
+    rx
+}
+
+fn recv_bounded(
+    rx: &mpsc::Receiver<(Vec<u8>, bool)>,
+    deadline: Instant,
+) -> Result<(Vec<u8>, bool), ()> {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(v) => Ok(v),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok((Vec::new(), false)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(()),
+    }
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WsView {
+    Live,
+    Tick {
+        tick: u64,
+        resolved_tick: u64,
+        approx: bool,
+        base: String,
+        tree: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsStatus {
+    Added,
+    Modified,
+    Deleted,
+    TypeChanged,
+}
+
+impl WsStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+            Self::TypeChanged => "type_changed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsKind {
+    Text,
+    Binary,
+    Symlink,
+    TooLarge,
+}
+
+impl WsKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Binary => "binary",
+            Self::Symlink => "symlink",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WsFile {
+    pub path: String,
+    pub status: WsStatus,
+    pub kind: WsKind,
+    pub size: Option<u64>,
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+    pub fp: String,
+    #[serde(skip_serializing)]
+    mtime_ns: Option<i128>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusResult {
+    pub available: bool,
+    pub reason: Option<&'static str>,
+    pub base: &'static str,
+    pub head_oid: Option<String>,
+    pub files: Vec<WsFile>,
+    pub total: u64,
+    pub truncated: bool,
+    pub hidden: u64,
+    pub digest: [u8; 32],
+}
+
+impl StatusResult {
+    pub fn unavailable(reason: &'static str) -> Self {
+        let mut res = Self {
+            available: false,
+            reason: Some(reason),
+            base: "",
+            head_oid: None,
+            files: Vec::new(),
+            total: 0,
+            truncated: false,
+            hidden: 0,
+            digest: [0u8; 32],
+        };
+        res.digest = compute_digest(&res);
+        res
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NumstatEntry {
+    binary: bool,
+    added: Option<u64>,
+    removed: Option<u64>,
+}
+
+/// Calcula el estado de ficheros modificados/añadidos/borrados respecto a Git.
+pub fn compute_status(
+    runner: &GitRunner,
+    policy: Option<&WorkspacePolicy>,
+    view: &WsView,
+) -> StatusResult {
+    match view {
+        WsView::Live => compute_live_status(runner, policy),
+        WsView::Tick { .. } => StatusResult::unavailable("git_error"),
+    }
+}
+
+fn compute_live_status(runner: &GitRunner, policy: Option<&WorkspacePolicy>) -> StatusResult {
+    // 1. Verificar que estamos dentro de un árbol de trabajo git.
+    match runner.run(&["rev-parse", "--is-inside-work-tree"]) {
+        Ok(out) => {
+            if std::str::from_utf8(&out.stdout).map(str::trim) != Ok("true") {
+                return StatusResult::unavailable("not_git");
+            }
+        }
+        Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+        Err(GitFailure::Timeout | GitFailure::OutputCap) => {
+            return StatusResult::unavailable("git_error");
+        }
+        Err(GitFailure::Exit { .. }) => return StatusResult::unavailable("not_git"),
+    }
+
+    // 2. Resolver base: `HEAD` o árbol vacío calculado con `git hash-object`.
+    let (base, head_oid, base_oid) =
+        match runner.run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+            Ok(out) => {
+                let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if oid.is_empty() {
+                    return StatusResult::unavailable("git_error");
+                }
+                ("HEAD", Some(oid.clone()), oid)
+            }
+            Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+            Err(GitFailure::Timeout | GitFailure::OutputCap) => {
+                return StatusResult::unavailable("git_error");
+            }
+            Err(GitFailure::Exit { .. }) => {
+                match runner.run(&["hash-object", "-t", "tree", "--stdin"]) {
+                    Ok(out) => {
+                        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if oid.is_empty() {
+                            return StatusResult::unavailable("git_error");
+                        }
+                        ("empty-tree", None, oid)
+                    }
+                    Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+                    Err(_) => return StatusResult::unavailable("git_error"),
+                }
+            }
+        };
+
+    // 3. Cambios trackeados relativos al workspace (`--relative` confina subdirectorios).
+    let name_status_out = match runner.run(&[
+        "diff",
+        "--name-status",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        &base_oid,
+        "--",
+    ]) {
+        Ok(o) => o,
+        Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+        Err(_) => return StatusResult::unavailable("git_error"),
+    };
+
+    let numstat_out = match runner.run(&[
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        &base_oid,
+        "--",
+    ]) {
+        Ok(o) => o,
+        Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+        Err(_) => return StatusResult::unavailable("git_error"),
+    };
+
+    // 4. Ficheros sin seguimiento (untracked).
+    let untracked_out =
+        match runner.run(&["ls-files", "--others", "--exclude-standard", "-z", "--"]) {
+            Ok(o) => o,
+            Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+            Err(_) => return StatusResult::unavailable("git_error"),
+        };
+
+    let tracked_statuses = parse_name_status_z(&name_status_out.stdout);
+    let numstats = parse_numstat_z(&numstat_out.stdout);
+
+    let mut hidden: u64 = 0;
+    let mut visible: Vec<WsFile> = Vec::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+
+    for (raw_path, status) in tracked_statuses {
+        let Ok(rel_str) = std::str::from_utf8(&raw_path) else {
+            hidden += 1;
+            continue;
+        };
+        let norm = normalize_rel_path(rel_str);
+        if norm.is_empty() {
+            continue;
+        }
+        if is_hidden_path(runner.root(), &norm, policy) {
+            hidden += 1;
+            continue;
+        }
+        if !seen_paths.insert(norm.clone()) {
+            continue;
+        }
+
+        let ns = numstats.get(&raw_path);
+        let file = classify_tracked(runner.root(), norm, status, ns);
+        visible.push(file);
+    }
+
+    for raw_path in untracked_out.stdout.split(|&b| b == 0) {
+        if raw_path.is_empty() {
+            continue;
+        }
+        let Ok(rel_str) = std::str::from_utf8(raw_path) else {
+            hidden += 1;
+            continue;
+        };
+        let norm = normalize_rel_path(rel_str);
+        if norm.is_empty() {
+            continue;
+        }
+        if is_hidden_path(runner.root(), &norm, policy) {
+            hidden += 1;
+            continue;
+        }
+        if !seen_paths.insert(norm.clone()) {
+            continue;
+        }
+
+        if let Some(file) = classify_untracked(runner.root(), norm) {
+            visible.push(file);
+        }
+    }
+
+    // 6. Orden byte a byte ascendente, recorte a MAX_WS_FILES y digest.
+    visible.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    let total = visible.len() as u64;
+    let truncated = visible.len() > MAX_WS_FILES;
+    if truncated {
+        visible.truncate(MAX_WS_FILES);
+    }
+
+    let mut res = StatusResult {
+        available: true,
+        reason: None,
+        base,
+        head_oid,
+        files: visible,
+        total,
+        truncated,
+        hidden,
+        digest: [0u8; 32],
+    };
+    res.digest = compute_digest(&res);
+    res
+}
+
+fn parse_name_status_z(bytes: &[u8]) -> Vec<(Vec<u8>, WsStatus)> {
+    let mut out = Vec::new();
+    let mut parts = bytes.split(|&b| b == 0).filter(|p| !p.is_empty());
+    while let Some(code) = parts.next() {
+        let Some(path) = parts.next() else { break };
+        let status = match code.first().copied() {
+            Some(b'A') => WsStatus::Added,
+            Some(b'D') => WsStatus::Deleted,
+            Some(b'T') => WsStatus::TypeChanged,
+            _ => WsStatus::Modified,
+        };
+        out.push((path.to_vec(), status));
+    }
+    out
+}
+
+fn parse_numstat_z(bytes: &[u8]) -> BTreeMap<Vec<u8>, NumstatEntry> {
+    let mut out = BTreeMap::new();
+    for entry in bytes.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut tab_iter = entry.splitn(3, |&b| b == b'\t');
+        let (Some(a), Some(r), Some(path)) = (tab_iter.next(), tab_iter.next(), tab_iter.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        if a == b"-" && r == b"-" {
+            out.insert(
+                path.to_vec(),
+                NumstatEntry {
+                    binary: true,
+                    added: None,
+                    removed: None,
+                },
+            );
+        } else {
+            let added = std::str::from_utf8(a).ok().and_then(|s| s.parse().ok());
+            let removed = std::str::from_utf8(r).ok().and_then(|s| s.parse().ok());
+            out.insert(
+                path.to_vec(),
+                NumstatEntry {
+                    binary: false,
+                    added,
+                    removed,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    replaced.trim_start_matches("./").to_string()
+}
+
+fn is_hidden_path(root: &Path, rel: &str, policy: Option<&WorkspacePolicy>) -> bool {
+    if is_secret_like_rel_path(rel) {
+        return true;
+    }
+    let rel_path = Path::new(rel);
+    if let Some(pol) = policy {
+        if pol.is_ignored(&root.join(rel_path)) {
+            return true;
+        }
+        let args = serde_json::json!({ "path": rel }).to_string();
+        if pol.evaluate_permission("fs_read", &args) == PermissionDecision::Deny {
+            return true;
+        }
+    }
+    false
+}
+
+enum SafePathState {
+    /// Algún componente padre es un symlink (no se sigue nunca).
+    SymlinkParent,
+    /// El propio destino es un symlink.
+    SymlinkLeaf(Metadata),
+    /// Fichero regular verificado sin ningún symlink en la cadena.
+    RegularFile(PathBuf, Metadata),
+    /// Fichero no regular (FIFO, socket, directorio, dispositivo).
+    NonRegular(Metadata),
+    /// Desaparecido o ruta inválida (p. ej. `..`).
+    MissingOrInvalid,
+}
+
+fn inspect_confined_path(root: &Path, rel: &str) -> SafePathState {
+    let rel_path = Path::new(rel);
+    let mut cur = root.to_path_buf();
+    let components: Vec<_> = rel_path.components().collect();
+    if components.is_empty() {
+        return SafePathState::MissingOrInvalid;
+    }
+    for (idx, comp) in components.iter().enumerate() {
+        let Component::Normal(seg) = comp else {
+            return SafePathState::MissingOrInvalid;
+        };
+        cur.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return SafePathState::MissingOrInvalid;
+        };
+        let is_last = idx + 1 == components.len();
+        if meta.file_type().is_symlink() {
+            if is_last {
+                return SafePathState::SymlinkLeaf(meta);
+            }
+            return SafePathState::SymlinkParent;
+        }
+        if is_last {
+            if meta.file_type().is_file() {
+                return SafePathState::RegularFile(cur, meta);
+            }
+            return SafePathState::NonRegular(meta);
+        }
+    }
+    SafePathState::MissingOrInvalid
+}
+
+fn file_mtime_ns(meta: &Metadata) -> Option<i128> {
+    let modified = meta.modified().ok()?;
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some(d.as_nanos() as i128),
+        Err(e) => Some(-(e.duration().as_nanos() as i128)),
+    }
+}
+
+fn classify_tracked(
+    root: &Path,
+    path: String,
+    status: WsStatus,
+    numstat: Option<&NumstatEntry>,
+) -> WsFile {
+    if status == WsStatus::Deleted {
+        let is_bin = numstat.is_some_and(|n| n.binary);
+        let kind = if is_bin { WsKind::Binary } else { WsKind::Text };
+        let (added, removed) = if is_bin {
+            (None, None)
+        } else {
+            (
+                numstat.and_then(|n| n.added),
+                numstat.and_then(|n| n.removed),
+            )
+        };
+        let fp = compute_file_fp(status, kind, None, None, added, removed);
+        return WsFile {
+            path,
+            status,
+            kind,
+            size: None,
+            added,
+            removed,
+            fp,
+            mtime_ns: None,
+        };
+    }
+
+    match inspect_confined_path(root, &path) {
+        SafePathState::SymlinkParent => {
+            let fp = compute_file_fp(status, WsKind::Symlink, None, None, None, None);
+            WsFile {
+                path,
+                status,
+                kind: WsKind::Symlink,
+                size: None,
+                added: None,
+                removed: None,
+                fp,
+                mtime_ns: None,
+            }
+        }
+        SafePathState::SymlinkLeaf(meta) => {
+            let size = Some(meta.len());
+            let mtime_ns = file_mtime_ns(&meta);
+            let fp = compute_file_fp(status, WsKind::Symlink, size, mtime_ns, None, None);
+            WsFile {
+                path,
+                status,
+                kind: WsKind::Symlink,
+                size,
+                added: None,
+                removed: None,
+                fp,
+                mtime_ns,
+            }
+        }
+        SafePathState::NonRegular(meta) => {
+            let size = Some(meta.len());
+            let mtime_ns = file_mtime_ns(&meta);
+            let fp = compute_file_fp(status, WsKind::Binary, size, mtime_ns, None, None);
+            WsFile {
+                path,
+                status,
+                kind: WsKind::Binary,
+                size,
+                added: None,
+                removed: None,
+                fp,
+                mtime_ns,
+            }
+        }
+        SafePathState::RegularFile(_, meta) => {
+            let size = Some(meta.len());
+            let mtime_ns = file_mtime_ns(&meta);
+            let (kind, added, removed) = if meta.len() > MAX_WS_FILE_BYTES {
+                (WsKind::TooLarge, None, None)
+            } else if numstat.is_some_and(|n| n.binary) {
+                (WsKind::Binary, None, None)
+            } else {
+                (
+                    WsKind::Text,
+                    numstat.and_then(|n| n.added),
+                    numstat.and_then(|n| n.removed),
+                )
+            };
+            let fp = compute_file_fp(status, kind, size, mtime_ns, added, removed);
+            WsFile {
+                path,
+                status,
+                kind,
+                size,
+                added,
+                removed,
+                fp,
+                mtime_ns,
+            }
+        }
+        SafePathState::MissingOrInvalid => {
+            let is_bin = numstat.is_some_and(|n| n.binary);
+            let kind = if is_bin { WsKind::Binary } else { WsKind::Text };
+            let (added, removed) = if is_bin {
+                (None, None)
+            } else {
+                (
+                    numstat.and_then(|n| n.added),
+                    numstat.and_then(|n| n.removed),
+                )
+            };
+            let fp = compute_file_fp(status, kind, None, None, added, removed);
+            WsFile {
+                path,
+                status,
+                kind,
+                size: None,
+                added,
+                removed,
+                fp,
+                mtime_ns: None,
+            }
+        }
+    }
+}
+
+fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
+    let status = WsStatus::Added;
+    match inspect_confined_path(root, &path) {
+        // Nunca seguir un directorio enlazado simbólicamente.
+        SafePathState::SymlinkParent | SafePathState::MissingOrInvalid => None,
+        SafePathState::SymlinkLeaf(meta) => {
+            let size = Some(meta.len());
+            let mtime_ns = file_mtime_ns(&meta);
+            let fp = compute_file_fp(status, WsKind::Symlink, size, mtime_ns, None, None);
+            Some(WsFile {
+                path,
+                status,
+                kind: WsKind::Symlink,
+                size,
+                added: None,
+                removed: None,
+                fp,
+                mtime_ns,
+            })
+        }
+        SafePathState::NonRegular(meta) => {
+            // FIFO / socket / dispositivo: nunca abrirlo (evita bloqueos en named pipes).
+            let size = Some(meta.len());
+            let mtime_ns = file_mtime_ns(&meta);
+            let fp = compute_file_fp(status, WsKind::Binary, size, mtime_ns, None, None);
+            Some(WsFile {
+                path,
+                status,
+                kind: WsKind::Binary,
+                size,
+                added: None,
+                removed: None,
+                fp,
+                mtime_ns,
+            })
+        }
+        SafePathState::RegularFile(full_path, meta) => {
+            let size = Some(meta.len());
+            let mtime_ns = file_mtime_ns(&meta);
+            if meta.len() > MAX_WS_FILE_BYTES {
+                let fp = compute_file_fp(status, WsKind::TooLarge, size, mtime_ns, None, None);
+                return Some(WsFile {
+                    path,
+                    status,
+                    kind: WsKind::TooLarge,
+                    size,
+                    added: None,
+                    removed: None,
+                    fp,
+                    mtime_ns,
+                });
+            }
+
+            let Ok(f) = File::open(&full_path) else {
+                let fp = compute_file_fp(status, WsKind::Binary, size, mtime_ns, None, None);
+                return Some(WsFile {
+                    path,
+                    status,
+                    kind: WsKind::Binary,
+                    size,
+                    added: None,
+                    removed: None,
+                    fp,
+                    mtime_ns,
+                });
+            };
+            let mut buf = Vec::new();
+            let limit = MAX_WS_FILE_BYTES + 1;
+            if f.take(limit).read_to_end(&mut buf).is_err() {
+                let fp = compute_file_fp(status, WsKind::Binary, size, mtime_ns, None, None);
+                return Some(WsFile {
+                    path,
+                    status,
+                    kind: WsKind::Binary,
+                    size,
+                    added: None,
+                    removed: None,
+                    fp,
+                    mtime_ns,
+                });
+            }
+            if buf.len() as u64 > MAX_WS_FILE_BYTES {
+                let fp = compute_file_fp(status, WsKind::TooLarge, size, mtime_ns, None, None);
+                return Some(WsFile {
+                    path,
+                    status,
+                    kind: WsKind::TooLarge,
+                    size,
+                    added: None,
+                    removed: None,
+                    fp,
+                    mtime_ns,
+                });
+            }
+            if is_binary_bytes(&buf) {
+                let fp = compute_file_fp(status, WsKind::Binary, size, mtime_ns, None, None);
+                return Some(WsFile {
+                    path,
+                    status,
+                    kind: WsKind::Binary,
+                    size,
+                    added: None,
+                    removed: None,
+                    fp,
+                    mtime_ns,
+                });
+            }
+            let lines = count_lines(&buf);
+            let added = Some(lines);
+            let removed = Some(0);
+            let fp = compute_file_fp(status, WsKind::Text, size, mtime_ns, added, removed);
+            Some(WsFile {
+                path,
+                status,
+                kind: WsKind::Text,
+                size,
+                added,
+                removed,
+                fp,
+                mtime_ns,
+            })
+        }
+    }
+}
+
+fn is_binary_bytes(buf: &[u8]) -> bool {
+    let prefix = &buf[..buf.len().min(BINARY_SNIFF_BYTES)];
+    if prefix.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(prefix) {
+        Ok(_) => false,
+        Err(e) => {
+            // Si el corte de 8 KiB partió un carácter UTF-8 multibyte al final del prefijo,
+            // solo es inválido si `error_len()` es `Some(_)` o si llegamos al final del archivo.
+            e.error_len().is_some() || buf.len() <= BINARY_SNIFF_BYTES
+        }
+    }
+}
+
+fn count_lines(buf: &[u8]) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    let newlines = buf.iter().filter(|&&b| b == b'\n').count() as u64;
+    if buf.ends_with(b"\n") {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+fn compute_file_fp(
+    status: WsStatus,
+    kind: WsKind,
+    size: Option<u64>,
+    mtime_ns: Option<i128>,
+    added: Option<u64>,
+    removed: Option<u64>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(status.as_str().as_bytes());
+    h.update(b"|");
+    h.update(kind.as_str().as_bytes());
+    h.update(b"|");
+    if status != WsStatus::Deleted {
+        hash_opt_u64(&mut h, size);
+        h.update(b"|");
+        hash_opt_i128(&mut h, mtime_ns);
+    } else {
+        h.update(b"none|none");
+    }
+    h.update(b"|");
+    hash_opt_u64(&mut h, added);
+    h.update(b"|");
+    hash_opt_u64(&mut h, removed);
+    let hex = h.finalize().to_hex();
+    hex.as_str()[..16].to_string()
+}
+
+fn compute_digest(res: &StatusResult) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(res.available)]);
+    h.update(b"|");
+    h.update(res.reason.unwrap_or("").as_bytes());
+    h.update(b"|");
+    h.update(res.base.as_bytes());
+    h.update(b"|");
+    h.update(res.head_oid.as_deref().unwrap_or("").as_bytes());
+    h.update(b"|");
+    h.update(&res.hidden.to_le_bytes());
+    h.update(&[u8::from(res.truncated)]);
+    h.update(&res.total.to_le_bytes());
+    for f in &res.files {
+        h.update(b"\0");
+        h.update(f.path.as_bytes());
+        h.update(b"|");
+        h.update(f.status.as_str().as_bytes());
+        h.update(b"|");
+        h.update(f.kind.as_str().as_bytes());
+        h.update(b"|");
+        hash_opt_u64(&mut h, f.added);
+        h.update(b"|");
+        hash_opt_u64(&mut h, f.removed);
+        h.update(b"|");
+        hash_opt_u64(&mut h, f.size);
+        h.update(b"|");
+        hash_opt_i128(&mut h, f.mtime_ns);
+    }
+    *h.finalize().as_bytes()
+}
+
+fn hash_opt_u64(h: &mut blake3::Hasher, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            h.update(b"1:");
+            h.update(&n.to_le_bytes());
+        }
+        None => {
+            h.update(b"0");
+        }
+    }
+}
+
+fn hash_opt_i128(h: &mut blake3::Hasher, v: Option<i128>) {
+    match v {
+        Some(n) => {
+            h.update(b"1:");
+            h.update(&n.to_le_bytes());
+        }
+        None => {
+            h.update(b"0");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "onyx_ws_view_{tag}_{}_{n}_{nanos}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_repo(dir: &Path) {
+        git_in(dir, &["init", "-q"]);
+        git_in(dir, &["config", "user.name", "Test"]);
+        git_in(dir, &["config", "user.email", "test@example.com"]);
+    }
+
+    #[test]
+    fn git_runner_ignores_repo_fsmonitor_and_external_diff() {
+        let tmp = TempDir::new("canaries");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("a.txt"), "hello\n").unwrap();
+        git_in(tmp.path(), &["add", "a.txt"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+        fs::write(tmp.path().join("a.txt"), "hello world\n").unwrap();
+
+        let fsm_canary = tmp.path().join("fsm_canary");
+        let diff_canary = tmp.path().join("diff_canary");
+        #[cfg(unix)]
+        {
+            let fsm_script = tmp.path().join("fsm.sh");
+            let diff_script = tmp.path().join("diff.sh");
+            fs::write(
+                &fsm_script,
+                format!("#!/bin/sh\necho hit > \"{}\"\n", fsm_canary.display()),
+            )
+            .unwrap();
+            fs::write(
+                &diff_script,
+                format!("#!/bin/sh\necho hit > \"{}\"\n", diff_canary.display()),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&fsm_script, &diff_script] {
+                let mut perm = fs::metadata(p).unwrap().permissions();
+                perm.set_mode(0o755);
+                fs::set_permissions(p, perm).unwrap();
+            }
+            git_in(
+                tmp.path(),
+                &["config", "core.fsmonitor", fsm_script.to_str().unwrap()],
+            );
+            git_in(
+                tmp.path(),
+                &["config", "diff.external", diff_script.to_str().unwrap()],
+            );
+        }
+        #[cfg(windows)]
+        {
+            let fsm_cmd = format!("cmd /c echo hit > \"{}\"", fsm_canary.display());
+            let diff_cmd = format!("cmd /c echo hit > \"{}\"", diff_canary.display());
+            git_in(tmp.path(), &["config", "core.fsmonitor", &fsm_cmd]);
+            git_in(tmp.path(), &["config", "diff.external", &diff_cmd]);
+        }
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert!(!fsm_canary.exists(), "core.fsmonitor canary must not run");
+        assert!(!diff_canary.exists(), "diff.external canary must not run");
+    }
+
+    #[test]
+    fn git_runner_does_not_rewrite_index() {
+        let tmp = TempDir::new("index");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("a.txt"), "v1\n").unwrap();
+        git_in(tmp.path(), &["add", "a.txt"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        let index_path = tmp.path().join(".git").join("index");
+        let before_bytes = fs::read(&index_path).unwrap();
+        let before_mtime = fs::metadata(&index_path).unwrap().modified().unwrap();
+
+        fs::write(tmp.path().join("a.txt"), "v2\n").unwrap();
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+
+        let after_bytes = fs::read(&index_path).unwrap();
+        let after_mtime = fs::metadata(&index_path).unwrap().modified().unwrap();
+        assert_eq!(before_bytes, after_bytes);
+        assert_eq!(before_mtime, after_mtime);
+    }
+
+    #[test]
+    fn git_runner_kills_on_timeout() {
+        let tmp = TempDir::new("timeout");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            let fake_git = bin_dir.join("git");
+            fs::write(&fake_git, "#!/bin/sh\nexec sleep 30\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_git).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_git, perms).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let fake_git = bin_dir.join("git.cmd");
+            fs::write(&fake_git, "@echo off\r\nping -n 31 127.0.0.1 >nul\r\n").unwrap();
+        }
+
+        let mut paths = vec![bin_dir];
+        if let Some(sys) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&sys));
+        }
+        let joined = std::env::join_paths(paths).unwrap();
+        let runner = GitRunner::with_limits(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(400),
+            WS_GIT_MAX_OUTPUT,
+            WS_GIT_MAX_STDERR,
+        )
+        .with_path_override(joined);
+
+        let start = Instant::now();
+        let err = runner.run(&["status"]).expect_err("must time out");
+        let elapsed = start.elapsed();
+        assert_eq!(err, GitFailure::Timeout);
+        assert!(
+            elapsed < Duration::from_secs(7),
+            "timeout must kill quickly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn git_runner_caps_output() {
+        let tmp = TempDir::new("cap");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("big.txt"), "x".repeat(4096)).unwrap();
+        git_in(tmp.path(), &["add", "big.txt"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        let runner = GitRunner::with_limits(
+            tmp.path().to_path_buf(),
+            Duration::from_secs(5),
+            256,
+            WS_GIT_MAX_STDERR,
+        );
+        let err = runner
+            .run(&["show", "HEAD:big.txt"])
+            .expect_err("must hit output cap");
+        assert_eq!(err, GitFailure::OutputCap);
+    }
+
+    #[test]
+    fn status_lists_added_modified_deleted_untracked_sorted_by_path() {
+        let tmp = TempDir::new("basic");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("stats.py"), "a = 1\nb = 2\n").unwrap();
+        fs::write(tmp.path().join("old.py"), "old = True\n").unwrap();
+        git_in(tmp.path(), &["add", "stats.py", "old.py"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        fs::write(tmp.path().join("notes.txt"), "hello\nworld\n").unwrap();
+        fs::write(tmp.path().join("stats.py"), "a = 1\nb = 3\nc = 4\n").unwrap();
+        fs::remove_file(tmp.path().join("old.py")).unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert_eq!(res.reason, None);
+        assert_eq!(res.base, "HEAD");
+        assert_eq!(res.total, 3);
+        assert!(!res.truncated);
+        assert_eq!(res.hidden, 0);
+
+        let paths: Vec<_> = res.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["notes.txt", "old.py", "stats.py"]);
+
+        assert_eq!(res.files[0].status, WsStatus::Added);
+        assert_eq!(res.files[0].kind, WsKind::Text);
+        assert_eq!(res.files[0].added, Some(2));
+        assert_eq!(res.files[0].removed, Some(0));
+        assert_eq!(res.files[0].fp.len(), 16);
+
+        assert_eq!(res.files[1].status, WsStatus::Deleted);
+        assert_eq!(res.files[1].size, None);
+        assert_eq!(res.files[1].removed, Some(1));
+
+        assert_eq!(res.files[2].status, WsStatus::Modified);
+        assert_eq!(res.files[2].added, Some(2));
+        assert_eq!(res.files[2].removed, Some(1));
+    }
+
+    #[test]
+    fn status_uses_empty_tree_before_first_commit() {
+        let tmp = TempDir::new("empty_tree");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("first.txt"), "hi\n").unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert_eq!(res.base, "empty-tree");
+        assert_eq!(res.head_oid, None);
+        assert_eq!(res.total, 1);
+        assert_eq!(res.files[0].path, "first.txt");
+        assert_eq!(res.files[0].status, WsStatus::Added);
+    }
+
+    #[test]
+    fn status_reports_not_git_and_git_missing() {
+        let tmp = TempDir::new("not_git");
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(!res.available);
+        assert_eq!(res.reason, Some("not_git"));
+        assert!(res.files.is_empty());
+        assert_eq!(res.total, 0);
+
+        let empty_bin = tmp.path().join("empty_bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let runner_missing =
+            GitRunner::new(tmp.path().to_path_buf()).with_path_override(empty_bin.into_os_string());
+        let res_missing = compute_status(&runner_missing, None, &WsView::Live);
+        assert!(!res_missing.available);
+        assert_eq!(res_missing.reason, Some("git_missing"));
+    }
+
+    #[test]
+    fn status_in_repo_subdirectory_is_relative_and_ignores_outside_changes() {
+        let tmp = TempDir::new("subdir");
+        init_repo(tmp.path());
+        fs::create_dir_all(tmp.path().join("sub")).unwrap();
+        fs::create_dir_all(tmp.path().join("other")).unwrap();
+        fs::write(tmp.path().join("sub/a.txt"), "v1\n").unwrap();
+        fs::write(tmp.path().join("other/b.txt"), "v1\n").unwrap();
+        git_in(tmp.path(), &["add", "."]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        fs::write(tmp.path().join("sub/a.txt"), "v2\n").unwrap();
+        fs::write(tmp.path().join("other/b.txt"), "v2\n").unwrap();
+        fs::write(tmp.path().join("other/new.txt"), "outside\n").unwrap();
+
+        let runner = GitRunner::new(tmp.path().join("sub"));
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        let paths: Vec<_> = res.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt"]);
+    }
+
+    #[test]
+    fn status_digest_changes_on_same_counts_edit() {
+        let tmp = TempDir::new("digest_edit");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("stats.py"), "x = 0\n").unwrap();
+        git_in(tmp.path(), &["add", "."]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        fs::write(tmp.path().join("stats.py"), "x = 1\n").unwrap();
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let first = compute_status(&runner, None, &WsView::Live);
+
+        // Sigue siendo +1 -1, pero distinto contenido/tamaño.
+        fs::write(tmp.path().join("stats.py"), "x = 22\n").unwrap();
+        let second = compute_status(&runner, None, &WsView::Live);
+
+        assert_eq!(first.files[0].added, Some(1));
+        assert_eq!(first.files[0].removed, Some(1));
+        assert_eq!(second.files[0].added, Some(1));
+        assert_eq!(second.files[0].removed, Some(1));
+        assert_ne!(first.digest, second.digest);
+    }
+
+    #[test]
+    fn status_digest_stable_without_changes() {
+        let tmp = TempDir::new("digest_stable");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("a.txt"), "v1\n").unwrap();
+        git_in(tmp.path(), &["add", "."]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+        fs::write(tmp.path().join("a.txt"), "v2\n").unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let a = compute_status(&runner, None, &WsView::Live);
+        let b = compute_status(&runner, None, &WsView::Live);
+        assert_eq!(a.digest, b.digest);
+    }
+
+    #[test]
+    fn status_file_fp_changes_on_same_counts_edit_and_is_stable_otherwise() {
+        let tmp = TempDir::new("fp_edit");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("stats.py"), "x = 0\n").unwrap();
+        git_in(tmp.path(), &["add", "."]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        fs::write(tmp.path().join("stats.py"), "x = 1\n").unwrap();
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let first = compute_status(&runner, None, &WsView::Live);
+        let repeat = compute_status(&runner, None, &WsView::Live);
+        assert_eq!(first.files[0].fp, repeat.files[0].fp);
+
+        fs::write(tmp.path().join("stats.py"), "x = 222\n").unwrap();
+        let second = compute_status(&runner, None, &WsView::Live);
+        assert_ne!(first.files[0].fp, second.files[0].fp);
+    }
+
+    #[test]
+    fn status_hides_secret_like_ignored_and_fs_read_denied_paths_and_counts_them() {
+        let tmp = TempDir::new("hidden");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("notes.txt"), "ok\n").unwrap();
+        fs::write(tmp.path().join(".env"), "API_KEY=secret\n").unwrap();
+        fs::create_dir_all(tmp.path().join("snapshots")).unwrap();
+        fs::write(tmp.path().join("snapshots/snap.bin"), "ignored\n").unwrap();
+        fs::write(tmp.path().join("private.txt"), "denied\n").unwrap();
+
+        let mut policy = WorkspacePolicy::new(tmp.path().to_path_buf()).unwrap();
+        policy.permissions.deny.push("fs_read(private.txt)".into());
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, Some(&policy), &WsView::Live);
+        assert!(res.available);
+        let paths: Vec<_> = res.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["notes.txt"]);
+        assert_eq!(res.hidden, 3);
+    }
+
+    #[test]
+    fn status_caps_files_and_sets_truncated() {
+        let tmp = TempDir::new("cap_files");
+        init_repo(tmp.path());
+        for i in 0..2100 {
+            let name = format!("f_{i:04}.txt");
+            fs::write(tmp.path().join(name), "a\n").unwrap();
+        }
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert_eq!(res.files.len(), MAX_WS_FILES);
+        assert_eq!(res.total, 2100);
+        assert!(res.truncated);
+    }
+
+    #[test]
+    fn untracked_binary_and_too_large_are_classified_without_full_read() {
+        let tmp = TempDir::new("classify");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("big.txt"), "a".repeat(300 * 1024)).unwrap();
+        fs::write(tmp.path().join("bin.dat"), b"hello\0world").unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert_eq!(res.files.len(), 2);
+
+        let bin = res.files.iter().find(|f| f.path == "bin.dat").unwrap();
+        assert_eq!(bin.kind, WsKind::Binary);
+        assert_eq!(bin.added, None);
+        assert_eq!(bin.removed, None);
+
+        let big = res.files.iter().find(|f| f.path == "big.txt").unwrap();
+        assert_eq!(big.kind, WsKind::TooLarge);
+        assert_eq!(big.added, None);
+        assert_eq!(big.removed, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_listed_as_symlink_and_never_read() {
+        let tmp = TempDir::new("symlink");
+        let outside = TempDir::new("symlink_outside");
+        init_repo(tmp.path());
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "CANARY-OUTSIDE\n").unwrap();
+        std::os::unix::fs::symlink(&secret, tmp.path().join("link.txt")).unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert_eq!(res.files.len(), 1);
+        assert_eq!(res.files[0].path, "link.txt");
+        assert_eq!(res.files[0].kind, WsKind::Symlink);
+        assert_eq!(res.files[0].added, None);
+        assert_eq!(res.files[0].removed, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_directory_is_not_followed() {
+        let tmp = TempDir::new("symlink_dir");
+        let outside = TempDir::new("symlink_dir_outside");
+        init_repo(tmp.path());
+        fs::write(outside.path().join("canary.txt"), "DO-NOT-READ\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("link")).unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert!(
+            res.files.iter().all(|f| !f.path.starts_with("link/")),
+            "must never list paths under symlinked dir: {:?}",
+            res.files
+        );
+        if let Some(entry) = res.files.iter().find(|f| f.path == "link") {
+            assert_eq!(entry.kind, WsKind::Symlink);
+        }
+        // Verificación directa del guard de confinamiento con ruta hija sintética.
+        assert!(classify_untracked(tmp.path(), "link/canary.txt".to_string()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_never_opened() {
+        let tmp = TempDir::new("fifo");
+        init_repo(tmp.path());
+        let fifo = tmp.path().join("pipe_in");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let start = Instant::now();
+        let res = compute_status(&runner, None, &WsView::Live);
+        assert!(res.available);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "compute_status must never block on FIFO"
+        );
+        // También comprobar la clasificación directa del FIFO: no debe bloquearse ni abrirlo.
+        let classified = classify_untracked(tmp.path(), "pipe_in".to_string());
+        assert!(classified.is_some());
+        assert_eq!(classified.unwrap().kind, WsKind::Binary);
+    }
+}

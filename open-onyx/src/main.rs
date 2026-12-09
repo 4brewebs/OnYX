@@ -21,6 +21,7 @@ mod tui_palette;
 mod tui_views;
 mod vault;
 mod web;
+mod workspace_view;
 
 use std::collections::BTreeSet;
 use std::env;
