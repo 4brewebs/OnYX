@@ -2283,17 +2283,42 @@ mod tests {
         assert_eq!(env_map.get("LC_ALL"), Some(&"C"));
         assert_eq!(env_map.get("GIT_PAGER"), Some(&"cat"));
         assert_eq!(env_map.get("GIT_NO_LAZY_FETCH"), Some(&"1"));
-        assert!(env_map.contains_key("PATH"), "PATH must be kept");
-        assert!(env_map.contains_key("HOME"), "HOME must be kept");
-        assert!(
-            !env_map.contains_key("CARGO"),
-            "parent env must not leak into git: CARGO present"
+        assert_eq!(
+            env_map.get("PATH").copied(),
+            Some(fake_git_path(&fake_dir).as_str()),
+            "PATH must be the one set on the command"
         );
+        // HOME se copia solo si el proceso padre lo tiene (puede faltar en CI o
+        // en servicios); nunca se inventa.
+        let parent_home = std::env::var("HOME").ok();
+        assert_eq!(
+            env_map.get("HOME").copied(),
+            parent_home.as_deref(),
+            "HOME must be copied from the parent if and only if it is set there"
+        );
+        // Lista permitida: lo que fija `git_cmd` más lo que el propio `/bin/sh` del
+        // git falso añade al arrancar. Cualquier otra variable (CARGO*, RUST_*,
+        // GIT_DIR, GIT_INDEX_FILE, ...) sería una fuga del entorno del padre.
+        let allowed = [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_PAGER",
+            "GIT_NO_LAZY_FETCH",
+            "PWD",
+            "OLDPWD",
+            "SHLVL",
+            "_",
+        ];
+        let leaked: Vec<&&str> = env_map.keys().filter(|k| !allowed.contains(*k)).collect();
         assert!(
-            env_map
-                .keys()
-                .all(|k| !k.starts_with("JARVIS_") && !k.starts_with("HATCH_")),
-            "parent env must not leak into git: {env_text:?}"
+            leaked.is_empty(),
+            "parent env must not leak into git: {leaked:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
