@@ -333,7 +333,6 @@ fn workspace_path_with_quote_backslash_and_hash_round_trips() {
 /// ilegible: se pierde la confianza de TODOS los workspaces y no se puede confiar ninguno más.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: escape_toml_string no escapa \\n/\\r; un workspace con salto de línea en la ruta corrompe trusted_workspaces.toml y revoca la confianza de todos los demás (onyx-workspace/src/trust.rs:419, :445-447)"]
 fn workspace_path_with_newline_does_not_corrupt_the_store() {
     let env = Env::new("newline");
     let good = env.workspace("good");

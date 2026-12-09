@@ -443,7 +443,10 @@ fn write_trust_records(path: &Path, records: &[WorkspaceTrustRecord]) -> Result<
 }
 
 fn escape_toml_string(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn parse_quoted_toml_string(raw: &str) -> Result<String, String> {
