@@ -254,23 +254,47 @@ const CHECKPOINT_GIT_TIMEOUTS: CheckpointGitTimeouts = CheckpointGitTimeouts {
 /// Construye un comando `git` endurecido para checkpoint y restore (FIX-102).
 ///
 /// Un repositorio hostil puede fijar en su `.git/config` programas que git
-/// ejecutaría por sí mismo (`core.fsmonitor`, `diff.external`, textconv,
-/// pagers, ...), así que ningún proceso git del checkpoint hereda la
-/// configuración del repositorio, del usuario ni del sistema:
-/// `env_clear()` y solo se copian `PATH` y `HOME` (en Windows también
-/// `SystemRoot` y `TEMP`), `GIT_CONFIG_NOSYSTEM=1`,
-/// `GIT_CONFIG_GLOBAL` apunta al dispositivo nulo, y se fijan por línea de
-/// comandos `-c core.fsmonitor=false -c core.untrackedCache=false
-/// -c diff.external= -c color.ui=false`. La entrada estándar es nula y el
-/// directorio de trabajo es `root`. Quien necesite un índice temporal añade
-/// `GIT_INDEX_FILE` después (tras el `env_clear` de aquí).
+/// ejecutaría por sí mismo. Este helper **no** aísla la configuración del
+/// repositorio (git sigue leyendo `.git/config`, `config.worktree` y sus
+/// `include.path`); lo que hace es:
+///
+/// - `env_clear()` y copia del padre solo `PATH` y `HOME` (y, en Windows,
+///   `SystemRoot` y `TEMP`), cada una solo si existe; así no se heredan
+///   `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, etc.
+/// - Fija `LANG=C`, `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`,
+///   `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` al dispositivo nulo
+///   (`/dev/null`, `NUL` en Windows), `GIT_PAGER=cat` y `GIT_NO_LAZY_FETCH=1`.
+/// - Sobrescribe por línea de comandos (máxima precedencia)
+///   `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external=
+///   -c color.ui=false`. `diff.external=` es defensa en profundidad: ningún
+///   comando de checkpoint/restore produce hoy un diff.
+/// - Entrada estándar nula y directorio de trabajo `root`.
+///
+/// Los drivers `filter.<x>` del repositorio se neutralizan aparte, en
+/// [`checkpoint_git_cmd`] (requieren leer la config del repo primero). Quien
+/// necesite un índice temporal añade `GIT_INDEX_FILE` después (tras el
+/// `env_clear` de aquí).
+///
+/// Efectos conocidos:
+///
+/// - Con `GIT_CONFIG_GLOBAL` nulo se pierde también el `safe.directory` del
+///   usuario: en un repo de otro propietario git rechaza operar («dubious
+///   ownership») y el checkpoint queda en `None` (sin checkpoint, no se ejecuta
+///   nada del repo).
+/// - `GIT_CONFIG_GLOBAL` existe desde git 2.32: con un git anterior la config
+///   global del usuario (`~/.gitconfig`) sí se lee. Los `-c` de arriba y la
+///   neutralización de filtros siguen aplicando, porque la línea de comandos
+///   prevalece y los filtros se enumeran de la config efectiva.
+/// - `GIT_NO_LAZY_FETCH` existe desde git 2.44; antes, un repo *partial clone*
+///   podría intentar traer objetos de su remoto.
 pub(crate) fn git_cmd(root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
+    // `var_os`: un `PATH`/`HOME` no UTF-8 se copia tal cual en vez de perderse.
+    if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::var_os("HOME") {
         cmd.env("HOME", home);
     }
     #[cfg(test)]
@@ -280,10 +304,10 @@ pub(crate) fn git_cmd(root: &Path) -> Command {
         }
     });
     if cfg!(windows) {
-        if let Ok(system_root) = std::env::var("SystemRoot") {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
             cmd.env("SystemRoot", system_root);
         }
-        if let Ok(temp) = std::env::var("TEMP") {
+        if let Some(temp) = std::env::var_os("TEMP") {
             cmd.env("TEMP", temp);
         }
     }
