@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use onyx_workspace::{PermissionDecision, WorkspacePolicy, is_secret_like_rel_path};
+use onyx_workspace::{PermissionDecision, WorkspacePolicy, is_secret_like_rel_path, scrub_secrets};
 use serde::Serialize;
 
 pub const MAX_WS_FILES: usize = 2000;
@@ -376,6 +376,8 @@ pub struct WsFile {
     pub fp: String,
     #[serde(skip_serializing)]
     mtime_ns: Option<i128>,
+    #[serde(skip_serializing)]
+    untracked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -747,6 +749,7 @@ fn classify_tracked(
             removed,
             fp,
             mtime_ns: None,
+            untracked: false,
         };
     }
 
@@ -762,6 +765,7 @@ fn classify_tracked(
                 removed: None,
                 fp,
                 mtime_ns: None,
+                untracked: false,
             }
         }
         SafePathState::SymlinkLeaf(meta) => {
@@ -777,6 +781,7 @@ fn classify_tracked(
                 removed: None,
                 fp,
                 mtime_ns,
+                untracked: false,
             }
         }
         SafePathState::NonRegular(meta) => {
@@ -792,6 +797,7 @@ fn classify_tracked(
                 removed: None,
                 fp,
                 mtime_ns,
+                untracked: false,
             }
         }
         SafePathState::RegularFile(_, meta) => {
@@ -818,6 +824,7 @@ fn classify_tracked(
                 removed,
                 fp,
                 mtime_ns,
+                untracked: false,
             }
         }
         SafePathState::MissingOrInvalid => {
@@ -841,6 +848,7 @@ fn classify_tracked(
                 removed,
                 fp,
                 mtime_ns: None,
+                untracked: false,
             }
         }
     }
@@ -864,6 +872,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                 removed: None,
                 fp,
                 mtime_ns,
+                untracked: true,
             })
         }
         SafePathState::NonRegular(meta) => {
@@ -880,6 +889,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                 removed: None,
                 fp,
                 mtime_ns,
+                untracked: true,
             })
         }
         SafePathState::RegularFile(full_path, meta) => {
@@ -896,6 +906,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     removed: None,
                     fp,
                     mtime_ns,
+                    untracked: true,
                 });
             }
 
@@ -910,6 +921,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     removed: None,
                     fp,
                     mtime_ns,
+                    untracked: true,
                 });
             };
             let mut buf = Vec::new();
@@ -925,6 +937,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     removed: None,
                     fp,
                     mtime_ns,
+                    untracked: true,
                 });
             }
             if buf.len() as u64 > MAX_WS_FILE_BYTES {
@@ -938,6 +951,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     removed: None,
                     fp,
                     mtime_ns,
+                    untracked: true,
                 });
             }
             if is_binary_bytes(&buf) {
@@ -951,6 +965,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     removed: None,
                     fp,
                     mtime_ns,
+                    untracked: true,
                 });
             }
             let lines = count_lines(&buf);
@@ -966,6 +981,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                 removed,
                 fp,
                 mtime_ns,
+                untracked: true,
             })
         }
     }
@@ -1407,6 +1423,314 @@ impl WorkspaceWatch {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Diff de un fichero modificado (`GET /api/v1/workspace/diff`) — SDD U1 diff
+// ---------------------------------------------------------------------------
+
+const MAX_REL_PATH_BYTES: usize = 4096;
+const LINE_TRUNCATED_SUFFIX: &str = "… (line truncated)";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiffError {
+    BadPath,
+    NotChanged,
+    Git(GitFailure),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffResult {
+    pub path: String,
+    pub status: WsStatus,
+    pub kind: WsKind,
+    pub truncated: bool,
+    pub redacted: bool,
+    pub diff: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LiveDiffResponse<'a> {
+    schema: &'static str,
+    boot: &'a str,
+    rev: u64,
+    view: LiveViewTag,
+    view_id: String,
+    path: &'a str,
+    status: WsStatus,
+    kind: WsKind,
+    truncated: bool,
+    redacted: bool,
+    diff: Option<&'a str>,
+}
+
+pub fn serialize_live_diff(boot: &str, rev: u64, result: &DiffResult) -> String {
+    let payload = LiveDiffResponse {
+        schema: "onyx.web.workspace.v1",
+        boot,
+        rev,
+        view: LiveViewTag { kind: "live" },
+        view_id: format!("live:{boot}:{rev}"),
+        path: &result.path,
+        status: result.status,
+        kind: result.kind,
+        truncated: result.truncated,
+        redacted: result.redacted,
+        diff: result.diff.as_deref(),
+    };
+    serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1 diff")
+}
+
+fn is_clean_rel_path(p: &str) -> bool {
+    if p.is_empty()
+        || p.len() > MAX_REL_PATH_BYTES
+        || p.contains('\0')
+        || p.contains('\\')
+        || p.starts_with('/')
+        || p.starts_with('-')
+    {
+        return false;
+    }
+    for comp in p.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+fn percent_decode_once(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Valida una ruta relativa ya decodificada de la query (`bad_path` en 400).
+/// También rechaza dobles codificaciones que oculten traversal (`%252e%252e%252f...`).
+pub fn validate_rel_path(p: &str) -> Result<(), DiffError> {
+    if !is_clean_rel_path(p) {
+        return Err(DiffError::BadPath);
+    }
+    let decoded_again = percent_decode_once(p);
+    if decoded_again != p && !is_clean_rel_path(&decoded_again) {
+        return Err(DiffError::BadPath);
+    }
+    Ok(())
+}
+
+/// Calcula el diff unificado (con cabeceras eliminadas, secretos redactados y límites aplicados)
+/// de un fichero perteneciente al conjunto `members`.
+pub fn compute_diff(
+    runner: &GitRunner,
+    policy: Option<&WorkspacePolicy>,
+    view: &WsView,
+    members: &StatusResult,
+    path: &str,
+) -> Result<DiffResult, DiffError> {
+    validate_rel_path(path)?;
+    if !matches!(view, WsView::Live) {
+        return Err(DiffError::NotChanged);
+    }
+    if !members.available {
+        return Err(DiffError::NotChanged);
+    }
+    let member = members
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .ok_or(DiffError::NotChanged)?;
+
+    if is_hidden_path(runner.root(), path, policy) {
+        return Err(DiffError::NotChanged);
+    }
+
+    if member.kind != WsKind::Text {
+        return Ok(DiffResult {
+            path: member.path.clone(),
+            status: member.status,
+            kind: member.kind,
+            truncated: false,
+            redacted: false,
+            diff: None,
+        });
+    }
+
+    let raw_diff = if member.untracked {
+        match synthesize_untracked_diff(runner.root(), path)? {
+            SynthesizedUntracked::Text(diff) => diff,
+            SynthesizedUntracked::NonText(kind) => {
+                return Ok(DiffResult {
+                    path: member.path.clone(),
+                    status: member.status,
+                    kind,
+                    truncated: false,
+                    redacted: false,
+                    diff: None,
+                });
+            }
+        }
+    } else {
+        let base_oid = if members.base == "HEAD" {
+            members
+                .head_oid
+                .clone()
+                .unwrap_or_else(|| "HEAD".to_string())
+        } else {
+            let out = runner
+                .run(&["hash-object", "-t", "tree", "--stdin"])
+                .map_err(DiffError::Git)?;
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let out = runner
+            .run(&[
+                "diff",
+                "-U3",
+                "--no-color",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--relative",
+                &base_oid,
+                "--",
+                path,
+            ])
+            .map_err(DiffError::Git)?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        strip_diff_headers(&text)
+    };
+
+    let (bounded, redacted, truncated) = redact_and_bound_diff(&raw_diff);
+    Ok(DiffResult {
+        path: member.path.clone(),
+        status: member.status,
+        kind: member.kind,
+        truncated,
+        redacted,
+        diff: Some(bounded),
+    })
+}
+
+enum SynthesizedUntracked {
+    Text(String),
+    NonText(WsKind),
+}
+
+fn synthesize_untracked_diff(root: &Path, path: &str) -> Result<SynthesizedUntracked, DiffError> {
+    match inspect_confined_path(root, path) {
+        SafePathState::SymlinkParent | SafePathState::SymlinkLeaf(_) => {
+            Ok(SynthesizedUntracked::NonText(WsKind::Symlink))
+        }
+        SafePathState::NonRegular(_) => Ok(SynthesizedUntracked::NonText(WsKind::Binary)),
+        SafePathState::MissingOrInvalid => Err(DiffError::NotChanged),
+        SafePathState::RegularFile(full_path, meta) => {
+            if meta.len() > MAX_WS_FILE_BYTES {
+                return Ok(SynthesizedUntracked::NonText(WsKind::TooLarge));
+            }
+            let f = File::open(&full_path).map_err(|_| DiffError::NotChanged)?;
+            let mut buf = Vec::new();
+            let limit = MAX_WS_FILE_BYTES + 1;
+            f.take(limit)
+                .read_to_end(&mut buf)
+                .map_err(|_| DiffError::NotChanged)?;
+            if buf.len() as u64 > MAX_WS_FILE_BYTES {
+                return Ok(SynthesizedUntracked::NonText(WsKind::TooLarge));
+            }
+            if is_binary_bytes(&buf) {
+                return Ok(SynthesizedUntracked::NonText(WsKind::Binary));
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.is_empty() {
+                return Ok(SynthesizedUntracked::Text(String::new()));
+            }
+            let mut out = format!("@@ -0,0 +1,{} @@\n", lines.len());
+            for line in lines {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+            Ok(SynthesizedUntracked::Text(out))
+        }
+    }
+}
+
+fn strip_diff_headers(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_hunks = false;
+    for line in raw.lines() {
+        if !in_hunks {
+            if line.starts_with("@@") {
+                in_hunks = true;
+            } else {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn redact_and_bound_diff(raw: &str) -> (String, bool, bool) {
+    let mut out = String::new();
+    let mut redacted = false;
+    let mut truncated = false;
+    let suffix_chars = LINE_TRUNCATED_SUFFIX.chars().count();
+    let max_prefix_chars = MAX_WS_LINE_CHARS.saturating_sub(suffix_chars);
+
+    for (emitted_lines, line) in raw.lines().enumerate() {
+        // 1. Redactar secretos por línea manteniendo el signo inicial (`+`, `-`, ` `).
+        let (prefix, content) =
+            if line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
+                (&line[..1], &line[1..])
+            } else {
+                ("", line)
+            };
+        let scrubbed = scrub_secrets(content);
+        let replaced = scrubbed.replace("[REDACTED]", WS_REDACTION_MARK);
+        if scrubbed != content || replaced != scrubbed {
+            redacted = true;
+        }
+        let mut rendered = String::with_capacity(prefix.len() + replaced.len());
+        rendered.push_str(prefix);
+        rendered.push_str(&replaced);
+
+        // 2. Truncar líneas demasiado largas tras la redacción.
+        if rendered.chars().count() > MAX_WS_LINE_CHARS {
+            let cut: String = rendered.chars().take(max_prefix_chars).collect();
+            rendered = format!("{cut}{LINE_TRUNCATED_SUFFIX}");
+            truncated = true;
+        }
+
+        // 3. Tope de líneas y bytes tras la redacción.
+        if emitted_lines >= MAX_WS_DIFF_LINES {
+            truncated = true;
+            break;
+        }
+        let needed = rendered.len() + 1;
+        if out.len().saturating_add(needed) > MAX_WS_DIFF_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push_str(&rendered);
+        out.push('\n');
+    }
+
+    (out, redacted, truncated)
 }
 
 #[cfg(test)]
@@ -2044,5 +2368,184 @@ mod tests {
             "onyx-ws-watch must join within 1 s, took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn diff_rejects_bad_paths() {
+        let tmp = TempDir::new("diff_bad_paths");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("ok.txt"), "hi\n").unwrap();
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+
+        let sentinel = Path::new("/tmp/x");
+        let sentinel_existed_before = sentinel.exists();
+
+        let bad_cases = [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "./a",
+            "-x",
+            "--output=/tmp/x",
+            "a\0b",
+            "a\\b",
+            "%2e%2e%2fsecret",
+        ];
+        for bad in bad_cases {
+            assert_eq!(
+                validate_rel_path(bad),
+                Err(DiffError::BadPath),
+                "expected BadPath for {bad:?}"
+            );
+            assert_eq!(
+                compute_diff(&runner, None, &WsView::Live, &status, bad),
+                Err(DiffError::BadPath),
+                "compute_diff must reject {bad:?}"
+            );
+        }
+        let too_long = "a".repeat(MAX_REL_PATH_BYTES + 1);
+        assert_eq!(validate_rel_path(&too_long), Err(DiffError::BadPath));
+        if !sentinel_existed_before {
+            assert!(!sentinel.exists(), "/tmp/x must never be created");
+        }
+    }
+
+    #[test]
+    fn diff_rejects_paths_not_in_changeset() {
+        let tmp = TempDir::new("diff_not_changed");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("README.md"), "hello\n").unwrap();
+        git_in(tmp.path(), &["add", "README.md"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+        assert_eq!(
+            compute_diff(&runner, None, &WsView::Live, &status, "README.md"),
+            Err(DiffError::NotChanged)
+        );
+    }
+
+    #[test]
+    fn diff_strips_headers_and_starts_at_hunk() {
+        let tmp = TempDir::new("diff_headers");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("stats.py"), "a\nb\nc\n").unwrap();
+        git_in(tmp.path(), &["add", "stats.py"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+        fs::write(tmp.path().join("stats.py"), "a\nB\nc\nd\n").unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+        let res = compute_diff(&runner, None, &WsView::Live, &status, "stats.py").unwrap();
+        assert_eq!(res.status, WsStatus::Modified);
+        assert_eq!(res.kind, WsKind::Text);
+        assert!(!res.truncated);
+        assert!(!res.redacted);
+        let diff = res.diff.expect("text diff");
+        assert_eq!(diff, "@@ -1,3 +1,4 @@\n a\n-b\n+B\n c\n+d\n");
+        assert!(!diff.contains("diff --git"));
+        assert!(!diff.contains("+++ "));
+        assert!(!diff.contains("--- "));
+    }
+
+    #[test]
+    fn diff_synthesizes_untracked_file() {
+        let tmp = TempDir::new("diff_untracked");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("notes.txt"), "hello\n").unwrap();
+        fs::write(tmp.path().join("bin.dat"), b"a\0b").unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+
+        let res = compute_diff(&runner, None, &WsView::Live, &status, "notes.txt").unwrap();
+        assert_eq!(res.status, WsStatus::Added);
+        assert_eq!(res.kind, WsKind::Text);
+        assert_eq!(res.diff.as_deref(), Some("@@ -0,0 +1,1 @@\n+hello\n"));
+
+        let bin = compute_diff(&runner, None, &WsView::Live, &status, "bin.dat").unwrap();
+        assert_eq!(bin.kind, WsKind::Binary);
+        assert_eq!(bin.diff, None);
+    }
+
+    #[test]
+    fn diff_truncates_bytes_lines_and_long_lines() {
+        let tmp = TempDir::new("diff_truncate");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("huge.txt"), "header\n").unwrap();
+        git_in(tmp.path(), &["add", "huge.txt"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        let mut modified = format!("{}\n", "x".repeat(10_000));
+        for i in 0..5000 {
+            modified.push_str(&format!("new_line_{i:04}_payload_padding_for_bytes\n"));
+        }
+        fs::write(tmp.path().join("huge.txt"), &modified).unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+        let res = compute_diff(&runner, None, &WsView::Live, &status, "huge.txt").unwrap();
+        assert!(res.truncated);
+        let diff = res.diff.unwrap();
+        assert!(diff.len() <= MAX_WS_DIFF_BYTES);
+        assert!(diff.lines().count() <= MAX_WS_DIFF_LINES);
+        assert!(
+            diff.lines().any(|l| l.ends_with(LINE_TRUNCATED_SUFFIX)),
+            "long line must end with truncation suffix"
+        );
+    }
+
+    #[test]
+    fn diff_scrubs_secrets_and_sets_redacted() {
+        let tmp = TempDir::new("diff_scrub");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("config.py"), "key = none\n").unwrap();
+        git_in(tmp.path(), &["add", "config.py"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+        fs::write(
+            tmp.path().join("config.py"),
+            "key = sk-abcdefghijklmnopqrstuvwxyz\n",
+        )
+        .unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+        let res = compute_diff(&runner, None, &WsView::Live, &status, "config.py").unwrap();
+        assert!(res.redacted);
+        let diff = res.diff.unwrap();
+        assert!(
+            diff.contains(&format!("+key = {WS_REDACTION_MARK}")),
+            "got diff:\n{diff}"
+        );
+    }
+
+    #[test]
+    fn diff_replaces_redacted_with_presentation_mark() {
+        let (out, redacted, truncated) =
+            redact_and_bound_diff("@@ -1,1 +1,1 @@\n+token = sk-abcdefghijklmnopqrstuvwxyz\n");
+        assert!(redacted);
+        assert!(!truncated);
+        assert!(out.contains(&format!("+token = {WS_REDACTION_MARK}")));
+        assert!(!out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn diff_never_emits_raw_secret() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+        let (out, redacted, _) =
+            redact_and_bound_diff(&format!("@@ -1,1 +1,1 @@\n-old = 1\n+new = {secret}\n"));
+        assert!(redacted);
+        assert!(!out.contains(secret));
+        assert!(!out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn scrub_secrets_token_unchanged_outside_panel() {
+        let scrubbed = scrub_secrets("key = sk-abcdefghijklmnopqrstuvwxyz");
+        assert!(scrubbed.contains("[REDACTED]"));
+        assert!(!scrubbed.contains(WS_REDACTION_MARK));
     }
 }
