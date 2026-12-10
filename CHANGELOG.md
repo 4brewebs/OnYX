@@ -13,6 +13,10 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
   - `OnyxGraphLayout` (`buildModel` with incremental append & full rewind rebuild, `pairCalls`, ordinal compressed `axis` with gaps/milestones/`now`/pruned ghosts, `listModel`, `neighbors`, control/bidi label sanitising, and `onyx.graph.topology.v1` schema guard).
   - Shared `onyx.ui.v1` read-modify-write `localStorage` helpers in both `app.js` and `graph.js` (`graphView` only on `/graph`, preserving foreign keys and legacy keys).
   - Deterministic graph fixtures (`F1`, `F2` 500 concepts / 2 agents, `F3` 2000 concepts / 660 columns, `F-classic`, `hostile`), scenarios (`S1`–`S5`, `S-G`), WCAG/CSP/MutationObserver checks (`checks.js`), and Chrome headless Level H + Level C tests in `web_browser.rs`.
+- **2D DAW Lanes Grid, Run Grouping, Shared Inspector, Neighbors & Linear List View (`open-onyx/web/{graph.html, graph.js, graph.css, graph-layout.js}`)**:
+  - Default `role="grid"` 2D Lanes view (zero `<svg>` inside `#gb-grid`, rows per `(lane, agent)` ordered root first, 7 non-colour border+glyph+text state cues, closed 4-category Concept Shelf with single active filter, roving-focus spatial keyboard model, `#gb-sr-status` single live region, WCAG contrast in light/dark themes, `forced-colors`, `prefers-reduced-motion`, and 360×740 mobile touch layout).
+  - Run grouping (`OnyxGraphLayout.runs`/`runKey`, K = 5) collapsing consecutive uniform calls/`say` messages into stacked-tab cells while breaking on attention states and milestones, keeping selected members visible, and preserving horizontal scroll anchor on expand/collapse.
+  - Signature-gated shared Inspector (0 mutations over unchanged SSE frames; abortable parallel Call/Result detail fetches; honest stale-selection notice; 22rem aside ≥48rem / modal `<dialog id="gb-insp-sheet">` on mobile; native `<dialog id="gb-confirm">` replacing `window.confirm`), distance-1 `#gb-neighbors` (8-item cap + `"Show N more"` + cross-view jump), and native linear `<section>`/`<ol>` List view with ±80 render window.
 
 ### Added (`onyx-workspace` & `open-onyx` — `fs_delete` and read-only `timeline_info` tools)
 
