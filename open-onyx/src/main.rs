@@ -69,7 +69,7 @@ use subagent::{
     ResponderFactory, SUBAGENT_PROPOSAL_CMD_PREFIX, SubagentHandle, SubagentManager,
     SubagentManagerDriver,
 };
-use time_debug::{TimeDebugSnapshotStore, TimeDebugState};
+use time_debug::{TimeDebugSnapshotStore, TimeDebugState, TimelineInfoContext};
 use tui::TuiDriver;
 use vault::{
     auto_save_from_env, ensure_vault_gitignore, resolve_fork_dir, resolve_read_snapshot_dir,
@@ -1584,6 +1584,13 @@ fn launch_interactive_chat(
         .with_ready_flag(Arc::clone(&bridge_ready))
         .with_proactive_notifications(true)
         .with_restore_epoch(Arc::clone(&restore_epoch))
+        .with_timeline_context(TimelineInfoContext {
+            workspace_root: Some(cli.workspace.clone()),
+            time_debug: Some(time_debug.clone()),
+            snapshot_store: shared_store.clone(),
+            snapshot_dir_fallback: effective_opts.snapshot_dir.clone(),
+            ws_vocab: Some(ws_vocab),
+        })
         .with_workspace_bridge(ws_bridge);
     let llm_in_flight = Arc::new(AtomicUsize::new(0));
     let llm_ready = Arc::new(AtomicBool::new(false));
@@ -1902,6 +1909,13 @@ fn launch_web_serve(
         .with_ready_flag(Arc::clone(&bridge_ready))
         .with_proactive_notifications(true)
         .with_restore_epoch(Arc::clone(&restore_epoch))
+        .with_timeline_context(TimelineInfoContext {
+            workspace_root: Some(cli.workspace.clone()),
+            time_debug: Some(time_debug.clone()),
+            snapshot_store: shared_store.clone(),
+            snapshot_dir_fallback: effective_opts.snapshot_dir.clone(),
+            ws_vocab: Some(ws_vocab),
+        })
         .with_workspace_bridge(ws_bridge);
     let llm_in_flight = Arc::new(AtomicUsize::new(0));
     let llm_ready = Arc::new(AtomicBool::new(false));
@@ -2331,6 +2345,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sub_driver = SubagentManagerDriver::new(host.vocab(), sub_handle)
                 .with_policy(policy.clone())
                 .with_proactive_notifications(false)
+                .with_timeline_context(TimelineInfoContext {
+                    workspace_root: Some(cli.workspace.clone()),
+                    time_debug: None,
+                    snapshot_store: None,
+                    snapshot_dir_fallback: run_opts.snapshot_dir.clone(),
+                    ws_vocab: Some(ws_vocab),
+                })
                 .with_workspace_bridge(ws_bridge);
             let telemetry = SessionTelemetryHandle::new(&llm.model, llm.api_base.is_some());
             let mut driver = RecordingBridge::new(

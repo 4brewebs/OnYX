@@ -16,7 +16,7 @@ use crate::state::{
     normalize_rel_path, restore_git_tree_checkpoint_for_targets, undone_effects,
 };
 use crate::tools::{
-    WorkspaceTools, is_async_subagent_tool, spawn_agent_is_isolated,
+    WorkspaceTools, is_async_subagent_tool, is_host_timeline_tool, spawn_agent_is_isolated,
     spawn_subagent_driver_from_args,
 };
 use crate::worktree::{
@@ -833,7 +833,10 @@ impl PlatformDriver for WorkspaceToolBridge {
             inner.present(graph, surfaces);
         }
         for (agent, request, pending) in pending_tool_calls(graph, &self.vocab) {
-            if pending.tool == "spawn_agent" || is_async_subagent_tool(&pending.tool) {
+            if pending.tool == "spawn_agent"
+                || is_async_subagent_tool(&pending.tool)
+                || is_host_timeline_tool(&pending.tool)
+            {
                 continue;
             }
             if !self.dispatched.insert((agent.0, request)) {
@@ -902,26 +905,27 @@ impl PlatformDriver for WorkspaceToolBridge {
             let outcome = match self.validate_policy(graph, &pending.tool, &pending.args) {
                 Ok(()) => {
                     executed = true;
-                    let captured_ckpt = if matches!(pending.tool.as_str(), "fs_write" | "fs_edit") {
-                        let ckpt = capture_git_tree_checkpoint(&self.tools.policy().root);
-                        if let (Some((head, tree)), Some(cp_map)) = (&ckpt, &self.checkpoints) {
-                            let parsed: JsonValue =
-                                serde_json::from_str(&pending.args).unwrap_or(JsonValue::Null);
-                            let path = parsed
-                                .get("path")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown");
-                            if let Ok(mut guard) = cp_map.lock() {
-                                guard.insert(
-                                    (agent.0, pending.tool.clone(), normalize_rel_path(path)),
-                                    (head.clone(), tree.clone()),
-                                );
+                    let captured_ckpt =
+                        if matches!(pending.tool.as_str(), "fs_write" | "fs_edit" | "fs_delete") {
+                            let ckpt = capture_git_tree_checkpoint(&self.tools.policy().root);
+                            if let (Some((head, tree)), Some(cp_map)) = (&ckpt, &self.checkpoints) {
+                                let parsed: JsonValue =
+                                    serde_json::from_str(&pending.args).unwrap_or(JsonValue::Null);
+                                let path = parsed
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown");
+                                if let Ok(mut guard) = cp_map.lock() {
+                                    guard.insert(
+                                        (agent.0, pending.tool.clone(), normalize_rel_path(path)),
+                                        (head.clone(), tree.clone()),
+                                    );
+                                }
                             }
-                        }
-                        ckpt
-                    } else {
-                        None
-                    };
+                            ckpt
+                        } else {
+                            None
+                        };
                     let tick_hint = if pending.tool == "fs_read" {
                         self.ws_vocab.as_ref().and_then(|wv| {
                             let parsed: JsonValue =

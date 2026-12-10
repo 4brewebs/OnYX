@@ -112,6 +112,12 @@ pub fn is_async_subagent_tool(tool: &str) -> bool {
     )
 }
 
+/// Indica si la herramienta es una inspección read-only del linaje temporal gestionada por el host
+/// (`open-onyx`) en lugar de `WorkspaceToolBridge`.
+pub fn is_host_timeline_tool(tool: &str) -> bool {
+    tool == "timeline_info"
+}
+
 /// Extrae el campo `driver` (opcional) de los argumentos JSON de `spawn_subagent` (`SDD-10` Fase 1).
 /// Devuelve `None` si el JSON no parsea, no hay campo `driver`, o el valor no es un string no vacío.
 pub fn spawn_subagent_driver_from_args(args_json: &str) -> Option<String> {
@@ -348,6 +354,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -372,6 +379,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -396,6 +404,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -416,6 +425,7 @@ impl WorkspaceTools {
                 "subagent_status",
                 "subagent_merge",
                 "subagent_discard",
+                "timeline_info",
             ]
         }
         #[cfg(not(feature = "scent"))]
@@ -425,6 +435,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -442,6 +453,7 @@ impl WorkspaceTools {
                 "subagent_status",
                 "subagent_merge",
                 "subagent_discard",
+                "timeline_info",
             ]
         }
     }
@@ -459,12 +471,30 @@ impl WorkspaceTools {
         &[
             "fs_write",
             "fs_edit",
+            "fs_delete",
             "shell_exec",
             "service_start",
             "service_stop",
             "service_exec",
             "subagent_merge",
         ]
+    }
+
+    pub fn timeline_info_schema() -> ToolSchema {
+        ToolSchema {
+            name: "timeline_info".into(),
+            description: "Inspect read-only metadata about the active session timeline, TimeFreeze cursor, recorded checkpoints, and vault fork lineage (never exposes raw snapshot blobs or host absolute paths).".into(),
+            parameters: json!({
+                "type": "OBJECT",
+                "properties": {
+                    "include_vault_sessions": {
+                        "type": "BOOLEAN",
+                        "description": "When true, also list short session labels present in `.onyx/vault/` (default false)."
+                    }
+                }
+            }),
+            requires_approval: false,
+        }
     }
 
     pub fn subagent_schema() -> ToolSchema {
@@ -567,6 +597,7 @@ impl WorkspaceTools {
         if include_subagents {
             out.push(Self::subagent_schema());
             out.extend(Self::async_subagent_schemas_with_drivers(driver_ids));
+            out.push(Self::timeline_info_schema());
         }
         out
     }
@@ -634,6 +665,18 @@ impl WorkspaceTools {
                                 "required": ["old_text", "new_text"]
                             }
                         }
+                    },
+                    "required": ["path"]
+                }),
+                requires_approval: true,
+            },
+            ToolSchema {
+                name: "fs_delete".into(),
+                description: "Delete a single regular file inside the workspace (blocked on directories, symlinks, `.git/`, and Control Plane paths; creates a pre-mutation Git checkpoint for `/undo`).".into(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": {
+                        "path": { "type": "STRING", "description": "Relative path of the regular file to delete inside the workspace." }
                     },
                     "required": ["path"]
                 }),
@@ -899,6 +942,11 @@ impl WorkspaceTools {
                 let args: FsEditArgs =
                     serde_json::from_str(raw).map_err(|e| format!("invalid fs_edit args: {e}"))?;
                 self.fs_edit(args)
+            }
+            "fs_delete" => {
+                let args: FsDeleteArgs = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid fs_delete args: {e}"))?;
+                self.fs_delete(args)
             }
             "code_search" => {
                 let args: CodeSearchArgs = serde_json::from_str(raw)
@@ -1225,6 +1273,13 @@ impl WorkspaceTools {
             obs.push_str(&block);
         }
         Ok(obs)
+    }
+
+    fn fs_delete(&self, args: FsDeleteArgs) -> Result<String, String> {
+        let (path, size_bytes) = self.policy.resolve_for_delete(&args.path)?;
+        fs::remove_file(&path).map_err(|e| format!("failed to delete `{}`: {e}", args.path))?;
+        self.invalidate_seen_file(&path);
+        Ok(format!("deleted {} ({} bytes)", args.path, size_bytes))
     }
 
     fn fs_edit(&self, args: FsEditArgs) -> Result<String, String> {
@@ -2040,6 +2095,11 @@ struct FsWriteArgs {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct FsDeleteArgs {
+    path: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct FsEditHunk {
     pub old_text: String,
@@ -2475,6 +2535,31 @@ pub fn preview_tool_diff(
                     lines.push(format!("... (+{} more lines)", new_lines.len() - show));
                 }
                 Some(lines.join("\n"))
+            }
+        }
+        "fs_delete" => {
+            let args: FsDeleteArgs = serde_json::from_str(args_json).ok()?;
+            let (resolved, size_bytes) = policy.resolve_for_delete(&args.path).ok()?;
+            let rel = args.path.trim().replace('\\', "/");
+            if let Ok(existing) = fs::read_to_string(&resolved) {
+                let old_lines: Vec<&str> = existing.lines().collect();
+                let mut lines = vec![
+                    format!("--- a/{rel}"),
+                    "+++ /dev/null".to_string(),
+                    format!("@@ -1,{} +0,0 @@", old_lines.len().max(1)),
+                ];
+                let show = old_lines.len().min(cap.saturating_sub(3));
+                for l in &old_lines[..show] {
+                    lines.push(format!("-{l}"));
+                }
+                if old_lines.len() > show {
+                    lines.push(format!("... (+{} more lines)", old_lines.len() - show));
+                }
+                Some(lines.join("\n"))
+            } else {
+                Some(format!(
+                    "--- a/{rel}\n+++ /dev/null\n(delete binary file, {size_bytes} bytes)"
+                ))
             }
         }
         _ => None,

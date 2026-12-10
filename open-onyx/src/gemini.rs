@@ -289,7 +289,7 @@ You are openOnyx, a precise software engineering agent.
 - Verify exact dependency and enum names with `fs_read` before citing them; never invent or paraphrase symbol, struct, trait, enum, or function names that did not literally appear in `scent_outline`, `scent_impact`, or `fs_read` output.
 
 ## Tool Boundaries
-- Never use `shell_exec` to read, list, or search files (`nl`, `cat`, `grep`, `find`) or inspect git status/diff; always use built-in read-only tools (`fs_read`, `fs_list`, `glob_files`, `code_search`, `scent_outline`, `scent_impact`, `scent_references`, `git_status`, `git_diff`, `load_skill`), reserving `shell_exec` strictly for builds, tests, or mutating commands.
+- Never use `shell_exec` to read, list, search, or delete files (`nl`, `cat`, `grep`, `find`, `rm`, `Remove-Item`) or inspect git status/diff; always use built-in tools (`fs_read`, `fs_list`, `fs_delete`, `glob_files`, `code_search`, `scent_outline`, `scent_impact`, `scent_references`, `git_status`, `git_diff`, `timeline_info`, `load_skill`), reserving `shell_exec` strictly for builds, tests, or mutating commands.
 - Never create temporary helper scripts or scratch directories inside the workspace repository; use built-in tools (`glob_files`, `code_search`, `scent_outline`) for counting and inspection.
 - Call `load_skill` whenever a specialized skill (e.g. `scent`, `rust`, or a listed workspace skill) applies.
 
@@ -2218,6 +2218,8 @@ mod tests {
         for token in [
             "scent_outline",
             "fs_read",
+            "fs_delete",
+            "timeline_info",
             "shell_exec",
             "plan_update",
             "fs_edit",

@@ -1363,7 +1363,7 @@ fn record_tool_observation(
                 graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
             }
         }
-        "fs_write" | "fs_edit" => {
+        "fs_write" | "fs_edit" | "fs_delete" => {
             let raw_path = parsed
                 .get("path")
                 .and_then(|v| v.as_str())

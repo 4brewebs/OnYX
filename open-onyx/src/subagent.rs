@@ -27,12 +27,13 @@ use onyx_workspace::{
     SubagentProposal, WorkspaceLedgerSystem, WorkspaceMode, WorkspaceModeHandle, WorkspacePolicy,
     WorkspaceToolBridge, WorkspaceTools, WorkspaceVocab, WorktreeHandle, WorktreeManager,
     WorktreeMergeOutcome, apply_impact_escalation, classify_merge_delta, is_async_subagent_tool,
-    is_control_plane_rel_path, scrub_secrets, validate_job_id,
+    is_control_plane_rel_path, is_host_timeline_tool, scrub_secrets, validate_job_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::external_driver::{ExternalDriverRunner, ExternalHarnessDriver};
+use crate::time_debug::{TimelineInfoContext, collect_timeline_info};
 
 /// Fábrica thread-safe para construir un `Responder` independiente por cada hilo de subagente.
 pub type ResponderFactory = Arc<dyn Fn() -> Box<dyn Responder> + Send + Sync>;
@@ -1564,6 +1565,12 @@ struct SubagentStatusArgs {
     job_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct TimelineInfoArgs {
+    #[serde(default)]
+    include_vault_sessions: bool,
+}
+
 #[derive(Deserialize)]
 struct SubagentJobIdArgs {
     job_id: String,
@@ -1602,6 +1609,8 @@ pub struct SubagentManagerDriver {
     /// `spawn_subagent` — entran en `last_completed_proposals` y, si `proactive_notifications`,
     /// se emiten como `IngressEvent::Command(encode_proposal_command(..))`.
     pending_isolated_proposals: Vec<SubagentProposal>,
+    /// Contexto read-only para despachar `timeline_info` sin exponer blobs del vault.
+    timeline_ctx: Option<TimelineInfoContext>,
 }
 
 impl SubagentManagerDriver {
@@ -1623,7 +1632,14 @@ impl SubagentManagerDriver {
             last_restore_epoch: 0,
             last_completed_proposals: Vec::new(),
             pending_isolated_proposals: Vec::new(),
+            timeline_ctx: None,
         }
+    }
+
+    /// Adjunta el contexto read-only de la línea temporal para la herramienta `timeline_info`.
+    pub fn with_timeline_context(mut self, ctx: TimelineInfoContext) -> Self {
+        self.timeline_ctx = Some(ctx);
+        self
     }
 
     /// Sustituye a `wrapping` para el `WorkspaceToolBridge` (`SDD-05` REQ-05.5): el puente
@@ -1792,6 +1808,25 @@ impl SubagentManagerDriver {
                     "message": msg,
                 })
                 .to_string())
+            }
+            "timeline_info" => {
+                if let Some(policy) = &self.policy {
+                    if policy.evaluate_permission("timeline_info", raw) == PermissionDecision::Deny
+                    {
+                        return Err(
+                            "blocked by permission policy (deny rule): `timeline_info`".to_string()
+                        );
+                    }
+                }
+                let args: TimelineInfoArgs = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid timeline_info args: {e}"))?;
+                let mut ctx = self.timeline_ctx.clone().unwrap_or_default();
+                if ctx.workspace_root.is_none() {
+                    ctx.workspace_root = self.policy.as_ref().map(|p| p.root.clone());
+                }
+                let snapshot = collect_timeline_info(&ctx, graph, args.include_vault_sessions);
+                serde_json::to_string(&snapshot)
+                    .map_err(|e| format!("failed to serialize timeline_info: {e}"))
             }
             other => Err(format!("unsupported async subagent tool `{other}`")),
         }
@@ -1963,7 +1998,7 @@ impl PlatformDriver for SubagentManagerDriver {
             inner.present(graph, surfaces);
         }
         for (agent, request, pending) in pending_tool_calls(graph, &self.vocab) {
-            if !is_async_subagent_tool(&pending.tool) {
+            if !is_async_subagent_tool(&pending.tool) && !is_host_timeline_tool(&pending.tool) {
                 continue;
             }
             if !self.dispatched.insert((agent.0, request)) {
@@ -4508,5 +4543,117 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn timeline_info_tool_dispatches_read_only_and_respects_deny_policy() {
+        assert!(WorkspaceTools::all_tool_names_with_subagents().contains(&"timeline_info"));
+        assert!(!WorkspaceTools::approval_required_names().contains(&"timeline_info"));
+        assert!(is_host_timeline_tool("timeline_info"));
+
+        let dir = init_temp_git_repo("timeline_info_driver");
+        let vault_sess = dir.join(".onyx").join("vault").join("main-run");
+        let vault_fork = dir.join(".onyx").join("vault").join("main-run.fork-t3");
+        fs::create_dir_all(&vault_sess).unwrap();
+        fs::create_dir_all(&vault_fork).unwrap();
+        crate::pack::PackSnapshotStore::new(&vault_sess)
+            .save_milestone(3, "tick", b"blob-root")
+            .unwrap();
+        crate::pack::PackSnapshotStore::new(&vault_fork)
+            .save_milestone(3, "tick", b"blob-fork")
+            .unwrap();
+
+        let shared = crate::pack::SharedPackStore::new(&vault_fork, None);
+        let td = crate::time_debug::TimeDebugState::new(Some(shared.clone()));
+        td.record_tick(3, b"tick3");
+
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let tools = WorkspaceTools::new(policy.clone());
+        let (mut host, ws_vocab) = build_host(1, AgentConfig::default(), None, None).unwrap();
+        host.spawn(&make_spec("inspect timeline", false, &[]));
+
+        let factory: ResponderFactory = Arc::new(|| Box::new(|_: &AgentView| None));
+        let mgr = SubagentManager::new(policy.clone(), 1, factory);
+        let ws_bridge = WorkspaceToolBridge::new(host.vocab(), tools)
+            .with_mode(WorkspaceMode::Plan)
+            .with_workspace_vocab(ws_vocab)
+            .wrapping(HeadlessDriver::new());
+        let sub_driver = SubagentManagerDriver::new(host.vocab(), mgr)
+            .with_policy(policy)
+            .with_mode_handle(WorkspaceModeHandle::new(WorkspaceMode::Plan))
+            .with_timeline_context(TimelineInfoContext {
+                workspace_root: Some(dir.clone()),
+                time_debug: Some(td),
+                snapshot_store: Some(shared),
+                snapshot_dir_fallback: None,
+                ws_vocab: Some(ws_vocab),
+            })
+            .with_workspace_bridge(ws_bridge);
+
+        let mut driver = RecordingBridge::new(host.vocab(), |req: &AgentView| {
+            if let Some((_, obs)) = req.memory.iter().find(|(k, _)| k == "observe") {
+                Some(Reply::done(req.agent, req.request, obs.clone()))
+            } else if req.memory.iter().any(|(k, _)| k == "call") {
+                None
+            } else {
+                Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "timeline_info",
+                    "{}",
+                ))
+            }
+        })
+        .wrapping(sub_driver);
+
+        assert!(host.run_until_settled(&mut driver, 32));
+        let aid = host.agents()[0];
+        assert_eq!(host.agent_state(aid), Some(AgentState::Done));
+        let obs = host.result(aid).expect("timeline_info observe");
+        let parsed: serde_json::Value = serde_json::from_str(&obs).expect("valid JSON");
+        assert_eq!(parsed["active_branch"], "main-run.fork-t3");
+        assert_eq!(parsed["lineage_root"], "main-run");
+        assert_eq!(parsed["fork_count"], 1);
+        assert_eq!(parsed["present_tick"], 3);
+
+        // Explicit deny rule blocks timeline_info.
+        let deny_policy =
+            WorkspacePolicy::new(&dir)
+                .unwrap()
+                .with_permissions(onyx_workspace::PermissionRules {
+                    deny: vec!["timeline_info(*)".into()],
+                    allow: vec![],
+                    ask: vec![],
+                });
+        let (mut host2, ws_vocab2) = build_host(1, AgentConfig::default(), None, None).unwrap();
+        host2.spawn(&make_spec("blocked timeline", false, &[]));
+        let factory2: ResponderFactory = Arc::new(|| Box::new(|_: &AgentView| None));
+        let mgr2 = SubagentManager::new(deny_policy.clone(), 1, factory2);
+        let ws_bridge2 =
+            WorkspaceToolBridge::new(host2.vocab(), WorkspaceTools::new(deny_policy.clone()))
+                .with_workspace_vocab(ws_vocab2)
+                .wrapping(HeadlessDriver::new());
+        let sub_driver2 = SubagentManagerDriver::new(host2.vocab(), mgr2)
+            .with_policy(deny_policy)
+            .with_workspace_bridge(ws_bridge2);
+        let mut driver2 = RecordingBridge::new(host2.vocab(), |req: &AgentView| {
+            if let Some((_, err)) = req.memory.iter().find(|(k, _)| k == "tool_error") {
+                Some(Reply::done(req.agent, req.request, err.clone()))
+            } else if req.memory.iter().any(|(k, _)| k == "call") {
+                None
+            } else {
+                Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "timeline_info",
+                    "{}",
+                ))
+            }
+        })
+        .wrapping(sub_driver2);
+        assert!(host2.run_until_settled(&mut driver2, 32));
+        let aid2 = host2.agents()[0];
+        let err = host2.result(aid2).expect("deny error recorded");
+        assert!(err.contains("deny rule"), "{err}");
     }
 }

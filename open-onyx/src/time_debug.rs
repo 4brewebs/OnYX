@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -40,7 +40,8 @@ use onyx_workspace::{
     restore_git_tree_checkpoint_for_targets,
 };
 
-use crate::pack::{SharedPackStore, default_fork_dir, fork_pack_until_tick};
+use crate::pack::{PackSnapshotStore, SharedPackStore, default_fork_dir, fork_pack_until_tick};
+use crate::vault::{VAULT_SUBAGENT_LOGS_DIR, VAULT_UNASSIGNED_DIR, vault_root};
 
 /// Capacidad por defecto del ring en RAM: 64 ticks.
 pub const DEFAULT_RING_CAPACITY: usize = 64;
@@ -409,6 +410,17 @@ impl TimeDebugState {
         let cur = self.cursor_tick.load(Ordering::Acquire);
         if !self.is_frozen() || cur >= prev_present {
             self.cursor_tick.store(new_present, Ordering::Release);
+        }
+    }
+
+    /// Resumen compacto del anillo RAM `(count, Option<[min_tick, max_tick]>)`.
+    pub fn ram_ring_summary(&self) -> (usize, Option<[u64; 2]>) {
+        if let Ok(ring) = self.ring.lock() {
+            let ticks = ring.ticks();
+            let range = ticks.first().zip(ticks.last()).map(|(&lo, &hi)| [lo, hi]);
+            (ticks.len(), range)
+        } else {
+            (0, None)
         }
     }
 
@@ -984,6 +996,286 @@ pub fn truncate_utf8_safe(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Read-only `timeline_info` metadata snapshot (zero raw blobs, zero host paths)
+// ---------------------------------------------------------------------------
+
+pub const TIMELINE_INFO_MAX_BRANCHES: usize = 64;
+pub const TIMELINE_INFO_MAX_MILESTONES: usize = 32;
+pub const TIMELINE_INFO_MAX_VAULT_SESSIONS: usize = 64;
+
+/// Contexto read-only compartido por el host para responder a la herramienta `timeline_info`.
+#[derive(Clone, Default)]
+pub struct TimelineInfoContext {
+    pub workspace_root: Option<PathBuf>,
+    pub time_debug: Option<TimeDebugState>,
+    pub snapshot_store: Option<SharedPackStore>,
+    pub snapshot_dir_fallback: Option<PathBuf>,
+    pub ws_vocab: Option<WorkspaceVocab>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineBranchMeta {
+    pub label: String,
+    pub parent: Option<String>,
+    pub fork_suffix: Option<String>,
+    pub is_active: bool,
+    pub milestones_count: usize,
+    pub first_tick: Option<u64>,
+    pub latest_tick: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineMilestoneMeta {
+    pub tick: u64,
+    pub tag: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineInfoSnapshot {
+    pub present_tick: u64,
+    pub cursor_tick: u64,
+    pub frozen: bool,
+    pub ram_ring_count: usize,
+    pub ram_ring_range: Option<[u64; 2]>,
+    pub persistence_enabled: bool,
+    pub active_branch: Option<String>,
+    pub lineage_root: Option<String>,
+    pub fork_count: usize,
+    pub branches: Vec<TimelineBranchMeta>,
+    pub branches_truncated: bool,
+    pub milestones_total: usize,
+    pub active_milestones: Vec<TimelineMilestoneMeta>,
+    pub recorded_effects_count: usize,
+    pub checkpointed_effects_count: usize,
+    pub pending_revert_files_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_sessions_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_sessions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_sessions_truncated: Option<bool>,
+}
+
+fn split_fork_label(label: &str) -> (Option<String>, Option<String>) {
+    match label.rsplit_once(".fork-") {
+        Some((parent, suffix)) if !parent.is_empty() && !suffix.is_empty() => {
+            (Some(parent.to_string()), Some(suffix.to_string()))
+        }
+        _ => (None, None),
+    }
+}
+
+fn lineage_root_of(label: &str) -> &str {
+    label.split_once(".fork-").map_or(label, |(root, _)| root)
+}
+
+fn dir_short_label(dir: &Path) -> Option<String> {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn branch_meta_from_entries(
+    label: String,
+    is_active: bool,
+    entries: &[crate::pack::SnapshotMeta],
+) -> TimelineBranchMeta {
+    let (parent, fork_suffix) = split_fork_label(&label);
+    let first_tick = entries.first().map(|m| m.tick);
+    let latest_tick = entries.last().map(|m| m.tick);
+    TimelineBranchMeta {
+        label,
+        parent,
+        fork_suffix,
+        is_active,
+        milestones_count: entries.len(),
+        first_tick,
+        latest_tick,
+    }
+}
+
+/// Recopila metadatos read-only de la línea temporal activa y su linaje de forks sin
+/// leer payloads de snapshots ni exponer rutas absolutas del host.
+pub fn collect_timeline_info(
+    ctx: &TimelineInfoContext,
+    graph: &dyn GraphView,
+    include_vault_sessions: bool,
+) -> TimelineInfoSnapshot {
+    let active_pack = ctx
+        .snapshot_store
+        .as_ref()
+        .or_else(|| ctx.time_debug.as_ref().and_then(|td| td.pack_store()));
+    let active_dir = active_pack
+        .map(|p| p.current_dir())
+        .or_else(|| ctx.snapshot_dir_fallback.clone());
+
+    let active_entries = match active_pack {
+        Some(pack) => pack.entries(),
+        None => active_dir
+            .as_deref()
+            .filter(|d| d.is_dir())
+            .map(|d| PackSnapshotStore::new(d).entries())
+            .unwrap_or_default(),
+    };
+
+    let (ram_ring_count, ram_ring_range) = ctx
+        .time_debug
+        .as_ref()
+        .map_or((0, None), TimeDebugState::ram_ring_summary);
+
+    let (effects, pending_revert_files_count) = match &ctx.time_debug {
+        Some(td) if td.live_effects_synced() => (
+            td.live_effects_snapshot(),
+            td.pending_revert_file_names().len(),
+        ),
+        _ => {
+            let effs = ctx
+                .ws_vocab
+                .as_ref()
+                .map(|wv| all_recorded_effects(graph, wv))
+                .unwrap_or_default();
+            (effs, 0)
+        }
+    };
+    let recorded_effects_count = effects.len();
+    let checkpointed_effects_count = effects
+        .iter()
+        .filter(|e| e.tree_sha.as_deref().is_some_and(|s| !s.is_empty()))
+        .count();
+
+    let (present_tick, cursor_tick, frozen) = match &ctx.time_debug {
+        Some(td) => (td.present(), td.cursor(), td.is_frozen()),
+        None => {
+            let max_eff_tick = effects.iter().map(|e| e.tick).max().unwrap_or(0);
+            let max_ms_tick = active_entries.last().map(|m| m.tick).unwrap_or(0);
+            let t = max_eff_tick.max(max_ms_tick);
+            (t, t, false)
+        }
+    };
+
+    let active_branch = active_dir.as_deref().and_then(dir_short_label);
+    let lineage_root = active_branch
+        .as_deref()
+        .map(|lbl| lineage_root_of(lbl).to_string());
+
+    let mut all_branches: Vec<TimelineBranchMeta> = Vec::new();
+    if let (Some(dir), Some(active_lbl), Some(root_lbl)) = (
+        active_dir.as_deref(),
+        active_branch.as_deref(),
+        lineage_root.as_deref(),
+    ) {
+        let fork_prefix = format!("{root_lbl}.fork-");
+        let mut sibling_names: BTreeMap<String, PathBuf> = BTreeMap::new();
+        if let Some(parent_dir) = dir.parent() {
+            if let Ok(read_dir) = std::fs::read_dir(parent_dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = dir_short_label(&path) else {
+                        continue;
+                    };
+                    if name == root_lbl || name.starts_with(&fork_prefix) {
+                        sibling_names.insert(name, path);
+                    }
+                }
+            }
+        }
+        sibling_names
+            .entry(active_lbl.to_string())
+            .or_insert_with(|| dir.to_path_buf());
+
+        let mut ordered: Vec<(String, PathBuf)> = sibling_names.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| (a != root_lbl, a).cmp(&(b != root_lbl, b)));
+
+        for (label, path) in ordered {
+            let is_active = label == active_lbl;
+            let meta = if is_active {
+                branch_meta_from_entries(label, true, &active_entries)
+            } else {
+                let entries = PackSnapshotStore::new(&path).entries();
+                branch_meta_from_entries(label, false, &entries)
+            };
+            all_branches.push(meta);
+        }
+    }
+
+    let fork_count = all_branches.iter().filter(|b| b.parent.is_some()).count();
+    let branches_truncated = all_branches.len() > TIMELINE_INFO_MAX_BRANCHES;
+    if branches_truncated {
+        all_branches.truncate(TIMELINE_INFO_MAX_BRANCHES);
+    }
+
+    let milestones_total = active_entries.len();
+    let skip = milestones_total.saturating_sub(TIMELINE_INFO_MAX_MILESTONES);
+    let active_milestones = active_entries
+        .iter()
+        .skip(skip)
+        .map(|m| TimelineMilestoneMeta {
+            tick: m.tick,
+            tag: m.tag.clone(),
+        })
+        .collect();
+
+    let (vault_sessions_total, vault_sessions, vault_sessions_truncated) = if include_vault_sessions
+    {
+        let mut names = Vec::new();
+        if let Some(ws) = ctx.workspace_root.as_deref() {
+            let vroot = vault_root(ws);
+            if let Ok(entries) = std::fs::read_dir(&vroot) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = dir_short_label(&path) else {
+                        continue;
+                    };
+                    if name == VAULT_UNASSIGNED_DIR || name == VAULT_SUBAGENT_LOGS_DIR {
+                        continue;
+                    }
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        let total = names.len();
+        let truncated = total > TIMELINE_INFO_MAX_VAULT_SESSIONS;
+        if truncated {
+            names.truncate(TIMELINE_INFO_MAX_VAULT_SESSIONS);
+        }
+        (Some(total), Some(names), Some(truncated))
+    } else {
+        (None, None, None)
+    };
+
+    TimelineInfoSnapshot {
+        present_tick,
+        cursor_tick,
+        frozen,
+        ram_ring_count,
+        ram_ring_range,
+        persistence_enabled: active_dir.is_some(),
+        active_branch,
+        lineage_root,
+        fork_count,
+        branches: all_branches,
+        branches_truncated,
+        milestones_total,
+        active_milestones,
+        recorded_effects_count,
+        checkpointed_effects_count,
+        pending_revert_files_count,
+        vault_sessions_total,
+        vault_sessions,
+        vault_sessions_truncated,
+    }
 }
 
 #[cfg(test)]
@@ -1820,5 +2112,111 @@ mod tests {
         assert_eq!(truncate_utf8_safe(s, 1024), s);
         // Cap 0 → cadena vacía.
         assert_eq!(truncate_utf8_safe(s, 0), "");
+    }
+
+    #[test]
+    fn timeline_info_reports_active_branch_sibling_forks_and_excludes_raw_paths() {
+        let ws = temp_dir("timeline_info_lineage");
+        let vault = ws.join(".onyx").join("vault");
+        let root_dir = vault.join("sess-a");
+        let fork1_dir = vault.join("sess-a.fork-t5");
+        let fork2_dir = vault.join("sess-a.fork-t5.fork-exp");
+        let other_dir = vault.join("other-sess");
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&fork1_dir).unwrap();
+        fs::create_dir_all(&fork2_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::create_dir_all(vault.join("unassigned")).unwrap();
+        fs::create_dir_all(vault.join("subagent-logs")).unwrap();
+
+        let secret_payload = b"RAW_SNAPSHOT_SECRET_BLOB_DO_NOT_LEAK";
+        let mut s_root = PackSnapshotStore::new(&root_dir);
+        s_root.save_milestone(1, "tick", secret_payload).unwrap();
+        s_root
+            .save_milestone(5, "tool:fs_write", secret_payload)
+            .unwrap();
+        s_root.save_milestone(9, "tick", secret_payload).unwrap();
+
+        let mut s_fork1 = PackSnapshotStore::new(&fork1_dir);
+        s_fork1.save_milestone(1, "tick", secret_payload).unwrap();
+        s_fork1
+            .save_milestone(5, "tool:fs_write", secret_payload)
+            .unwrap();
+
+        let mut s_fork2 = PackSnapshotStore::new(&fork2_dir);
+        s_fork2.save_milestone(1, "tick", secret_payload).unwrap();
+        s_fork2
+            .save_milestone(5, "tool:fs_write", secret_payload)
+            .unwrap();
+        s_fork2.save_milestone(7, "manual", secret_payload).unwrap();
+
+        let shared = SharedPackStore::new(&fork2_dir, None);
+        let td = TimeDebugState::new(Some(shared.clone()));
+        td.record_tick(5, b"snap5");
+        td.record_tick(6, b"snap6");
+        td.record_tick(7, b"snap7");
+        td.scrub_to(6).unwrap();
+
+        let graph = AgentGraph::new();
+        let ctx = TimelineInfoContext {
+            workspace_root: Some(ws.clone()),
+            time_debug: Some(td),
+            snapshot_store: Some(shared),
+            snapshot_dir_fallback: None,
+            ws_vocab: None,
+        };
+
+        let info = collect_timeline_info(&ctx, &graph, false);
+        assert_eq!(info.present_tick, 7);
+        assert_eq!(info.cursor_tick, 6);
+        assert!(info.frozen);
+        assert_eq!(info.ram_ring_count, 3);
+        assert_eq!(info.ram_ring_range, Some([5, 7]));
+        assert!(info.persistence_enabled);
+        assert_eq!(
+            info.active_branch.as_deref(),
+            Some("sess-a.fork-t5.fork-exp")
+        );
+        assert_eq!(info.lineage_root.as_deref(), Some("sess-a"));
+        assert_eq!(info.fork_count, 2);
+        assert!(!info.branches_truncated);
+        assert_eq!(info.branches.len(), 3);
+        assert_eq!(info.branches[0].label, "sess-a");
+        assert_eq!(info.branches[0].parent, None);
+        assert!(!info.branches[0].is_active);
+        assert_eq!(info.branches[0].milestones_count, 3);
+        assert_eq!(info.branches[1].label, "sess-a.fork-t5");
+        assert_eq!(info.branches[1].parent.as_deref(), Some("sess-a"));
+        assert_eq!(info.branches[1].fork_suffix.as_deref(), Some("t5"));
+        assert_eq!(info.branches[2].label, "sess-a.fork-t5.fork-exp");
+        assert_eq!(info.branches[2].parent.as_deref(), Some("sess-a.fork-t5"));
+        assert_eq!(info.branches[2].fork_suffix.as_deref(), Some("exp"));
+        assert!(info.branches[2].is_active);
+        assert_eq!(info.branches[2].latest_tick, Some(7));
+        assert_eq!(info.milestones_total, 3);
+        assert!(info.vault_sessions.is_none());
+
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(
+            !json.contains(&ws.to_string_lossy().to_string()),
+            "must never leak absolute host path: {json}"
+        );
+        assert!(
+            !json.contains("RAW_SNAPSHOT_SECRET_BLOB"),
+            "must never leak raw snapshot payload: {json}"
+        );
+
+        let info_all = collect_timeline_info(&ctx, &graph, true);
+        let sessions = info_all.vault_sessions.expect("vault sessions included");
+        assert_eq!(info_all.vault_sessions_total, Some(4));
+        assert_eq!(
+            sessions,
+            vec![
+                "other-sess".to_string(),
+                "sess-a".to_string(),
+                "sess-a.fork-t5".to_string(),
+                "sess-a.fork-t5.fork-exp".to_string(),
+            ]
+        );
     }
 }

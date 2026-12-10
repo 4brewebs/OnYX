@@ -487,6 +487,7 @@ pub fn resolve_tick_view(
             && e.tick <= resolved_tick
             && e.tool != "fs_write"
             && e.tool != "fs_edit"
+            && e.tool != "fs_delete"
     });
 
     TickResolution::Resolved(WsView::Tick {

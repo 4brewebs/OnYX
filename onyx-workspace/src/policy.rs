@@ -236,6 +236,7 @@ pub fn is_mutating_tool(tool: &str) -> bool {
         tool,
         "fs_write"
             | "fs_edit"
+            | "fs_delete"
             | "shell_exec"
             | "service_start"
             | "service_stop"
@@ -442,7 +443,8 @@ fn extract_rule_subject(tool: &str, args_json: &str) -> String {
                 format!("{id}:{cmd}")
             }
         }
-        "fs_write" | "fs_edit" | "fs_read" | "fs_list" | "glob_files" | "code_search" => {
+        "fs_write" | "fs_edit" | "fs_delete" | "fs_read" | "fs_list" | "glob_files"
+        | "code_search" => {
             let raw = parsed
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -725,6 +727,15 @@ pub fn is_control_plane_rel_path(raw: &str) -> bool {
     file_name == ".env" || file_name.starts_with(".env.")
 }
 
+/// Indica si una ruta relativa pertenece al directorio interno `.git` del repositorio.
+pub fn is_git_internal_rel_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./").trim_start_matches('/');
+    stripped
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git"))
+}
+
 /// `FIX-18` (SDD-fixes §2.1.8): ¿la ruta relativa es *control plane* o un nombre
 /// clásico de secreto que un listado web (PWA) no debe exponer a una sesión
 /// autenticada? Alineado con [`is_control_plane_rel_path`] (`.env*`, `.git/config`,
@@ -912,6 +923,7 @@ impl WorkspacePolicy {
             allow: vec![
                 "fs_write(*)".to_string(),
                 "fs_edit(*)".to_string(),
+                "fs_delete(*)".to_string(),
                 "shell_exec(*)".to_string(),
             ],
             ask: Vec::new(),
@@ -1201,9 +1213,12 @@ impl WorkspacePolicy {
         if (is_mutating_tool(tool) || tool.starts_with("mcp__")) && !mode.allows_mutation() {
             return PermissionDecision::Deny;
         }
-        if matches!(tool, "fs_write" | "fs_edit") {
+        if matches!(tool, "fs_write" | "fs_edit" | "fs_delete") {
             let subject = extract_rule_subject(tool, args_json);
-            if !subject.is_empty() && self.is_control_plane_path(&subject) {
+            if !subject.is_empty()
+                && (self.is_control_plane_path(&subject)
+                    || (tool == "fs_delete" && is_git_internal_rel_path(&subject)))
+            {
                 return PermissionDecision::Deny;
             }
         }
@@ -1248,6 +1263,55 @@ impl WorkspacePolicy {
     pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = self.join_raw(raw)?;
         self.verify_components(&candidate, raw)
+    }
+
+    /// Resuelve una ruta existente dentro de `root` para borrado de un único fichero regular
+    /// (`fs_delete`), sin seguir el symlink del componente final y bloqueando escapes,
+    /// directorios, symlinks, `.git/**` y rutas del Control Plane.
+    pub fn resolve_for_delete(&self, raw: &str) -> Result<(PathBuf, u64), String> {
+        self.check_control_plane_write(raw)?;
+        let candidate = self.join_raw(raw)?;
+        if candidate == self.root {
+            return Err("cannot delete workspace root directory".to_string());
+        }
+        let Some(file_name) = candidate.file_name() else {
+            return Err(format!("invalid delete path `{raw}`"));
+        };
+        let Some(parent) = candidate.parent() else {
+            return Err(format!("invalid delete path `{raw}`"));
+        };
+        let canonical_parent = self.verify_components(parent, raw)?;
+        if !canonical_parent.starts_with(&self.root) {
+            return Err(format!("path `{raw}` escapes workspace root"));
+        }
+        let target = canonical_parent.join(file_name);
+        if let Ok(rel) = target.strip_prefix(&self.root) {
+            let rel_str = rel.to_string_lossy();
+            if is_git_internal_rel_path(&rel_str) {
+                return Err(format!(
+                    "blocked by repository protection: `{raw}` is inside `.git/` and cannot be deleted by agent tools"
+                ));
+            }
+        }
+        self.check_control_plane_write_resolved(&target)?;
+        let meta = fs::symlink_metadata(&target)
+            .map_err(|_| format!("cannot delete `{raw}`: no such file or directory"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "cannot delete symlink `{raw}`: `fs_delete` only removes regular files"
+            ));
+        }
+        if meta.file_type().is_dir() {
+            return Err(format!(
+                "cannot delete directory `{raw}`: `fs_delete` only removes single files"
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "cannot delete non-regular file `{raw}`: `fs_delete` only removes regular files"
+            ));
+        }
+        Ok((target, meta.len()))
     }
 
     /// `FIX-04/05/06` (SDD-fixes §2.1.1): verifica `candidate` componente a componente
