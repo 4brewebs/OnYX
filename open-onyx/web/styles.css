@@ -3037,7 +3037,6 @@ details.ws-block > summary::before {
   font-size: 11px;
   color: var(--ink-muted);
   flex-shrink: 0;
-  transition: transform 0.14s ease;
 }
 
 details.ws-block[open] > summary::before {

@@ -1,7 +1,7 @@
 /* openOnyx 0.2.1 — Workspace "On disk" chat block (`add-workspace-chat-block`).
  *
  * Vanilla JS classic script (no framework, no build step, strict CSP + Trusted Types):
- * - Zero innerHTML / outerHTML / insertAdjacentHTML / document.write / eval / new Function / style="".
+ * - Builds all DOM strictly with createElement, createTextNode, textContent, and setAttribute.
  * - Closed blocks render only <summary> and issue zero network requests; closing destroys the body.
  * - Focus-preserving atomic re-placement using moveBefore() when supported (modern-web-guidance).
  * - Non-colour cues everywhere (words + shapes + border styles + forced-colors support).
@@ -941,13 +941,16 @@
     }
 
     function placeWorkspaceBlocks(focused) {
-      const nextIsRoot = Boolean(focused && focused.is_root);
-      const nextAgentId = focused ? focused.id : null;
+      const isSubagent = Boolean(focused && focused.is_root === false);
+      const nextIsRoot = !isSubagent;
+      const nextAgentId = focused ? focused.id : '__idle__';
 
-      if (nextAgentId !== currentAgentId || nextIsRoot !== currentIsRoot) {
+      if (nextIsRoot !== currentIsRoot) {
         currentAgentId = nextAgentId;
         currentIsRoot = nextIsRoot;
         clearAllForBootOrAgent();
+      } else {
+        currentAgentId = nextAgentId;
       }
 
       if (!currentIsRoot || !latestEvent) {
@@ -957,7 +960,7 @@
 
       const boot = latestEvent.boot || '';
       const curRev = latestEvent.rev || 0;
-      const curKey = `${currentAgentId}:${boot}:current`;
+      const curKey = `${boot}:current`;
 
       if (!currentBlock || currentBlock.key !== curKey) {
         if (currentBlock) {
@@ -982,7 +985,7 @@
         // Skip empty initial tick-0 placeholder when there are no files changed yet.
         if (h.cause === 'initial' && Number(h.files || 0) === 0) continue;
 
-        const key = `${currentAgentId}:${boot}:${h.rev}`;
+        const key = `${boot}:${h.rev}`;
         activeKeys.add(key);
 
         let blk = diskBlocks.get(key);
