@@ -86,6 +86,8 @@ const ASSET_STYLES_CSS: &str = include_str!("../web/styles.css");
 const ASSET_APP_JS: &str = include_str!("../web/app.js");
 const ASSET_WORKSPACE_PANEL_JS: &str = include_str!("../web/workspace-panel.js");
 const ASSET_GRAPH_HTML: &str = include_str!("../web/graph.html");
+const ASSET_GRAPH_LAYOUT_JS: &str = include_str!("../web/graph-layout.js");
+const ASSET_GRAPH_CLASSIC_JS: &str = include_str!("../web/graph-classic.js");
 const ASSET_GRAPH_JS: &str = include_str!("../web/graph.js");
 const ASSET_GRAPH_CSS: &str = include_str!("../web/graph.css");
 const ASSET_MANIFEST: &str = include_str!("../web/manifest.webmanifest");
@@ -1163,17 +1165,31 @@ impl WebHub {
         }))
     }
 
-    /// `SDD-12` Fase 2: proyecta el grafo **fuera** del `Mutex` (coste
-    /// acotado por `project_graph`) e intercambia el `Arc` bajo lock breve.
-    /// `version` avanza con cada foto para que el stream SSE sepa emitir.
+    /// `SDD-12` Fase 2 + `harden-graph-sse-stream` (R-G6): proyecta el grafo **fuera**
+    /// del `Mutex` (coste acotado por `project_graph`) e intercambia el `Arc` bajo lock
+    /// breve. Si el JSON proyectado es byte-a-byte idéntico al marco vivo actual (solo
+    /// puede ocurrir en repeticiones del mismo tick; L-13), no incrementa `version` ni
+    /// despierta a los suscriptores SSE.
     fn publish_live_graph(&self, graph: &dyn GraphView) {
         let tick = self.session_tick.load(Ordering::Acquire);
         let projection = project_graph(graph, tick, "live");
-        if let Ok(mut g) = self.graph_state.lock() {
-            g.version = g.version.saturating_add(1);
-            g.live = Some(Arc::new(projection));
+        let changed = if let Ok(mut g) = self.graph_state.lock() {
+            let same = g.live.as_ref().is_some_and(|prev| {
+                prev.topology_json.as_ref() == projection.topology_json.as_ref()
+            });
+            if same {
+                false
+            } else {
+                g.version = g.version.saturating_add(1);
+                g.live = Some(Arc::new(projection));
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.graph_cv.notify_all();
         }
-        self.graph_cv.notify_all();
     }
 
     fn take_state_dirty(&self) -> bool {
@@ -2843,6 +2859,30 @@ fn dispatch_http_request<W: Write>(
                 )?;
                 return Ok(None);
             }
+            "/graph-layout.js" => {
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ASSET_GRAPH_LAYOUT_JS.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+            "/graph-classic.js" => {
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ASSET_GRAPH_CLASSIC_JS.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
             "/graph.js" => {
                 write_public_asset_response(
                     out,
@@ -3930,14 +3970,21 @@ fn handle_graph_sse(
     let guard = match GraphSubscriberGuard::try_acquire(&hub) {
         Some(g) => g,
         None => {
-            // `FIX-15`: misma señal de reintento usable que el 503 del chat SSE.
+            // `harden-graph-sse-stream` (R-G7): 429 con `Retry-After: 3` y cuerpo JSON estructurado.
             let mut extra = extra.to_vec();
-            extra.push(("Retry-After", "5".to_string()));
-            return write_json_error(
+            extra.push(("Retry-After", "3".to_string()));
+            let body = serde_json::json!({
+                "error": "too_many_subscribers",
+                "message": "graph viewer limit reached (4 concurrent subscribers)",
+                "retry_after": 3,
+            })
+            .to_string();
+            return write_http_response(
                 &mut stream,
                 429,
                 "Too Many Requests",
-                "graph viewer limit reached (4 concurrent subscribers)",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
                 &extra,
             );
         }
@@ -3959,6 +4006,12 @@ fn handle_graph_sse(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
+    // `harden-graph-sse-stream` (R-G7): `retry: 3000` exactamente una vez al inicio del stream.
+    stream.write_all(b"retry: 3000\n\n")?;
+    // `harden-graph-sse-stream` (R-G8): `event: milestones` inicial al conectar.
+    let (init_ms_body, mut last_ms_digest) = graph_milestones_payload(&hub);
+    let init_ms_frame = format!("event: milestones\ndata: {init_ms_body}\n\n");
+    stream.write_all(init_ms_frame.as_bytes())?;
     stream.flush()?;
 
     let mut last_ver = 0u64;
@@ -3983,13 +4036,28 @@ fn handle_graph_sse(
                 None
             }
         };
+        let mut emitted = false;
         if let Some(json) = frame {
             let frame = format!("event: topology\ndata: {json}\n\n");
             if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
+            emitted = true;
             last_emit = Instant::now();
-        } else if last_emit.elapsed() >= Duration::from_secs(GRAPH_SSE_KEEPALIVE_SECS) {
+        }
+        // `harden-graph-sse-stream` (R-G8): re-emitir `event: milestones` cuando cambie
+        // la lista de hitos (evaluado en cada despertar del bucle, ≤ 15 s).
+        let (ms_body, ms_digest) = graph_milestones_payload(&hub);
+        if ms_digest != last_ms_digest {
+            let ms_frame = format!("event: milestones\ndata: {ms_body}\n\n");
+            if stream.write_all(ms_frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            last_ms_digest = ms_digest;
+            emitted = true;
+            last_emit = Instant::now();
+        }
+        if !emitted && last_emit.elapsed() >= Duration::from_secs(GRAPH_SSE_KEEPALIVE_SECS) {
             // FIX-67: keepalive con evento `ping` visible + comentario.
             if stream.write_all(sse_keepalive_frame().as_bytes()).is_err()
                 || stream.flush().is_err()
@@ -4030,12 +4098,9 @@ fn load_historical_projection(
     Ok(Arc::new(projection))
 }
 
-/// `GET /api/v1/graph/milestones`: hitos del vault + tick live actual.
-fn graph_milestones_response<W: Write>(
-    hub: &Arc<WebHub>,
-    out: &mut W,
-    base_extra: &[(&str, String)],
-) -> DispatchResult {
+/// Construye el cuerpo JSON canónico de hitos (compartido entre `GET /api/v1/graph/milestones`
+/// y `event: milestones` del stream SSE) junto con el digest `blake3` de la lista de hitos.
+fn graph_milestones_payload(hub: &Arc<WebHub>) -> (String, blake3::Hash) {
     let live_tick = hub.session_tick.load(Ordering::Acquire);
     let store = hub
         .graph_snapshot_store
@@ -4057,7 +4122,19 @@ fn graph_milestones_response<W: Write>(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let list_json = serde_json::to_string(&milestones).unwrap_or_default();
+    let digest = blake3::hash(list_json.as_bytes());
     let body = serde_json::json!({ "live_tick": live_tick, "milestones": milestones }).to_string();
+    (body, digest)
+}
+
+/// `GET /api/v1/graph/milestones`: hitos del vault + tick live actual.
+fn graph_milestones_response<W: Write>(
+    hub: &Arc<WebHub>,
+    out: &mut W,
+    base_extra: &[(&str, String)],
+) -> DispatchResult {
+    let (body, _) = graph_milestones_payload(hub);
     write_http_response(
         out,
         200,
@@ -4851,6 +4928,8 @@ fn is_public_route(path: &str) -> bool {
             | "/workspace-panel.js"
             | "/graph"
             | "/graph.html"
+            | "/graph-layout.js"
+            | "/graph-classic.js"
             | "/graph.js"
             | "/graph.css"
             | "/manifest.webmanifest"
@@ -6519,7 +6598,17 @@ mod tests {
         );
         let text = String::from_utf8_lossy(&buf).to_string();
         assert!(text.starts_with("HTTP/1.1 429 Too Many Requests"), "{text}");
-        assert!(text.contains("graph viewer limit"), "{text}");
+        assert!(text.contains("Retry-After: 3\r\n"), "{text}");
+        let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("429 JSON body");
+        assert_eq!(parsed["error"], "too_many_subscribers");
+        assert_eq!(parsed["retry_after"], 3);
+        assert!(
+            parsed["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("graph viewer limit")),
+            "{text}"
+        );
         drop(g4);
         drop(g3);
         drop(g2);
@@ -6555,18 +6644,53 @@ mod tests {
 
         // Contrato embebido: assets aislados, botón de vuelta, viewport PWA.
         assert!(graph.contains("href=\"/graph.css\""), "{graph}");
+        assert!(
+            graph.contains("<script src=\"/graph-layout.js\" defer></script>"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("<script src=\"/graph-classic.js\" defer></script>"),
+            "{graph}"
+        );
         assert!(graph.contains("src=\"/graph.js\""), "{graph}");
+        let idx_layout = graph.find("src=\"/graph-layout.js\"").unwrap();
+        let idx_classic = graph.find("src=\"/graph-classic.js\"").unwrap();
+        let idx_graph = graph.find("src=\"/graph.js\"").unwrap();
+        assert!(
+            idx_layout < idx_classic && idx_classic < idx_graph,
+            "script tag order must be graph-layout.js -> graph-classic.js -> graph.js"
+        );
         assert!(graph.contains("id=\"back-chat\""), "{graph}");
         assert!(graph.contains("id=\"gb-svg\""), "{graph}");
         assert!(graph.contains("<meta name=\"viewport\""), "{graph}");
 
-        // Assets aislados con los content-types correctos.
-        let (js, _) = in_memory_exchange(&hub, "GET /graph.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        assert!(js.starts_with("HTTP/1.1 200 OK"), "{js}");
-        assert!(
-            js.contains("Content-Type: application/javascript; charset=utf-8"),
-            "{js}"
-        );
+        // Assets aislados con los content-types correctos (GET + HEAD).
+        for asset_path in ["/graph-layout.js", "/graph-classic.js", "/graph.js"] {
+            let (js, _) = in_memory_exchange(
+                &hub,
+                &format!("GET {asset_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            );
+            assert!(js.starts_with("HTTP/1.1 200 OK"), "{asset_path}: {js}");
+            assert!(
+                js.contains("Content-Type: application/javascript; charset=utf-8"),
+                "{asset_path}: {js}"
+            );
+            assert!(
+                js.contains("require-trusted-types-for 'script'"),
+                "{asset_path}: {js}"
+            );
+            let (head, _) = in_memory_exchange(
+                &hub,
+                &format!("HEAD {asset_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            );
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "HEAD {asset_path}");
+            assert!(
+                head.contains("Content-Type: application/javascript; charset=utf-8"),
+                "HEAD {asset_path}"
+            );
+            let head_body = head.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            assert!(head_body.is_empty(), "HEAD {asset_path} must have no body");
+        }
         let (css, _) =
             in_memory_exchange(&hub, "GET /graph.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(css.starts_with("HTTP/1.1 200 OK"), "{css}");
@@ -6575,25 +6699,30 @@ mod tests {
             "{css}"
         );
 
-        // DOM-safe bajo CSP estricta: sin innerHTML/eval/new Function/
-        // document.write en el cliente, y sin JS ni estilos inline en la
-        // página (todo vía archivos 'self').
-        assert!(
-            !ASSET_GRAPH_JS.contains("innerHTML"),
-            "graph.js must never use innerHTML"
-        );
-        assert!(
-            !ASSET_GRAPH_JS.contains("document.write"),
-            "graph.js must not use document.write"
-        );
-        assert!(
-            !ASSET_GRAPH_JS.contains("new Function"),
-            "graph.js must not evaluate code"
-        );
-        assert!(
-            !ASSET_GRAPH_JS.contains("eval("),
-            "graph.js must not evaluate code"
-        );
+        // DOM-safe bajo CSP estricta: sin innerHTML/outerHTML/insertAdjacentHTML/
+        // eval/new Function/document.write/setAttribute('style' en los módulos JS,
+        // y sin JS ni estilos inline en la página (todo vía archivos 'self').
+        let forbidden = [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "setAttribute('style'",
+        ];
+        for (name, body) in [
+            ("graph-layout.js", ASSET_GRAPH_LAYOUT_JS),
+            ("graph-classic.js", ASSET_GRAPH_CLASSIC_JS),
+            ("graph.js", ASSET_GRAPH_JS),
+        ] {
+            for sink in forbidden {
+                assert!(
+                    !body.contains(sink),
+                    "{name} must never use forbidden sink `{sink}`"
+                );
+            }
+        }
         assert!(
             !ASSET_GRAPH_HTML.contains("<script>") && !ASSET_GRAPH_HTML.contains("style="),
             "graph.html must not carry inline JS or styles"
@@ -7180,5 +7309,61 @@ mod tests {
         assert_eq!(r2.run_id, 57);
         assert_eq!(r2.state, "pass");
         assert_eq!(r2.tick, 4);
+    }
+
+    #[test]
+    fn publish_live_graph_skips_identical_frame() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let (_driver, hub) = gb_driver(&host);
+        let _guard = GraphSubscriberGuard::try_acquire(&hub).expect("subscriber 1");
+
+        hub.session_tick.store(5, Ordering::Release);
+        hub.publish_live_graph(host.graph());
+        let (v1, first_json) = {
+            let g = hub.graph_state.lock().unwrap();
+            (
+                g.version,
+                g.live
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.topology_json))
+                    .expect("first projection"),
+            )
+        };
+        assert_eq!(v1, 1);
+
+        // Re-publishing the exact same graph at the exact same tick must NOT bump version.
+        hub.publish_live_graph(host.graph());
+        let (v2, second_json) = {
+            let g = hub.graph_state.lock().unwrap();
+            (
+                g.version,
+                g.live
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.topology_json))
+                    .expect("still present for new subscribers"),
+            )
+        };
+        assert_eq!(v2, v1, "identical projection must not bump version");
+        assert_eq!(first_json.as_ref(), second_json.as_ref());
+    }
+
+    #[test]
+    fn publish_live_graph_publishes_when_tick_changes() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let (_driver, hub) = gb_driver(&host);
+        let _guard = GraphSubscriberGuard::try_acquire(&hub).expect("subscriber 1");
+
+        hub.session_tick.store(5, Ordering::Release);
+        hub.publish_live_graph(host.graph());
+        let v1 = hub.graph_state.lock().unwrap().version;
+
+        hub.session_tick.store(6, Ordering::Release);
+        hub.publish_live_graph(host.graph());
+        let (v2, tick2) = {
+            let g = hub.graph_state.lock().unwrap();
+            (g.version, g.live.as_ref().unwrap().tick)
+        };
+        assert_eq!(v2, v1 + 1);
+        assert_eq!(tick2, 6);
     }
 }

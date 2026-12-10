@@ -39,6 +39,8 @@ fn embedded_assets_are_served_with_exact_content_types() {
             "/workspace-panel.js",
             "application/javascript; charset=utf-8",
         ),
+        ("/graph-layout.js", "application/javascript; charset=utf-8"),
+        ("/graph-classic.js", "application/javascript; charset=utf-8"),
         (
             "/manifest.webmanifest",
             "application/manifest+json; charset=utf-8",
