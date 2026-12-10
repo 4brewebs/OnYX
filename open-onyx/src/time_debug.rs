@@ -331,6 +331,15 @@ impl TimeDebugState {
         names.into_iter().collect()
     }
 
+    /// Snapshot de solo lectura de los efectos registrados del grafo vivo
+    /// (`add-workspace-tick-view`: resolución pura de vistas `?tick=N`).
+    pub fn live_effects_snapshot(&self) -> Vec<RecordedEffect> {
+        self.live_effects
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
     /// ¿`live_effects` ya se ha sincronizado alguna vez? (El banner TUI usa
     /// el fallback sobre el grafo recibido cuando no, p. ej. tests sin
     /// `run_session`.)

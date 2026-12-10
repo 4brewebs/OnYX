@@ -154,6 +154,12 @@
         return 'File is no longer in the change set';
       case 'timeout':
         return 'Request timed out';
+      case 'no_checkpoint':
+        return 'No checkpoint recorded after this tick';
+      case 'tick_unavailable':
+        return 'Time debugger unavailable for historical view';
+      case 'bad_tick':
+        return 'Invalid tick parameter';
       default:
         return reason ? safeLabel(reason) : 'Workspace status unavailable';
     }
@@ -462,6 +468,12 @@
         return { label: 'DELETED', short: 'D', glyph: '\u2212', cls: 'ws-status--deleted' };
       case 'type_changed':
         return { label: 'TYPE', short: 'T', glyph: '\u21c4', cls: 'ws-status--type' };
+      case 'no_checkpoint':
+        return 'No checkpoint recorded after this tick';
+      case 'tick_unavailable':
+        return 'Time debugger unavailable for historical view';
+      case 'bad_tick':
+        return 'Invalid tick parameter';
       default:
         return { label: 'MODIFIED', short: 'M', glyph: '~', cls: 'ws-status--modified' };
     }
@@ -720,9 +732,14 @@
         return;
       }
 
+      const isTickView = Boolean(
+        status.view && status.view.kind === 'tick' && typeof status.view.tick === 'number'
+      );
       const rev = status.rev;
       const boot = status.boot || currentBoot;
-      const cacheKey = `${boot}:${rev}:${file.path}`;
+      const cacheKey = isTickView
+        ? `tick:${boot}:${status.view_id || status.view.tick}:${file.path}`
+        : `${boot}:${rev}:${file.path}`;
       const cached = diffCache.get(cacheKey);
       if (cached) {
         inspector.bodyEl.replaceChildren(buildDiffFragment(cached, file.path));
@@ -735,7 +752,9 @@
       inspector.bodyEl.replaceChildren(loading);
 
       const { gen, signal } = inspector.gen.next(DIFF_FETCH_TIMEOUT_MS);
-      const url = `/api/v1/workspace/diff?path=${encodeURIComponent(file.path)}&rev=${encodeURIComponent(String(rev))}`;
+      const url = isTickView
+        ? `/api/v1/workspace/diff?path=${encodeURIComponent(file.path)}&tick=${encodeURIComponent(String(status.view.tick))}`
+        : `/api/v1/workspace/diff?path=${encodeURIComponent(file.path)}&rev=${encodeURIComponent(String(rev))}`;
 
       try {
         const res = await fetchJson(url, signal);
@@ -1419,7 +1438,7 @@
       const baseLabel = statusJson.base === 'empty-tree' ? 'empty-tree' : 'git HEAD';
       const viewLabel =
         statusJson.view && statusJson.view.kind === 'tick'
-          ? `tick ${statusJson.view.resolved_tick}`
+          ? `tick ${statusJson.view.tick} (ckpt ${statusJson.view.resolved_tick}${statusJson.view.approx ? ', approx' : ''})`
           : 'live';
       blk.toolbarMetaEl.textContent = `vs ${baseLabel} \u00b7 ${viewLabel}`;
 
@@ -1575,9 +1594,14 @@
         return;
       }
 
+      const isTickView = Boolean(
+        status.view && status.view.kind === 'tick' && typeof status.view.tick === 'number'
+      );
       const rev = status.rev;
       const boot = status.boot || currentBoot;
-      const cacheKey = `${boot}:${rev}:${row.path}`;
+      const cacheKey = isTickView
+        ? `tick:${boot}:${status.view_id || status.view.tick}:${row.path}`
+        : `${boot}:${rev}:${row.path}`;
       const cached = diffCache.get(cacheKey);
       if (cached) {
         const wrap = ensureDiffWrap(row);
@@ -1592,7 +1616,9 @@
       wrap.replaceChildren(loading);
 
       const { gen, signal } = row.diffGen.next(DIFF_FETCH_TIMEOUT_MS);
-      const url = `/api/v1/workspace/diff?path=${encodeURIComponent(row.path)}&rev=${encodeURIComponent(String(rev))}`;
+      const url = isTickView
+        ? `/api/v1/workspace/diff?path=${encodeURIComponent(row.path)}&tick=${encodeURIComponent(String(status.view.tick))}`
+        : `/api/v1/workspace/diff?path=${encodeURIComponent(row.path)}&rev=${encodeURIComponent(String(rev))}`;
 
       try {
         const res = await fetchJson(url, signal);

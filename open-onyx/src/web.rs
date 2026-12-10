@@ -45,8 +45,10 @@ use crate::time_debug::TimeDebugState;
 use crate::tui_input::WorkspaceFileIndex;
 use crate::vault::session_display_label;
 use crate::workspace_view::{
-    DiffError, GitRunner, StatusResult, WS_FRESH_WAIT_MS, WorkspaceWatch, WsCause, WsView,
-    compute_diff, serialize_live_diff, serialize_live_status, validate_rel_path,
+    DiffError, GitRunner, StatusResult, TickResolution, WS_FRESH_WAIT_MS, WorkspaceWatch, WsCause,
+    WsView, compute_diff, compute_status, resolve_tick_view, serialize_live_diff,
+    serialize_live_status, serialize_tick_diff, serialize_tick_status, serialize_tick_unavailable,
+    validate_rel_path,
 };
 
 pub const DEFAULT_WEB_BIND: &str = "127.0.0.1:8787";
@@ -2830,6 +2832,76 @@ fn dispatch_http_request<W: Write>(
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1/workspace/status") => {
+            if let Some(raw_tick) = parse_query_param(&req.query, "tick") {
+                let Ok(requested_tick) = raw_tick.parse::<u64>() else {
+                    write_json_error(out, 400, "Bad Request", "bad_tick", &base_extra)?;
+                    return Ok(None);
+                };
+                let td = hub.time_debug.lock().ok().and_then(|g| g.as_ref().cloned());
+                let Some(td) = td else {
+                    let body = serialize_tick_unavailable(
+                        hub.workspace_watch.boot(),
+                        requested_tick,
+                        "tick_unavailable",
+                    );
+                    write_http_response(
+                        out,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        &base_extra,
+                    )?;
+                    return Ok(None);
+                };
+                match resolve_tick_view(&td.live_effects_snapshot(), requested_tick, td.present()) {
+                    TickResolution::Live => {
+                        // Fall through to live view when N >= present and no later checkpoint exists.
+                    }
+                    TickResolution::Unavailable(reason) => {
+                        let body = serialize_tick_unavailable(
+                            hub.workspace_watch.boot(),
+                            requested_tick,
+                            reason,
+                        );
+                        write_http_response(
+                            out,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            body.as_bytes(),
+                            &base_extra,
+                        )?;
+                        return Ok(None);
+                    }
+                    TickResolution::Resolved(ws_view) => {
+                        let status_res = match resolve_or_compute_tick_status(hub, &ws_view) {
+                            Ok(s) => s,
+                            Err(()) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                        };
+                        let body = serialize_tick_status(
+                            hub.workspace_watch.boot(),
+                            &ws_view,
+                            &status_res,
+                        );
+                        write_http_response(
+                            out,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            body.as_bytes(),
+                            &base_extra,
+                        )?;
+                        return Ok(None);
+                    }
+                }
+            }
+
             let want_fresh = parse_query_param(&req.query, "fresh").as_deref() == Some("1");
             let wait = Duration::from_millis(WS_FRESH_WAIT_MS);
             let snap = if want_fresh {
@@ -2871,6 +2943,169 @@ fn dispatch_http_request<W: Write>(
                 write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
                 return Ok(None);
             }
+
+            // Past-tick diff (`?tick=N`): ignores `rev` and uses the tick view's own members.
+            if let Some(raw_tick) = parse_query_param(&req.query, "tick") {
+                let Ok(requested_tick) = raw_tick.parse::<u64>() else {
+                    write_json_error(out, 400, "Bad Request", "bad_tick", &base_extra)?;
+                    return Ok(None);
+                };
+                let td = hub.time_debug.lock().ok().and_then(|g| g.as_ref().cloned());
+                let Some(td) = td else {
+                    write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                    return Ok(None);
+                };
+                match resolve_tick_view(&td.live_effects_snapshot(), requested_tick, td.present()) {
+                    TickResolution::Unavailable(_) => {
+                        write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                        return Ok(None);
+                    }
+                    TickResolution::Live => {
+                        let wait = Duration::from_millis(WS_FRESH_WAIT_MS);
+                        let Some(snap) = hub.workspace_watch.initial_or_current(wait) else {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        };
+                        if !snap.result.available
+                            || !snap.result.files.iter().any(|f| f.path == path)
+                        {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        }
+                        let Some(ref root) = hub.workspace_root else {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        };
+                        let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+                            Ok(g) => g,
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                        };
+                        let runner = GitRunner::new(root.clone());
+                        match compute_diff(
+                            &runner,
+                            hub.policy.as_ref(),
+                            &WsView::Live,
+                            &snap.result,
+                            &path,
+                        ) {
+                            Ok(diff_res) => {
+                                let body = serialize_live_diff(&snap.boot, snap.rev, &diff_res);
+                                write_http_response(
+                                    out,
+                                    200,
+                                    "OK",
+                                    "application/json; charset=utf-8",
+                                    body.as_bytes(),
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::BadPath) => {
+                                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                            }
+                            Err(DiffError::NotChanged) => {
+                                write_json_error(
+                                    out,
+                                    404,
+                                    "Not Found",
+                                    "not_changed",
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::Git(_)) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(
+                                    out,
+                                    503,
+                                    "Service Unavailable",
+                                    "git_error",
+                                    &extra,
+                                )?;
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    TickResolution::Resolved(ws_view) => {
+                        let members = match resolve_or_compute_tick_status(hub, &ws_view) {
+                            Ok(s) => s,
+                            Err(()) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                        };
+                        if !members.available || !members.files.iter().any(|f| f.path == path) {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        }
+                        let Some(ref root) = hub.workspace_root else {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        };
+                        let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+                            Ok(g) => g,
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                        };
+                        let runner = GitRunner::new(root.clone());
+                        match compute_diff(&runner, hub.policy.as_ref(), &ws_view, &members, &path)
+                        {
+                            Ok(diff_res) => {
+                                let body = serialize_tick_diff(
+                                    hub.workspace_watch.boot(),
+                                    &ws_view,
+                                    &diff_res,
+                                );
+                                write_http_response(
+                                    out,
+                                    200,
+                                    "OK",
+                                    "application/json; charset=utf-8",
+                                    body.as_bytes(),
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::BadPath) => {
+                                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                            }
+                            Err(DiffError::NotChanged) => {
+                                write_json_error(
+                                    out,
+                                    404,
+                                    "Not Found",
+                                    "not_changed",
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::Git(_)) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(
+                                    out,
+                                    503,
+                                    "Service Unavailable",
+                                    "git_error",
+                                    &extra,
+                                )?;
+                            }
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+
             let Some(req_rev) =
                 parse_query_param(&req.query, "rev").and_then(|v| v.parse::<u64>().ok())
             else {
@@ -4086,6 +4321,38 @@ fn percent_decode(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Resuelve o calcula el estado histórico de un `WsView::Tick` usando la caché LRU
+/// del `WorkspaceWatch` (claveada por `(base, tree)`) y `try_lock` sobre `git_lock`.
+/// Devuelve `Err(())` cuando el candado git del panel está ocupado (`503 Retry-After: 1`).
+fn resolve_or_compute_tick_status(hub: &WebHub, view: &WsView) -> Result<Arc<StatusResult>, ()> {
+    let WsView::Tick { base, tree, .. } = view else {
+        return Ok(Arc::new(StatusResult::unavailable("git_error")));
+    };
+    let cache_key = format!("{base}:{tree}");
+    if let Some(cached) = hub.workspace_watch.get_cached_tick_status(&cache_key) {
+        return Ok(cached);
+    }
+    let Some(ref root) = hub.workspace_root else {
+        return Ok(Arc::new(StatusResult::unavailable("no_workspace")));
+    };
+    let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
+    // Double-check after acquiring lock.
+    if let Some(cached) = hub.workspace_watch.get_cached_tick_status(&cache_key) {
+        return Ok(cached);
+    }
+    let runner = GitRunner::new(root.clone());
+    let computed = Arc::new(compute_status(&runner, hub.policy.as_ref(), view));
+    if computed.available {
+        hub.workspace_watch
+            .put_cached_tick_status(cache_key, Arc::clone(&computed));
+    }
+    Ok(computed)
 }
 
 /// Guardas Fetch Metadata (`Sec-Fetch-Site`) + `Origin` (`FIX-37/94`, `D-6`)
