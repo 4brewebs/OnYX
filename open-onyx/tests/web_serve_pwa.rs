@@ -36,6 +36,10 @@ fn embedded_assets_are_served_with_exact_content_types() {
         ("/styles.css", "text/css; charset=utf-8"),
         ("/app.js", "application/javascript; charset=utf-8"),
         (
+            "/workspace-panel.js",
+            "application/javascript; charset=utf-8",
+        ),
+        (
             "/manifest.webmanifest",
             "application/manifest+json; charset=utf-8",
         ),
@@ -88,6 +92,10 @@ fn every_asset_referenced_by_index_and_manifest_is_served() {
     refs.push(manifest["start_url"].as_str().unwrap().to_string());
     refs.sort();
     refs.dedup();
+    assert!(
+        refs.iter().any(|r| r == "/workspace-panel.js"),
+        "index.html carga /workspace-panel.js: {refs:?}"
+    );
     assert!(
         refs.iter().any(|r| r == "/app.js"),
         "index.html carga /app.js: {refs:?}"
@@ -143,6 +151,7 @@ fn index_html_is_compatible_with_the_strict_csp() {
 fn app_js_respects_trusted_types_and_matches_index_ids() {
     let srv = ServeGuard::start("csp_js");
     let js = srv.get("/app.js", &[]).text();
+    let ws_js = srv.get("/workspace-panel.js", &[]).text();
     let html = srv.get("/", &[]).text();
     // `require-trusted-types-for 'script'` + README "zero innerHTML".
     for sink in [
@@ -154,6 +163,10 @@ fn app_js_respects_trusted_types_and_matches_index_ids() {
         "new Function",
     ] {
         assert!(!js.contains(sink), "app.js usa el sink `{sink}`");
+        assert!(
+            !ws_js.contains(sink),
+            "workspace-panel.js usa el sink `{sink}`"
+        );
     }
     // Cada `getElementById('x')` de app.js existe como id="x" en index.html.
     let ids: Vec<&str> = attr_values(&html, "id");
