@@ -1,12 +1,16 @@
-# 07. Workspace "On disk" in the Web PWA
+# 07. Workspace "On disk", Glass-Box Graph & LLM Setup (Web PWA)
 
 > 🇪🇸 **[Leer este capítulo en Español](07-espacio-de-trabajo-en-disco.md)**
 
-When you run **`openonyx serve`**, the embedded PWA provides a read-only **Workspace · On disk** view so you can inspect every file the agent created, modified, or deleted against Git without leaving the browser and without running repository-controlled programs.
+When you run **`openonyx serve`**, the embedded PWA provides three surfaces built for full visibility and zero credential leaks:
+
+1. **Workspace · On disk**: a read-only view to inspect every file the agent created, modified, or deleted against Git without leaving the browser and without running repository-controlled programs.
+2. **Glass-Box Graph (`/graph`)**: an isolated, deterministic visual observer of the live and historical agent EAV graph with **Lanes** (default), **List**, and **Classic** modes.
+3. **Centralized LLM Setup Manager (`/llm` and `#llm-modal`)**: zero-config startup (`unconfigured`, with no implicit Gemini fallback) and session configuration with RAM-only keys.
 
 ---
 
-## 1. Three coordinated surfaces (ADE-style)
+## 1. Workspace · On disk: three coordinated surfaces (ADE-style)
 
 The **On disk** view combines three lightweight surfaces powered by `/workspace-panel.js` (vanilla JS, zero `innerHTML`, under the same strict CSP + Trusted Types policy as `/`):
 
@@ -32,7 +36,7 @@ The **On disk** view combines three lightweight surfaces powered by `/workspace-
 
 ---
 
-## 2. HTTP endpoints and SSE event
+## 2. Workspace HTTP endpoints and SSE event
 
 All routes inherit `openonyx serve` authentication (`HttpOnly` session cookie or `Authorization: Bearer`) and enforce the Fetch Metadata / `Origin` CSRF guard (cross-site cookie requests are rejected with `403`).
 
@@ -50,9 +54,9 @@ Each `files[]` item contains: `path`, `status` (`added` | `modified` | `deleted`
 
 ---
 
-## 3. Security, redaction, and limits
+## 3. Security, redaction, and constants
 
-- **Hardened read-only git**: panel git commands run with `env_clear()`, `GIT_OPTIONAL_LOCKS=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` (`NUL` on Windows), and `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external= -c color.ui=false`. Repository hooks/filters never execute and `.git/index` is never modified.
+- **Hardened read-only git**: panel git commands run with `env_clear()`, `GIT_OPTIONAL_LOCKS=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` (`NUL` on Windows), and `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external= -c color.ui=false`. Repository hooks/filters never execute and `.git/index` is never modified. If `git` is missing from `PATH`, `openonyx doctor` warns `Workspace panel needs git`.
 - **Hidden sensitive paths**: secret-like paths (`.env*`, private keys, etc.), policy-ignored paths, `fs_read`-denied paths, and non-UTF-8 paths are omitted from `files[]` and counted only in `hidden`.
 - **Server-side secret redaction**: every diff line is scrubbed on the server via `scrub_secrets`. Detected secrets become `██ redacted` (`redacted: true`), rendered with the plain-text banner `Secrets redacted in this view` and `<span class="ws-redacted" aria-label="redacted">`.
 - **Safe non-regular handling**: symlinks are reported as `symlink` without reading their target; FIFOs/sockets are never opened.
@@ -69,15 +73,79 @@ Each `files[]` item contains: `path`, `status` (`added` | `modified` | `deleted`
 | `WS_FRESH_WAIT_MS` | `6000 ms` max wait for `?fresh=1` |
 | `WS_HISTORY_CAP` | `128` in-memory history entries |
 | Client diff LRU cache | `16` diffs (cleared on `boot` or agent switch) |
+| Server past-tick LRU cache | `8` views (`WS_TICK_CACHE`) |
 
 ---
 
-## 4. Known limitations and planned work
+## 4. Known limitations of Workspace · On disk (L-1 through L-12)
 
-- **No filesystem watcher (L-1)**: external edits outside the agent show up on the next session tick or when you click **Refresh** (`?fresh=1`); an idle session does not tick.
-- **Long commands and external services (L-2, L-3)**: changes from a long `shell_exec` appear when it finishes; Sprout service writes appear on the next tick or **Refresh**.
-- **`HEAD` base (L-4)**: committing inside the repo empties the diff against `HEAD`. *(A `base=session` comparison is planned for a future release.)*
-- **In-memory history (L-7)**: `history[]` lives in RAM inside `openonyx serve`; restarting generates a new `boot` and resets block history.
-- **Git timeout (L-9)**: a `git` call exceeding `5 s` is killed and the view reports `available: false` (`git_error`).
-- **Browser find (L-11)**: `Ctrl+F` searches only open blocks and open diffs (closed blocks keep no body in the DOM).
-- **Planned (not yet merged on `develop`)**: `base=session` comparison.
+- **L-1 — No filesystem watcher**: external edits outside the agent show up on the next session tick or when you click **Refresh** (`?fresh=1`); an idle session does not tick.
+- **L-2 — Long `shell_exec` commands**: changes from a long-running `shell_exec` appear when the command finishes.
+- **L-3 — Sprout services**: writes from Sprout-managed services appear on the next tick or on **Refresh**.
+- **L-4 — `HEAD` base and agent commits**: committing inside the repo (`git commit`) empties the diff against `HEAD`. *(`base=session` is planned for `0.2.2`.)*
+- **L-5 — Approximate past ticks**: historical `?tick=N` views reconstruct state from the first recorded checkpoint with `tick > N`; if non-file effects (such as `shell_exec`) ran in between, the response flags `approx: true`.
+- **L-6 — Unreferenced checkpoints**: Git tree checkpoints carry no Git ref (`refs/*`), so `git gc` may prune older unreferenced trees.
+- **L-7 — In-memory block history**: `history[]` lives only in RAM inside `openonyx serve`; restarting generates a new `boot` and clears block history.
+- **L-8 — `/compact` and `last_run`**: running `/compact` may drop root-agent memory entries used to derive `last_run`.
+- **L-9 — Git timeout (> 5 s)**: if a panel `git` call exceeds `5 s`, it is killed and the view reports `available: false` (`reason: "git_error"`).
+- **L-10 — Redacted secrets**: any secret detected in diffs or `last_run.excerpt` is replaced server-side with `██ redacted`.
+- **L-11 — Browser find (`Ctrl+F`)**: `Ctrl+F` only searches inside currently open blocks and diffs (closed blocks keep no body in the DOM).
+- **L-12 — Announcement delay**: live status announcements (`aria-live` / announce queue) can lag by up to ~`1.2 s` due to debouncing and coalescing.
+
+---
+
+## 5. Glass-Box Graph viewer (`/graph`)
+
+The **Glass-Box Graph** viewer is an isolated, read-only PWA surface for inspecting the live and historical agent EAV graph, opened from **`Graph ↗`** in the top bar. Its embedded assets (`/graph.html`, `/graph.css`, `/graph-layout.js`, `/graph-classic.js`, `/graph.js`) run under the same strict CSP + Trusted Types policy with zero cross-imports with the chat PWA.
+
+> [!NOTE]
+> This section documents the **`/graph` web viewer** in `open-onyx`. For the internal `WorldGraph` soul architecture (`onyx-soul`), see [`docs/world-graph.md`](https://github.com/4brewebs/OnYX/blob/main/docs/world-graph.md).
+
+### 5.1 Three view modes and semantic zoom
+
+The toolbar exposes a three-mode switcher mounting exclusively into `#gb-stage` (persisted in `onyx.ui.v1` under `graphView`):
+
+1. **`Lanes` (default)**: a 2D DAW-style `role="grid"` timeline (**zero `<svg>`** inside `#gb-grid`) with rows per `(lane, agent)` ordered root first, a compressed ordinal tick axis with gap/milestone/`now` markers, run grouping (`K = 5` uniform consecutive calls/`say` collapsed into stacked-tab cells, breaking on attention states and milestones), and a collapsible 4-category **Concept Shelf** with a single active filter.
+   - **Three-level semantic zoom** (`onyx.graph.v1.zoom`): `Z1` (`3.25rem`, overview), `Z2` (`7.5rem`, default), and `Z3` (`12rem`, detailed), controlled via zoom buttons, `Ctrl`/`Cmd`+wheel, or 2-pointer pinch while preserving the horizontal scroll anchor.
+   - **Live render budget**: on large frames (up to 2,000 concepts / 660 columns), Lanes mounts a horizontal render window keeping live DOM nodes `<= 2500`, while preserving true `aria-colcount` / `aria-colindex` and window-aware `End` / `Ctrl+Home` keyboard jumps.
+2. **`List`**: a native chronological `<section>` / `<ol>` view with a `±80` row render window suited for linear reading and screen readers.
+3. **`Classic`**: the 3-column SVG diagram (Workspace·Files / Agents / Memory + Tools) served from `/graph-classic.js`, with pointer pan/zoom and directed Bézier edges.
+
+### 5.2 Shared Inspector, neighbors, and Time-Travel
+
+- **Signature-gated shared Inspector**: selecting any node in Lanes, List, or Classic opens the shared Inspector (`22rem` desktop aside `>= 48rem`; `<dialog id="gb-insp-sheet">` on mobile), issuing abortable parallel `GET /api/v1/graph/concept/{id}` (and paired Call/Result) fetches, performing 0 DOM mutations across unchanged SSE frames, and showing an honest stale-selection notice if the node is absent from the current frame.
+- **Neighbors (`#gb-neighbors`)**: lists distance-1 relations capped at 8 items with `"Show N more"` expansion and cross-view jumps.
+- **Time-Travel scrubber & sealed mutations**: vault milestones (`GET /api/v1/graph/milestones` and `event: milestones`) let you inspect any historical tick via `GET /api/v1/graph/tick/{n}` in a temporary graph (0 live-host mutations). **`Rewind`** and **`Fork`** always require confirmation via native `<dialog id="gb-confirm">` and go through `POST /api/v1/command` (`/rewind N` and `/fork onyx-graph-tN`).
+
+### 5.3 Additive topology fields and hardened SSE stream
+
+Under `onyx.graph.topology.v1`, every `GraphNodeSummary` preserves all legacy fields (`kind`, `lane`, `label`, `state`, `badges`, `edges`) and adds:
+
+- On memory nodes: `mem_kind` (`call` | `observe` | `say` | `denied` | `tool_error` | `user` | `system` | `other`), `mem_seq`, `mem_tick`, `mem_tool` (first scrubbed token `<= 64` chars on `call`), and `mem_agent` (`agent.has_memory` owner).
+- On agent nodes: `is_root` (`bool`).
+
+The `GET /api/v1/graph/events` SSE stream:
+- Emits `retry: 3000` once at stream start and strictly stays within the `{topology, ping, milestones}` event allowlist.
+- Enforces an RAII cap of **4 concurrent `/graph` tabs**: the 5th receives `429 Too Many Requests` with `Retry-After: 3` and JSON `{"error":"too_many_subscribers","message":...,"retry_after":3}`.
+- Uses a `45 s` one-shot client liveness timer (**0 `setInterval`**), jittered exponential reconnect backoff (`1..30 s ±20%`), a 401 auth probe, a 3-fast-fail tab cap, and `requestAnimationFrame` burst coalescing.
+
+### 5.4 Known limitations of Glass-Box Graph (L-11, L-13, L-14)
+
+- **L-11 — `Ctrl+F` searches mounted items only**: in Lanes and List, `Ctrl+F` only matches rows/cells currently inside the active render window and expanded runs.
+- **L-13 — Identical-frame skip (R-G6 caveat)**: `publish_live_graph` skips byte-identical frames at the same tick without bumping `version` or waking SSE subscribers.
+- **L-14 — Up to 15 s delay for `event: milestones`**: while the graph is idle with no new ticks, vault milestone changes are detected on the SSE stream's periodic `ping` cadence, which can take up to **15 s**.
+
+---
+
+## 6. Centralized LLM Setup Manager (TUI & Web PWA)
+
+Both `openonyx serve` and `openonyx chat` can launch **with no provider, profile, or API key configured** (there is no implicit Gemini default; headless `run` and `bench` still require a resolved LLM target):
+
+- **`unconfigured` startup state**: until configured, turns return an actionable notice with **0 sockets and 0 network traffic**. In the PWA, `#llm-unconfigured-banner` appears and `#llm-modal` opens once automatically; in the TUI, the local `/llm` overlay opens automatically (also reachable via `/llm`, `/setup`, or `"LLM setup (/llm)"` in `Ctrl+K`).
+- **Out-of-band session configuration**: the PWA submits changes to `POST /api/v1/llm/config` (authenticated and CSRF-guarded, completely outside `POST /api/v1/command`) with actions `configure`, `select_profile`, `save_profile`, and `delete_profile`. Provider and key settings never enter ticks, snapshots, or `ONYXTR2` transcripts.
+- **Strictly RAM-only keys**: API keys entered in the form live solely in active process RAM (`LlmKeySource::SessionMemory`), never appear in `GET /api/v1/state` (which exposes only `llm_configured`, `llm_api_base`, and `llm_has_key`), are never written to disk, and are cleared when the session or overlay closes.
+- **Optional non-secret profile persistence**: saving a profile from the PWA or TUI atomically writes **non-secret metadata only** (`id`, `provider`, `model`, `effort`, `api_base`, `api_key_env`) to the user's global `~/.onyx/config.toml` — `api_key` is never persisted and repository `.onyx/config.toml` is never modified.
+
+---
+
+[← 06. CLI Reference & Troubleshooting](06-cli-reference-and-troubleshooting.md) · [English Index](index-en.md)

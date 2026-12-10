@@ -113,7 +113,7 @@ openonyx chat --auto-save
 </details>
 
 > [!TIP]
-> **Thirty-second tour:** `Tab` toggles **PLAN**/**BUILD** (Plan is unconditionally read-only) · approve or deny diff previews (`y`/`n`) · `/undo` reverts the last effect transactionally · `Alt+←`/`Alt+→` scrubs time · `F1..F5` switches views (Chat, Agents, Sprout, Plan & Diff, Timeline) · `Ctrl+K` opens the command palette · `!cmd` runs a sandboxed command even mid-freeze.
+> **Thirty-second tour:** Interactive `openonyx chat` and `openonyx serve` also start with zero config (configure provider, endpoint, and a RAM-only API key in `/llm` or the Web modal — never written to disk or ticks) · `Tab` toggles **PLAN**/**BUILD** (Plan is unconditionally read-only) · approve or deny diff previews (`y`/`n`) · `/undo` reverts the last effect transactionally · `Alt+←`/`Alt+→` scrubs time · `F1..F5` switches views (Chat, Agents, Sprout, Plan & Diff, Timeline) · `Ctrl+K` opens the command palette · `!cmd` runs a sandboxed command even mid-freeze.
 
 Full walkthrough: [01 · First Steps](docs/manual/01-first-steps.md) (EN) · [01 · Primeros pasos](docs/manual/01-primeros-pasos.md) (ES)
 
@@ -126,10 +126,10 @@ Core pillars: **Time travel & TimeFreeze** · **Multi-agent worktrees** · **TUI
 
 | Area | What you get | Read |
 | --- | --- | --- |
-| Time travel & TimeFreeze | `snapshots.onyxpack`, `/rewind`, `/fork`, `/undo`, `--resume --tick`, the interactive time debugger (TUI & Web parity), offline `ONYXTR2` replay, `inspect` | [04](docs/manual/04-time-travel-snapshots-and-forking.md) |
-| Multi-agent & subagents | `spawn_agent` multi-agent TUI, async `spawn_subagent` in isolated worktrees, `subagent_status` / `subagent_merge` / `subagent_discard`, external CLI harness drivers, `openonyx bench` multi-model comparison | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
-| TUI 2.0 | Modular `F1..F5` views, `Ctrl+K` palette, live `provider/model` header & telemetry, tiered context with `/compact [focus]`, hot-swappable LLM targets (`/profile`, `/provider`, `/model`, `/effort`) | [02](docs/manual/02-tui-and-daily-workflow.md) |
-| Web PWA, Workspace On disk & Glass-Box Graph | `openonyx serve` (mobile-first PWA, `blake3` auth, SSE), **Workspace · On disk** (inline chat blocks, ADE-style `Tracked`/`Untracked` Git folder tree, modal diff inspector, `/api/v1/workspace/{status,diff}` + `event: workspace` with `██ redacted` scrubbing), and the isolated `/graph` viewer with lazy SSE (RAII cap 4) & Time-Travel scrubber | [07](docs/manual/07-workspace-on-disk.md) |
+| Time travel & TimeFreeze | `snapshots.onyxpack`, `/rewind`, `/fork`, `/undo`, `--resume --tick`, read-only `timeline_info` tool, the interactive time debugger (TUI & Web parity), offline `ONYXTR2` replay, `inspect` | [04](docs/manual/04-time-travel-snapshots-and-forking.md) |
+| Multi-agent & subagents | `spawn_agent` multi-agent TUI, async `spawn_subagent` in isolated worktrees, `subagent_status` / `subagent_merge` / `subagent_discard`, `fs_delete` checkpointed file deletion, external CLI harness drivers, `openonyx bench` multi-model comparison | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
+| TUI 2.0 | Modular `F1..F5` views, `Ctrl+K` palette, live `provider/model` header & telemetry, tiered context with `/compact [focus]`, zero-config startup + centralized `/llm` setup & hot-swappable targets (`/profile`, `/provider`, `/model`, `/effort`) | [02](docs/manual/02-tui-and-daily-workflow.md) |
+| Web PWA, Workspace On disk & Glass-Box Graph | `openonyx serve` (mobile-first PWA, `blake3` auth, SSE, collapsible side panels, centralized RAM-only LLM setup via `POST /api/v1/llm/config`), **Workspace · On disk** (`GET /api/v1/workspace/{status,diff}` + `event: workspace`, `/workspace-panel.js`, inline blocks, ADE `Tracked`/`Untracked` folder tree, modal diff inspector, `██ redacted` scrubbing), and isolated `/graph` viewer (**Lanes** / **List** / **Classic**, semantic zoom, `GET /api/v1/graph/{events,concept,milestones,tick}`, `/graph-{layout,classic}.js`, RAII cap 4) | [07](docs/manual/07-workspace-on-disk.md) |
 | Security & sandbox | Modes, `deny > ask > allow`, Workspace Trust (`openonyx trust`), OS sandbox profiles, honest Windows badge + `--auto-approve` hard gate, Control Plane RO, `env_clear()`, hardened `serve` | [03](docs/manual/03-modes-permissions-and-sandbox.md) |
 | Scent 2.0 | 7-language AST index, `scent_outline` / `scent_impact` / `scent_references`, `scent` CLI, Scent-Heated Approvals & merge | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
 | Sprout | `sprout.toml` process/container services with probes, `service_*` tools, `F3` live panel | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
@@ -180,7 +180,7 @@ Per-crate technical READMEs: [`open-onyx`](open-onyx/README.md) · [`onyx-worksp
 
 ## Documentation
 
-- 📘 **[User Manual (EN)](https://4brewebs.github.io/OnYX/)** · **[Manual de Usuario (ES)](https://4brewebs.github.io/OnYX/)** — six chapters, from first steps to the full CLI reference.
+- 📘 **[User Manual (EN)](https://4brewebs.github.io/OnYX/)** · **[Manual de Usuario (ES)](https://4brewebs.github.io/OnYX/)** — seven chapters, from first steps to the Web PWA, Glass-Box Graph, and full CLI reference.
 - [Changelog](CHANGELOG.md) — every release, feature, and fix.
 - [Agent Operational Skill](.onyx/skills/openonyx/SKILL.md) — the skill an agent (or a human) uses to operate `openonyx` itself.
 - [Contributing](CONTRIBUTING.md) — CI gates, worktree workflow, commit conventions.

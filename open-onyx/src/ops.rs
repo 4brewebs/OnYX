@@ -502,12 +502,72 @@ impl DoctorReport {
     }
 }
 
+/// Comprueba si el ejecutable `git` puede lanzarse buscando exclusivamente en
+/// el `PATH` indicado (o en el `PATH` actual del proceso si es `None`).
+fn can_spawn_git_with_path(path_override: Option<&std::ffi::OsStr>) -> bool {
+    let owned_env_path;
+    let path_var = match path_override {
+        Some(p) => p,
+        None => {
+            owned_env_path = std::env::var_os("PATH");
+            match owned_env_path.as_deref() {
+                Some(p) => p,
+                None => return false,
+            }
+        }
+    };
+
+    #[cfg(windows)]
+    let names: &[&str] = &["git.exe", "git.cmd", "git.bat", "git"];
+    #[cfg(not(windows))]
+    let names: &[&str] = &["git"];
+
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            if Command::new(&candidate)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn run_doctor(
     workspace: &Path,
     snapshot_dir: Option<&PathBuf>,
     transcript: Option<&PathBuf>,
 ) -> DoctorReport {
+    run_doctor_with_git_path(workspace, snapshot_dir, transcript, None)
+}
+
+fn run_doctor_with_git_path(
+    workspace: &Path,
+    snapshot_dir: Option<&PathBuf>,
+    transcript: Option<&PathBuf>,
+    git_path_override: Option<&std::ffi::OsStr>,
+) -> DoctorReport {
     let mut report = DoctorReport::default();
+
+    if !can_spawn_git_with_path(git_path_override) {
+        report
+            .warnings
+            .push("Workspace panel needs git".to_string());
+    }
 
     let git_version_ok = match check_git_version() {
         Ok(ver) => {
@@ -1897,6 +1957,52 @@ enabled = false
         assert!(
             has_limit_line,
             "run_doctor must report process limit mechanism: {report:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_warns_workspace_panel_needs_git_without_git() {
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_doctor_no_git_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let report = run_doctor_with_git_path(&dir, None, None, Some(std::ffi::OsStr::new("")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Workspace panel needs git")),
+            "expected 'Workspace panel needs git' warning with empty PATH: {report:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_has_no_panel_warning_with_git() {
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_doctor_with_git_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let report = run_doctor(&dir, None, None);
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .chain(report.checks.iter())
+                .chain(report.errors.iter())
+                .any(|line| line.contains("Workspace panel needs git")),
+            "did not expect 'Workspace panel needs git' when git is available: {report:?}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

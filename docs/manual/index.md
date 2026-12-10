@@ -34,7 +34,7 @@ A diferencia de otros asistentes de terminal que mezclan estado en memoria volá
 | **04. Time-Travel, Vault y Forking** | [04. Time-Travel, Snapshots y Forking](04-time-travel-snapshots-y-forking.md) | [04. Time-Travel, Snapshots & Forking](04-time-travel-snapshots-and-forking.md) |
 | **05. Herramientas, Scent, Sprout y Skills** | [05. Herramientas, Scent, Sprout y Skills](05-herramientas-scent-sprout-y-skills.md) | [05. Tools, Scent, Sprout & Skills](05-tools-scent-sprout-and-skills.md) |
 | **06. Referencia CLI y Troubleshooting** | [06. Referencia CLI y Troubleshooting](06-referencia-cli-y-troubleshooting.md) | [06. CLI Reference & Troubleshooting](06-cli-reference-and-troubleshooting.md) |
-| **07. Espacio de Trabajo On disk (Web PWA)** | [07. Espacio de Trabajo On disk](07-espacio-de-trabajo-en-disco.md) | [07. Workspace On disk](07-workspace-on-disk.md) |
+| **07. Workspace On disk, Graph y LLM (Web PWA)** | [07. Espacio de Trabajo On disk, Graph y LLM](07-espacio-de-trabajo-en-disco.md) | [07. Workspace On disk, Graph & LLM](07-workspace-on-disk.md) |
 
 ---
 
