@@ -4,6 +4,11 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+### Added (`onyx-workspace` & `open-onyx` — `fs_delete` and read-only `timeline_info` tools)
+
+- **`fs_delete` workspace file deletion tool (`onyx-workspace/src/{policy.rs, tools.rs, bridge.rs, state.rs}`)**: removes a single regular file inside the workspace with `WorkspacePolicy::resolve_for_delete` blocking workspace escapes, directories, symlinks, non-regular files, `.git/**`, and Control Plane paths (`.onyx/config.*`, `.onyx/vault/**`, `.git/config`, `.git/hooks/**`, `.env*`). Classified as a mutating tool requiring approval by default, blocked in `Plan`/`Explore` modes, previewed as a unified deletion diff via `preview_tool_diff`, checkpointed before deletion (`[checkpoint:<head>:<tree>]` + `AutoReversible` effect for `/undo` and `/rewind`), triggers `WorkspaceWatch`, and treated as an exact filesystem effect in past-tick `?tick=N` views.
+- **`timeline_info` read-only lineage inspection tool (`onyx-workspace/src/tools.rs`, `open-onyx/src/{time_debug.rs, subagent.rs, main.rs}`)**: exposes read-only JSON metadata (`present_tick`, `cursor_tick`, `frozen`, RAM ring range, `active_branch`, `lineage_root`, `fork_count`, sibling `branches`, active milestones, recorded/checkpointed effect counts, and optional `include_vault_sessions` listing) without requiring approval, without exposing raw snapshot blobs or host absolute paths, and while keeping `.onyx/vault/` isolated from all filesystem tools and offline `openonyx replay` 0-I/O deterministic.
+
 ### Changed (`open-onyx` — Agent context ergonomics)
 
 - **Small-observation Tier 1 retention floor (`open-onyx/src/context.rs`)**: added `DEFAULT_MIN_TIER1_SUMMARY_BYTES = 4096` and `TieredContextConfig::min_summary_bytes` (`4096` default) so age-based Tier 1 degradation beyond `keep_recent_tool_outputs` preserves small bounded tool outputs (`fs_read`, short `glob_files`, etc.) intact at `Tier0Full` while under `soft_char_budget`; soft-budget pressure and superseded `fs_read` invalidation still apply normally.
