@@ -40,7 +40,8 @@ All routes inherit `openonyx serve` authentication (`HttpOnly` session cookie or
 | --- | --- |
 | `GET /api/v1/workspace/status` | Returns the cached live status (`schema: "onyx.web.workspace.v1"`, `boot`, `rev`, `view`, `view_id`, `available`, `reason`, `base`, `files[]`, `total`, `truncated`, `hidden`, `limits`). Never includes file contents or diff text. |
 | `GET /api/v1/workspace/status?fresh=1` | Triggers an immediate recompute (waits up to `6 s`; returns the latest cached snapshot on timeout). |
-| `GET /api/v1/workspace/diff?path=P&rev=R` | Returns the unified diff for one changed file in revision `R` (`diff` starts at the first `@@`, with `diff --git`/`index`/`---`/`+++` headers stripped), plus `redacted` and `truncated` flags. Answers `400` on invalid params, `404` when not in the changeset, `409` when `rev` is stale, and `503` (`Retry-After: 1`) when the panel's git lock is busy. |
+| `GET /api/v1/workspace/status?tick=N` | Reconstructs the approximate past-tick view at tick `N` from the first recorded checkpoint with `tick > N` (`view.kind: "tick"`, `resolved_tick`, `approx`, `source: "checkpoint"`, 8-entry LRU cache, `size: null`). Returns the live view when `N >= present` with no later checkpoint, `no_checkpoint` in the past without one, `tick_unavailable` without a time debugger, and `400 bad_tick` for non-unsigned values. |
+| `GET /api/v1/workspace/diff?path=P&rev=R` | Returns the unified diff for one changed file in revision `R` (`diff` starts at the first `@@`, with `diff --git`/`index`/`---`/`+++` headers stripped), plus `redacted` and `truncated` flags. Answers `400` on invalid params, `404` when not in the changeset, `409` when `rev` is stale, and `503` (`Retry-After: 1`) when the panel's git lock is busy. Passing `&tick=N` (instead of `rev`) serves the historical checkpoint diff for tick `N`. |
 | `event: workspace` (on `/api/v1/events`) | SSE event carrying no paths or contents (`boot`, `rev`, `available`, `reason`, `summary`, `history[]` with `anchor_tick`). Emitted on connect, after root writing tool calls, after `/rewind` / `/undo`, and rate-limited to at most once per second on tick changes. **Zero polling** (`setInterval`). |
 | `GET /workspace-panel.js` | Public embedded static asset (`application/javascript; charset=utf-8`), loaded via static `<script defer>` before `/app.js`. |
 
@@ -78,4 +79,4 @@ Each `files[]` item contains: `path`, `status` (`added` | `modified` | `deleted`
 - **In-memory history (L-7)**: `history[]` lives in RAM inside `openonyx serve`; restarting generates a new `boot` and resets block history.
 - **Git timeout (L-9)**: a `git` call exceeding `5 s` is killed and the view reports `available: false` (`git_error`).
 - **Browser find (L-11)**: `Ctrl+F` searches only open blocks and open diffs (closed blocks keep no body in the DOM).
-- **Planned (not yet merged on `develop`)**: historical `?tick=N` workspace status/diff views during *TimeFreeze*, and server-published `last_run` test status in `/api/v1/state`.
+- **Planned (not yet merged on `develop`)**: server-published `last_run` test status in `/api/v1/state` and `base=session` comparison.
