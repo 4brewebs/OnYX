@@ -56,7 +56,13 @@ The system SHALL answer `GET /api/v1/workspace/status` with JSON containing `sch
 
 - **GIVEN** a git workspace with one untracked file `notes.txt`, one modified tracked file `stats.py` and one deleted tracked file `old.py`
 - **WHEN** a client requests the status with `fresh=1`
-- **THEN** `files` lists exactly `notes.txt` (`added`), `old.py` (`deleted`) and `stats.py` (`modified`) in that order, each with `path`, `status`, `kind`, `size`, `added`, `removed` and `fp`, and `total` is 3
+- **THEN** `files` lists exactly `notes.txt` (`added`, `untracked: true`, `staged: false`), `old.py` (`deleted`, `untracked: false`) and `stats.py` (`modified`, `untracked: false`) in that order, each with `path`, `status`, `kind`, `size`, `added`, `removed`, `fp`, `untracked` and `staged`, and `total` is 3
+
+#### Scenario: Staged, unstaged tracked and untracked flags
+
+- **GIVEN** a git workspace with a newly staged file (`git add`), a modified tracked file not staged, and an untracked file
+- **WHEN** a client requests the status with `fresh=1`
+- **THEN** the staged file reports `untracked: false, staged: true`, the unstaged tracked file reports `untracked: false, staged: false`, and the untracked file reports `untracked: true, staged: false`, without modifying `.git/index`
 
 #### Scenario: Limits are reported
 
@@ -173,13 +179,19 @@ The system SHALL omit, and count in `hidden`, paths that look secret, are ignore
 
 ### Requirement: Safe file classification
 
-The system SHALL classify each listed file as `text`, `binary`, `symlink` or `too_large`, never following a symlink in any path component, never opening non-regular files, and never reading more than 256 KiB of a file.
+The system SHALL classify each listed file as `text`, `binary`, `symlink` or `too_large`, never following a symlink in any path component, never opening non-regular files, and never reading more than 256 KiB of an untracked file from disk. Tracked regular text files larger than 256 KiB SHALL remain `text` with git `numstat` counts and a diff bounded by `MAX_WS_DIFF_BYTES` (64 KiB) and `MAX_WS_DIFF_LINES` (2000 lines).
 
 #### Scenario: Large and binary untracked files
 
 - **GIVEN** an untracked 300 KiB text file and an untracked file with a NUL byte
 - **WHEN** a client requests the status with `fresh=1`
 - **THEN** the first has `kind: "too_large"`, the second `kind: "binary"`, and both have `added: null` and `removed: null`
+
+#### Scenario: Large tracked text file
+
+- **GIVEN** a tracked 300 KiB source file with one appended line
+- **WHEN** a client requests the status with `fresh=1` and then its diff
+- **THEN** the file has `kind: "text"`, `added: 1`, `removed: 0`, and the diff contains the appended line bounded by the server diff limits
 
 #### Scenario: Symlinked directory
 

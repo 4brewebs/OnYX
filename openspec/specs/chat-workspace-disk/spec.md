@@ -1,12 +1,12 @@
 # chat-workspace-disk Specification
 
 ## Purpose
-The "On disk" block in the chat: what the agent changed in the workspace, per tick, safe to read and cheap when closed.
+The "On disk" workspace view in the PWA: inline chat blocks per tick, an ADE-style collapsible Git folder tree in the sidebar, and a modal diff inspector — all lazy when closed and safe under strict CSP + Trusted Types.
 
 ## Requirements
 
 ### Requirement: Current and history blocks in the chat
-When the focused agent is the root agent, the chat SHALL show exactly one `<details class="ws-block ws-current">` inside the fixed slot `#ws-current-slot` and one `<details class="ws-block tick-disk">` for each history entry other than the current revision, placed after the last transcript entry whose tick is at or before the entry's `anchor_tick`. Subagent views MUST show no workspace blocks.
+When the focused view is the root agent or the idle welcome view (i.e. not a subagent view), the chat SHALL show exactly one `<details class="ws-block ws-current">` inside the fixed slot `#ws-current-slot` and one `<details class="ws-block tick-disk">` for each history entry other than the current revision, placed after the last transcript entry whose tick is at or before the entry's `anchor_tick`. Subagent views (`focused.is_root === false`) MUST show no workspace blocks or sidebar workspace panel.
 
 #### Scenario: Blocks after a run with edits
 - **GIVEN** a session with two checkpointed ticks and a server that reports `history[]` with two entries
@@ -83,3 +83,21 @@ At 360x740 the summary text SHALL wrap without truncating the headline, `.ws-dif
 - **GIVEN** M (360x740) with an open block and a wide diff line
 - **WHEN** the page is measured
 - **THEN** `document.documentElement.scrollWidth <= innerWidth`, targets are >= 44x44, and `.ws-diff` has `scrollWidth > clientWidth`
+
+### Requirement: ADE-style sidebar On disk Git folder tree
+The sidebar (`#side-column`, hosted in `#side-host` on desktop and `#panels-drawer` on mobile) SHALL provide a collapsible `<details id="panel-workspace" class="panel side-workspace" data-panel="workspace">` persisted in `onyx.ui.v1`, defaulting to closed. Its badge SHALL display live summary counts without issuing extra HTTP requests; its body SHALL load lazily only when both the panel and its host sidebar/drawer are visible, and SHALL be destroyed on close. When open, changed files SHALL be grouped into collapsible `Tracked` and `Untracked` sections, each rendered as a nested folder tree from the workspace root with VS Code / Zed-style compact folders (`<details class="ws-tree-dir">` with CSS folder boxes `.ws-folder-box`) and single-line leaf buttons (`button.ws-side-row`) showing only the filename, counts, and non-colour-alone Git state cues: green (`--emerald`, `.ws-git--added`) for staged/added tracked files, red (`--crimson`, `.ws-git--unstaged`) for unstaged tracked changes, and neutral/white (`--ink-primary`, `.ws-git--untracked`) for untracked files.
+
+#### Scenario: Tracked and untracked folder tree in sidebar
+- **GIVEN** a workspace with `open-onyx/src/main.rs` (staged), `open-onyx/src/ui.rs` (tracked modified unstaged), and `docs/guide.md` (untracked)
+- **WHEN** the user opens the sidebar and expands `#panel-workspace`
+- **THEN** `Tracked` and `Untracked` sections appear, `open-onyx/src` renders as a folder `<details class="ws-tree-dir">` with a `.ws-folder-box` containing single-line leaves `main.rs` (`.ws-git--added`) and `ui.rs` (`.ws-git--unstaged`), and `docs` contains `guide.md` (`.ws-git--untracked`)
+- **AND** closing `#panel-workspace` destroys its `.ws-body`
+
+### Requirement: Modal diff inspector
+Clicking any leaf file in the sidebar tree or the `Inspect` button inside an inline chat diff SHALL open a native modal `<dialog id="ws-diff-dialog" closedby="any">` displaying the Git state badge, filename, full workspace-relative path, counts, `← Prev` / `Next →` navigation in visual tree order, and the safe redacted diff view (`Secrets redacted in this view` + `<span class="ws-redacted" aria-label="redacted">`). Closing the modal SHALL abort any in-flight fetch, clear its diff DOM body, and restore focus to the triggering element.
+
+#### Scenario: Inspect file from sidebar tree and close
+- **GIVEN** `#panel-workspace` is open with a modified file containing a secret
+- **WHEN** the user clicks the file row button and then closes `#ws-diff-dialog`
+- **THEN** the modal opens with the redacted diff and zero raw secret text or CSP violations
+- **AND** closing the modal empties `#ws-diff-dialog-body`
