@@ -1,0 +1,69 @@
+{
+  "schema": "onyx.graph.topology.v1",
+  "tick": 5,
+  "mode": "live",
+  "total_concepts": 5,
+  "degraded": false,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "workspace",
+      "lane": 0,
+      "label": "workspace",
+      "badges": []
+    },
+    {
+      "id": 2,
+      "kind": "file",
+      "lane": 0,
+      "label": "<img src=x onerror=alert(1)>‮bell\u0007",
+      "badges": [
+        "dirty"
+      ]
+    },
+    {
+      "id": 3,
+      "kind": "agent",
+      "lane": 1,
+      "label": "agent⁦<img src=x onerror=alert(1)>‮bell\u0007⁩",
+      "state": "done",
+      "is_root": true,
+      "badges": []
+    },
+    {
+      "id": 4,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #1",
+      "mem_kind": "call",
+      "mem_tool": "<img src=x onerror=alert(1)>‮bell\u0007",
+      "mem_agent": 3,
+      "mem_seq": 1,
+      "mem_tick": 2,
+      "badges": []
+    },
+    {
+      "id": 5,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #2",
+      "mem_kind": "observe",
+      "mem_agent": 3,
+      "mem_seq": 2,
+      "mem_tick": 3,
+      "badges": []
+    }
+  ],
+  "edges": [
+    {
+      "src": 3,
+      "rel": "agent.has_memory",
+      "dst": 4
+    },
+    {
+      "src": 3,
+      "rel": "agent.has_memory",
+      "dst": 5
+    }
+  ]
+}

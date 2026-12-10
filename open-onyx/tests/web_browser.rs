@@ -781,3 +781,233 @@ fn workspace_chat_block_mobile_360x740_layout_and_targets() {
     );
     assert_eq!(metrics["csp"], serde_json::json!([]));
 }
+
+#[test]
+fn front_test_fixtures_and_scenarios_match_contract() {
+    let tests_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("tests");
+    let fixtures_dir = tests_dir.join("fixtures");
+    let scenarios_dir = tests_dir.join("scenarios");
+
+    for name in [
+        "F1.json",
+        "F2.json",
+        "F3.json",
+        "F-classic.json",
+        "hostile.json",
+    ] {
+        let p = fixtures_dir.join(name);
+        assert!(p.is_file(), "missing fixture {}", p.display());
+    }
+
+    let f2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fixtures_dir.join("F2.json")).unwrap()).unwrap();
+    let f2_nodes = f2["nodes"].as_array().unwrap();
+    assert_eq!(f2_nodes.len(), 500, "F2 must have 500 concepts");
+    let f2_agents = f2_nodes.iter().filter(|n| n["kind"] == "agent").count();
+    assert_eq!(f2_agents, 2, "F2 must have 2 agents");
+
+    let f3: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fixtures_dir.join("F3.json")).unwrap()).unwrap();
+    let f3_nodes = f3["nodes"].as_array().unwrap();
+    assert_eq!(f3_nodes.len(), 2000, "F3 must have 2000 concepts");
+    let f3_ticks: std::collections::BTreeSet<u64> = f3_nodes
+        .iter()
+        .filter_map(|n| n["mem_tick"].as_u64())
+        .collect();
+    assert!(
+        f3_ticks.len() > 600,
+        "F3 must span > 600 anchor columns, got {}",
+        f3_ticks.len()
+    );
+
+    let hostile_raw = fs::read_to_string(fixtures_dir.join("hostile.json")).unwrap();
+    let hostile: serde_json::Value = serde_json::from_str(&hostile_raw).unwrap();
+    let has_hostile = hostile["nodes"].as_array().unwrap().iter().any(|n| {
+        n["label"]
+            .as_str()
+            .is_some_and(|s| s.contains("<img") && s.contains('\u{202E}') && s.contains('\u{0007}'))
+    });
+    assert!(
+        has_hostile,
+        "hostile.json must include <img, U+202E, and \\u0007"
+    );
+
+    for sc in [
+        "S1.json", "S2.json", "S3.json", "S4.json", "S5.json", "S-G.json",
+    ] {
+        let p = scenarios_dir.join(sc);
+        assert!(p.is_file(), "missing scenario {}", p.display());
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v["turns"].is_array(), "{sc} must declare turns");
+        assert!(v["expected"].is_object(), "{sc} must declare expected");
+    }
+
+    let checks_js = fs::read_to_string(tests_dir.join("checks.js")).unwrap();
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+    ] {
+        assert!(!checks_js.contains(sink), "checks.js must not use `{sink}`");
+    }
+    let readme = fs::read_to_string(tests_dir.join("README.md")).unwrap();
+    for profile in [
+        "1440",
+        "360",
+        "forced-colors",
+        "prefers-reduced-motion",
+        "protanopia",
+        "achromatopsia",
+    ] {
+        assert!(
+            readme.contains(profile),
+            "web/tests/README.md missing profile `{profile}`"
+        );
+    }
+}
+
+#[test]
+fn level_h_ui_state_storage_contract() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+    let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("tests")
+        .join("ui-state.html");
+    let url = file_url(&page, None).unwrap();
+    let result = run_level_h(&chrome, &url).expect("ui-state.html level H page must pass");
+    assert_eq!(result["ok"], serde_json::json!(true), "{result}");
+    assert_eq!(result["cspViolations"], serde_json::json!(0), "{result}");
+}
+
+#[test]
+fn level_h_graph_layout_model_unit_tests() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+    let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("tests")
+        .join("graph-layout.html");
+    let url = file_url(&page, None).unwrap();
+    let result = run_level_h(&chrome, &url).expect("graph-layout.html level H page must pass");
+    assert_eq!(result["ok"], serde_json::json!(true), "{result}");
+    assert_eq!(result["f2Concepts"], serde_json::json!(500), "{result}");
+    assert!(
+        result["f3Columns"].as_u64().unwrap_or(0) > 600,
+        "expected > 600 columns on F3: {result}"
+    );
+    assert_eq!(result["cspViolations"], serde_json::json!(0), "{result}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ui_state_storage_persists_sidebar_and_panels_on_e_and_m() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+
+    let srv = common_web::ServeGuard::start("ui_state_persist");
+    let url = format!("http://{}/", srv.addr);
+    let mut cdp = common_browser::Cdp::launch(&chrome).expect("launch Chrome CDP");
+
+    // Profile E (1440x900)
+    cdp.call_session(
+        "Emulation.setDeviceMetricsOverride",
+        serde_json::json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+    )
+    .unwrap();
+    login_and_reload_with_csp_probe(&mut cdp, &url, &srv.api_key);
+
+    let step1 = cdp
+        .eval(
+            r#"(async () => {
+                localStorage.removeItem('onyx.ui.v1');
+                return { beforeKey: localStorage.getItem('onyx.ui.v1') };
+            })()"#,
+        )
+        .unwrap();
+    assert!(step1["beforeKey"].is_null());
+
+    // Reload with empty key, seed valid graphView + unknown key, then toggle sidebar + Plan.
+    cdp.navigate(&url).unwrap();
+    let step2 = cdp
+        .eval(
+            r#"(async () => {
+                const shell = document.getElementById('workspace-shell');
+                const initiallyClosed = shell && shell.dataset.sidebar === 'closed';
+                localStorage.setItem('onyx.ui.v1', JSON.stringify({
+                    v: 1, sidebar: false, panels: { plan: false }, graphView: 'classic', 'x-test': 1
+                }));
+                document.getElementById('panels-btn').click();
+                const plan = document.querySelector('details[data-panel="plan"]');
+                if (plan) plan.querySelector('summary').click();
+                await new Promise((r) => setTimeout(r, 80));
+                const saved = JSON.parse(localStorage.getItem('onyx.ui.v1') || 'null');
+                return { initiallyClosed, saved, csp: window.__onyxCspViolations || [] };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(step2["initiallyClosed"], serde_json::json!(true), "{step2}");
+    assert_eq!(step2["saved"]["v"], serde_json::json!(1), "{step2}");
+    assert_eq!(
+        step2["saved"]["sidebar"],
+        serde_json::json!(true),
+        "{step2}"
+    );
+    assert_eq!(
+        step2["saved"]["panels"]["plan"],
+        serde_json::json!(true),
+        "{step2}"
+    );
+    assert_eq!(
+        step2["saved"]["graphView"],
+        serde_json::json!("classic"),
+        "{step2}"
+    );
+    assert_eq!(step2["saved"]["x-test"], serde_json::json!(1), "{step2}");
+    assert_eq!(step2["csp"], serde_json::json!([]));
+
+    // Reload -> Plan and sidebar stay open; then corrupt key and reload -> defaults restored.
+    cdp.navigate(&url).unwrap();
+    let step3 = cdp
+        .eval(
+            r#"(async () => {
+                const shell = document.getElementById('workspace-shell');
+                const plan = document.querySelector('details[data-panel="plan"]');
+                const keptOpen = Boolean(shell && shell.dataset.sidebar === 'open' && plan && plan.open);
+                localStorage.setItem('onyx.ui.v1', '{');
+                return { keptOpen };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(step3["keptOpen"], serde_json::json!(true), "{step3}");
+
+    cdp.navigate(&url).unwrap();
+    let step4 = cdp
+        .eval(
+            r#"(async () => {
+                const shell = document.getElementById('workspace-shell');
+                const plan = document.querySelector('details[data-panel="plan"]');
+                const recoveredClosed = Boolean(shell && shell.dataset.sidebar === 'closed' && plan && !plan.open);
+                document.getElementById('panels-btn').click();
+                await new Promise((r) => setTimeout(r, 60));
+                const rewritten = JSON.parse(localStorage.getItem('onyx.ui.v1') || 'null');
+                return { recoveredClosed, rewritten };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(step4["recoveredClosed"], serde_json::json!(true), "{step4}");
+    assert_eq!(step4["rewritten"]["v"], serde_json::json!(1), "{step4}");
+    assert_eq!(
+        step4["rewritten"]["sidebar"],
+        serde_json::json!(true),
+        "{step4}"
+    );
+}

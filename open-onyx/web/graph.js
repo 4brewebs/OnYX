@@ -32,11 +32,66 @@
     scrubMsg: document.getElementById('gb-scrub-msg'),
   };
 
+  // ── Shared `onyx.ui.v1` RMW storage (graphView only; add-ui-state-storage) ─
+  const UI_STATE_KEY = 'onyx.ui.v1';
+  const VALID_GRAPH_VIEWS = new Set(['lanes', 'list', 'classic']);
+  const DEFAULT_PANELS = {
+    plan: false,
+    workspace: false,
+    services: false,
+    subagents: false,
+    telemetry: false,
+    'tdb-bench': false,
+    'tdb-nongoal': false,
+  };
+
+  function readGraphViewPref() {
+    try {
+      const raw = localStorage.getItem(UI_STATE_KEY);
+      if (!raw) return 'lanes';
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || parsed.v !== 1) return 'lanes';
+      if (typeof parsed.graphView === 'string' && VALID_GRAPH_VIEWS.has(parsed.graphView)) {
+        return parsed.graphView;
+      }
+      return 'lanes';
+    } catch (_) {
+      return 'lanes';
+    }
+  }
+
+  function writeGraphViewPref(view) {
+    if (typeof view !== 'string' || !VALID_GRAPH_VIEWS.has(view)) return;
+    try {
+      let base = null;
+      const raw = localStorage.getItem(UI_STATE_KEY);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && parsed.v === 1) {
+            base = Object.assign({}, parsed);
+          }
+        } catch (_) {}
+      }
+      if (!base) {
+        base = {
+          v: 1,
+          sidebar: false,
+          panels: Object.assign({}, DEFAULT_PANELS),
+        };
+      }
+      base.v = 1;
+      base.graphView = view;
+      localStorage.setItem(UI_STATE_KEY, JSON.stringify(base));
+    } catch (_) {}
+  }
+
   // ── Estado unidireccional (SDD-12 §6.2) ──────────────────────────────────
   // Actualizado exclusivamente vía setState(patch); el redibujado se agrupa
   // en requestAnimationFrame por 4 zonas independientes.
   const state = {
     mode: 'live', // 'live' | 'historical' (SDD-12 Fase 4: time travel de solo lectura)
+    graphView: readGraphViewPref(),
     connected: false,
     liveTick: 0,
     viewedTick: 0,

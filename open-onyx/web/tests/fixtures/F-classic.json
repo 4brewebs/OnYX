@@ -1,0 +1,197 @@
+{
+  "schema": "onyx.graph.topology.v1",
+  "tick": 24,
+  "mode": "live",
+  "total_concepts": 14,
+  "degraded": false,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "workspace",
+      "lane": 0,
+      "label": "workspace",
+      "badges": []
+    },
+    {
+      "id": 2,
+      "kind": "file",
+      "lane": 0,
+      "label": "lib.rs",
+      "badges": [
+        "dirty"
+      ]
+    },
+    {
+      "id": 3,
+      "kind": "file",
+      "lane": 0,
+      "label": "graph.js",
+      "badges": []
+    },
+    {
+      "id": 4,
+      "kind": "file",
+      "lane": 0,
+      "label": "graph.css",
+      "badges": []
+    },
+    {
+      "id": 5,
+      "kind": "agent",
+      "lane": 1,
+      "label": "openonyx",
+      "state": "running",
+      "is_root": true,
+      "badges": []
+    },
+    {
+      "id": 6,
+      "kind": "agent",
+      "lane": 1,
+      "label": "auditor",
+      "state": "done",
+      "is_root": false,
+      "badges": []
+    },
+    {
+      "id": 7,
+      "kind": "tool",
+      "lane": 2,
+      "label": "fs_read",
+      "badges": []
+    },
+    {
+      "id": 8,
+      "kind": "tool",
+      "lane": 2,
+      "label": "fs_edit",
+      "badges": [
+        "requires_approval"
+      ]
+    },
+    {
+      "id": 9,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #1",
+      "mem_kind": "call",
+      "mem_tool": "fs_read",
+      "mem_agent": 5,
+      "mem_seq": 1,
+      "mem_tick": 10,
+      "badges": []
+    },
+    {
+      "id": 10,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #2",
+      "mem_kind": "observe",
+      "mem_agent": 5,
+      "mem_seq": 2,
+      "mem_tick": 11,
+      "badges": []
+    },
+    {
+      "id": 11,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #3",
+      "mem_kind": "call",
+      "mem_tool": "fs_read",
+      "mem_agent": 5,
+      "mem_seq": 3,
+      "mem_tick": 15,
+      "badges": []
+    },
+    {
+      "id": 12,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #4",
+      "mem_kind": "observe",
+      "mem_agent": 5,
+      "mem_seq": 4,
+      "mem_tick": 16,
+      "dedup_since_tick": 11,
+      "badges": [
+        "dedup_stub"
+      ]
+    },
+    {
+      "id": 13,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #1",
+      "mem_kind": "call",
+      "mem_tool": "fs_read",
+      "mem_agent": 6,
+      "mem_seq": 1,
+      "mem_tick": 18,
+      "badges": []
+    },
+    {
+      "id": 14,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #2",
+      "mem_kind": "observe",
+      "mem_agent": 6,
+      "mem_seq": 2,
+      "mem_tick": 19,
+      "badges": []
+    }
+  ],
+  "edges": [
+    {
+      "src": 5,
+      "rel": "agent.has_memory",
+      "dst": 9
+    },
+    {
+      "src": 5,
+      "rel": "agent.has_memory",
+      "dst": 10
+    },
+    {
+      "src": 5,
+      "rel": "agent.has_memory",
+      "dst": 11
+    },
+    {
+      "src": 5,
+      "rel": "agent.has_memory",
+      "dst": 12
+    },
+    {
+      "src": 5,
+      "rel": "agent.has_tool",
+      "dst": 7
+    },
+    {
+      "src": 5,
+      "rel": "agent.has_tool",
+      "dst": 8
+    },
+    {
+      "src": 5,
+      "rel": "agent.requires_approval",
+      "dst": 8
+    },
+    {
+      "src": 6,
+      "rel": "agent.has_memory",
+      "dst": 13
+    },
+    {
+      "src": 6,
+      "rel": "agent.has_memory",
+      "dst": 14
+    },
+    {
+      "src": 6,
+      "rel": "agent.parent",
+      "dst": 5
+    }
+  ]
+}

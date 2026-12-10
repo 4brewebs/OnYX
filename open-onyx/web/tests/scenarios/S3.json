@@ -1,0 +1,27 @@
+{
+  "id": "S3",
+  "title": "Failing background subagent alerts user",
+  "profiles": ["E", "M", "protanopia"],
+  "turns": [
+    {
+      "role": "user",
+      "command": "run background check in isolated worktree"
+    },
+    {
+      "role": "assistant",
+      "tool": "spawn_subagent",
+      "args": { "goal": "verify failing test", "name": "checker" }
+    },
+    {
+      "role": "system",
+      "event": "subagent_failed",
+      "job_id": "job-1",
+      "summary": "cargo test exited with code 101"
+    }
+  ],
+  "expected": {
+    "subagent_panel_forced_open": true,
+    "forced_open_not_persisted": true,
+    "csp_violations": 0
+  }
+}
