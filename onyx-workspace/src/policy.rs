@@ -923,6 +923,9 @@ impl WorkspacePolicy {
             allow: vec![
                 "fs_write(*)".to_string(),
                 "fs_edit(*)".to_string(),
+                // `atomic-batch-edit` REQ-04: el batch hereda la misma auto-aprobación
+                // que `fs_edit` dentro del worktree del subagente.
+                "fs_batch_edit(*)".to_string(),
                 "fs_delete(*)".to_string(),
                 "shell_exec(*)".to_string(),
             ],

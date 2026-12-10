@@ -633,6 +633,29 @@ impl WorkspaceToolBridge {
             }
         }
 
+        // `atomic-batch-edit` REQ-04: el gate de lectura previa se aplica a cada
+        // entry con `edits` del batch; un solo entry sin leer deniega el batch
+        // completo (los entries con `content` siguen la semántica de `fs_write`).
+        if tool == "fs_batch_edit" && self.require_read_before_edit {
+            if let Some(wv) = &self.ws_vocab {
+                let parsed: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
+                for entry in parsed.get("files").and_then(|v| v.as_array()).into_iter().flatten() {
+                    if entry.get("edits").is_none() {
+                        continue; // entry de `content`: semántica de `fs_write`.
+                    }
+                    let path = entry
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !is_file_read(graph, wv, path) {
+                        return Err(format!(
+                            "policy violation: must read `{path}` with `fs_read` before calling `fs_batch_edit` (unread entry aborts the whole batch)"
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 }
