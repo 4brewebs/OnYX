@@ -371,11 +371,20 @@
     }
   }
 
-  // ── Responsive Inspector Host (>= 48rem aside, < 48rem modal sheet) ────────
+  // ── Responsive Inspector Host (>= 48rem container aside, < 48rem modal sheet) ─
   const wideMq = window.matchMedia ? window.matchMedia('(min-width: 48rem)') : { matches: true };
 
+  function isWideInspectorContainer() {
+    if (dom.main) {
+      const rootFont = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const mainW = dom.main.getBoundingClientRect().width;
+      if (mainW > 0) return mainW >= 48 * rootFont;
+    }
+    return wideMq.matches;
+  }
+
   function syncInspectorHost() {
-    const nextHost = wideMq.matches ? 'aside' : 'sheet';
+    const nextHost = isWideInspectorContainer() ? 'aside' : 'sheet';
     if (nextHost === state.hostMode && dom.inspContent.parentElement) return;
     state.hostMode = nextHost;
     if (nextHost === 'aside') {
@@ -394,6 +403,10 @@
     sig.inspector = '';
     sig.neighbors = '';
     scheduleRender();
+  }
+
+  if (typeof ResizeObserver === 'function' && dom.main) {
+    new ResizeObserver(() => syncInspectorHost()).observe(dom.main);
   }
 
   function openInspectorSheetIfNarrow(returnKey) {
