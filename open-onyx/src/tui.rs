@@ -48,7 +48,10 @@ use crate::context::{
     project_memory,
 };
 use crate::gemini::StreamPreviewHandle;
-use crate::llm_profile::LlmProfileHandle;
+use crate::llm_profile::{
+    LlmProfileHandle, LlmProvider, SessionLlmSetup, save_profile_metadata_to_path,
+    user_global_config_path, validate_api_base,
+};
 use crate::pack::SharedPackStore;
 use crate::subagent::{
     MergePreviewState, SUBAGENT_PROPOSAL_CMD_PREFIX, SubagentHandle, SubagentJobSummary,
@@ -144,6 +147,9 @@ struct TuiInner {
     view: TuiView,
     /// Paleta `Ctrl+K` (views + LLM + agents) con filtro fuzzy en vivo.
     palette: PaletteState,
+    /// Modal interactivo `/llm` (`add-llm-setup-manager`): configuración en RAM
+    /// sin escribir API keys a disco ni al grafo.
+    llm_setup: LlmSetupModalState,
     /// Handle LLM vivo: la cabecera muestra `provider/model (effort:...)`
     /// actual y se refresca en `pump_idle` vía `take_dirty()`.
     llm_profile: Option<LlmProfileHandle>,
@@ -317,6 +323,7 @@ impl TuiDriver {
                 quit: Arc::new(AtomicBool::new(false)),
                 view: TuiView::Chat,
                 palette: PaletteState::closed(),
+                llm_setup: LlmSetupModalState::default(),
                 llm_profile: None,
                 agents_selected: 0,
                 sprout_selected: 0,
@@ -436,7 +443,11 @@ impl TuiDriver {
     pub fn with_llm_profile(self, profile: LlmProfileHandle) -> Self {
         {
             let mut inner = self.inner.borrow_mut();
+            let should_open = !profile.is_configured();
             inner.llm_profile = Some(profile);
+            if should_open {
+                inner.open_llm_setup_modal();
+            }
         }
         self
     }
@@ -707,6 +718,9 @@ impl TuiInner {
                 // Slash LLM (Fase 2): inmediato en la frontera de tick, sellado en `ONYXTR2`.
                 self.queued
                     .push(OnyxEvent::Ingress(IngressEvent::Command(cmd)));
+            }
+            PaletteAction::OpenLlmSetup => {
+                self.open_llm_setup_modal();
             }
             PaletteAction::Agent(id) => {
                 self.focused_agent = Some(id);
@@ -1069,6 +1083,12 @@ impl TuiInner {
                     );
                     return;
                 }
+                // `add-llm-setup-manager`: `/llm` abre el formulario local de
+                // configuración (nunca toca el bus ni persiste secretos).
+                if cmd.eq_ignore_ascii_case("/llm") || cmd.eq_ignore_ascii_case("/setup") {
+                    self.open_llm_setup_modal();
+                    return;
+                }
                 // `SDD-03` Fase 3: `/view` es un comando de nivel TUI — cambia
                 // de vista sin tocar el bus ni la historia.
                 if let Some(outcome) = parse_view_command(&cmd) {
@@ -1172,6 +1192,10 @@ impl TuiInner {
             && matches!(code, CtKeyCode::Char('c') | CtKeyCode::Char('C'));
         if is_ctrl_c {
             self.quit.store(true, Ordering::Relaxed);
+            return true;
+        }
+        if self.llm_setup.open {
+            self.handle_llm_setup_key(code, modifiers);
             return true;
         }
         // `SDD-03` Fase 3: paleta `Ctrl+K` — prioridad máxima (salvo
@@ -2007,6 +2031,8 @@ impl TuiInner {
             });
         let time_frozen_render = time_banner.is_some();
         let palette_open = self.palette.is_open();
+        let llm_setup_open = self.llm_setup.open;
+        let llm_setup_snapshot = self.llm_setup.clone();
         let palette_visible: Vec<PaletteItem> = if palette_open {
             self.palette.visible_items().into_iter().cloned().collect()
         } else {
@@ -2363,8 +2389,389 @@ impl TuiInner {
             if palette_open {
                 render_palette(f, f.area(), &palette_visible, palette_selected, &palette_query);
             }
+            if llm_setup_open {
+                render_llm_setup_modal(f, f.area(), &llm_setup_snapshot);
+            }
         });
     }
+
+    fn open_llm_setup_modal(&mut self) {
+        let mut st = LlmSetupModalState {
+            open: true,
+            ..LlmSetupModalState::default()
+        };
+        if let Some(h) = &self.llm_profile {
+            let snap = h.public_snapshot();
+            if snap.configured {
+                st.provider_idx = match snap.provider.as_str() {
+                    "gemini" => 0,
+                    "openai" => 1,
+                    "anthropic" => 2,
+                    _ => 1,
+                };
+                st.model = snap.model;
+                st.api_base = snap.api_base.unwrap_or_default();
+                st.effort_idx = match snap.effort.as_str() {
+                    "low" => 1,
+                    "medium" => 2,
+                    "high" => 3,
+                    _ => 0,
+                };
+            }
+            st.profile_summaries = snap
+                .profiles
+                .into_iter()
+                .map(|p| {
+                    format!(
+                        "{}: {}/{}{}",
+                        p.id,
+                        p.provider,
+                        p.model,
+                        if p.available { "" } else { " (needs key)" }
+                    )
+                })
+                .collect();
+        }
+        self.llm_setup = st;
+    }
+
+    fn handle_llm_setup_key(&mut self, code: CtKeyCode, modifiers: KeyModifiers) {
+        const NUM_FIELDS: usize = 8;
+        let is_ctrl_s =
+            modifiers.contains(KeyModifiers::CONTROL) && matches!(code, CtKeyCode::Char('s' | 'S'));
+
+        match code {
+            CtKeyCode::Esc => {
+                self.llm_setup.api_key.clear();
+                self.llm_setup.open = false;
+            }
+            CtKeyCode::Tab | CtKeyCode::Down => {
+                self.llm_setup.field = (self.llm_setup.field + 1) % NUM_FIELDS;
+            }
+            CtKeyCode::BackTab | CtKeyCode::Up => {
+                self.llm_setup.field = if self.llm_setup.field == 0 {
+                    NUM_FIELDS - 1
+                } else {
+                    self.llm_setup.field - 1
+                };
+            }
+            CtKeyCode::Left => match self.llm_setup.field {
+                0 => self.llm_setup.provider_idx = (self.llm_setup.provider_idx + 2) % 3,
+                4 => self.llm_setup.effort_idx = (self.llm_setup.effort_idx + 3) % 4,
+                5 => self.llm_setup.allow_custom_host = !self.llm_setup.allow_custom_host,
+                _ => {}
+            },
+            CtKeyCode::Right => match self.llm_setup.field {
+                0 => self.llm_setup.provider_idx = (self.llm_setup.provider_idx + 1) % 3,
+                4 => self.llm_setup.effort_idx = (self.llm_setup.effort_idx + 1) % 4,
+                5 => self.llm_setup.allow_custom_host = !self.llm_setup.allow_custom_host,
+                _ => {}
+            },
+            CtKeyCode::Char(' ') if self.llm_setup.field == 5 => {
+                self.llm_setup.allow_custom_host = !self.llm_setup.allow_custom_host;
+            }
+            CtKeyCode::Enter => {
+                self.apply_llm_setup(false);
+            }
+            _ if is_ctrl_s => {
+                self.apply_llm_setup(true);
+            }
+            CtKeyCode::Backspace => {
+                if let Some(buf) = self.llm_setup.active_text_mut() {
+                    buf.pop();
+                }
+            }
+            CtKeyCode::Char(c)
+                if !modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if let Some(buf) = self.llm_setup.active_text_mut() {
+                    buf.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_llm_setup(&mut self, save_profile: bool) {
+        let Some(handle) = self.llm_profile.clone() else {
+            self.llm_setup.error = Some("LLM profile handle unavailable.".to_string());
+            return;
+        };
+        let provider = match self.llm_setup.provider_idx {
+            0 => LlmProvider::Gemini,
+            1 => LlmProvider::OpenAi,
+            _ => LlmProvider::Anthropic,
+        };
+        let effort = match self.llm_setup.effort_idx {
+            1 => Some(ReasoningEffort::Low),
+            2 => Some(ReasoningEffort::Medium),
+            3 => Some(ReasoningEffort::High),
+            _ => None,
+        };
+        let model = {
+            let trimmed = self.llm_setup.model.trim();
+            if trimmed.is_empty() {
+                provider.default_model().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let api_base = {
+            let trimmed = self.llm_setup.api_base.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let api_key = {
+            let trimmed = self.llm_setup.api_key.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let api_key_env = {
+            let trimmed = self.llm_setup.api_key_env.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let allow_custom = self.llm_setup.allow_custom_host;
+
+        if save_profile {
+            let profile_id = self.llm_setup.profile_id.trim().to_ascii_lowercase();
+            if profile_id.is_empty() {
+                self.llm_setup.error = Some(
+                    "Enter a lowercase Profile ID (field 7) before pressing Ctrl+S.".to_string(),
+                );
+                return;
+            }
+            let validated_base = match &api_base {
+                Some(raw) => match validate_api_base(provider, raw, true, allow_custom) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        self.llm_setup.error = Some(e);
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let prof = onyx_workspace::LlmProfileConfig {
+                id: profile_id.clone(),
+                provider: provider.as_str().to_string(),
+                model: model.clone(),
+                effort: effort.map(|e| e.as_str().to_string()),
+                api_base: validated_base,
+                api_key_env: api_key_env.clone(),
+            };
+            let Some(path) = user_global_config_path() else {
+                self.llm_setup.error =
+                    Some("Cannot resolve home directory for `~/.onyx/config.toml`.".to_string());
+                return;
+            };
+            if let Err(e) = save_profile_metadata_to_path(&path, &prof) {
+                self.llm_setup.error = Some(e);
+                return;
+            }
+            handle.upsert_profile_metadata(&prof, allow_custom);
+            self.set_status_hint(format!(
+                "Saved profile `{profile_id}` metadata to ~/.onyx/config.toml (API key NOT saved)."
+            ));
+        }
+
+        let profile_id_opt = {
+            let t = self.llm_setup.profile_id.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        match handle.configure_session_target(SessionLlmSetup {
+            provider,
+            model,
+            effort,
+            thinking_budget: None,
+            api_base,
+            api_key,
+            api_key_env,
+            allow_custom_auth_host: allow_custom,
+            profile_id: profile_id_opt,
+        }) {
+            Ok(target) => {
+                self.telemetry
+                    .set_active_model(&target.model, target.is_local_endpoint);
+                self.llm_setup.api_key.clear();
+                self.llm_setup.error = None;
+                self.llm_setup.open = false;
+                self.set_status_hint(format!(
+                    "Session LLM active: {}/{} (credentials in RAM only)",
+                    target.provider.as_str(),
+                    target.model
+                ));
+            }
+            Err(e) => {
+                self.llm_setup.error = Some(e);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LlmSetupModalState {
+    open: bool,
+    field: usize,
+    provider_idx: usize, // 0=gemini, 1=openai, 2=anthropic
+    model: String,
+    api_base: String,
+    api_key: String,   // RAM-only input buffer; cleared immediately on close/apply
+    effort_idx: usize, // 0=auto, 1=low, 2=medium, 3=high
+    allow_custom_host: bool,
+    profile_id: String,
+    api_key_env: String,
+    profile_summaries: Vec<String>,
+    error: Option<String>,
+}
+
+impl LlmSetupModalState {
+    fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            1 => Some(&mut self.model),
+            2 => Some(&mut self.api_base),
+            3 => Some(&mut self.api_key),
+            6 => Some(&mut self.profile_id),
+            7 => Some(&mut self.api_key_env),
+            _ => None,
+        }
+    }
+}
+
+fn render_llm_setup_modal(f: &mut ratatui::Frame<'_>, area: Rect, st: &LlmSetupModalState) {
+    let w = area.width.saturating_sub(6).min(78);
+    let h = area.height.saturating_sub(4).min(22);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let popup = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, popup);
+
+    let providers = ["gemini", "openai (or local)", "anthropic"];
+    let efforts = ["auto", "low", "medium", "high"];
+    let masked_key = if st.api_key.is_empty() {
+        "(empty — uses env var or local endpoint)".to_string()
+    } else {
+        "*".repeat(st.api_key.chars().count().min(32))
+    };
+
+    let row = |idx: usize, label: &str, val: String| -> Line<'static> {
+        let active = st.field == idx;
+        let marker = if active { "▸ " } else { "  " };
+        let style = if active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        Line::from(vec![
+            Span::styled(format!("{marker}{label}: "), style),
+            Span::styled(val, style),
+        ])
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "RAM only — API keys are NEVER written to disk, ticks, or transcripts.",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+        row(
+            0,
+            "Provider [←/→]",
+            providers[st.provider_idx % 3].to_string(),
+        ),
+        row(
+            1,
+            "Model",
+            if st.model.is_empty() {
+                "(default for provider)".to_string()
+            } else {
+                st.model.clone()
+            },
+        ),
+        row(
+            2,
+            "Endpoint (opt)",
+            if st.api_base.is_empty() {
+                "(official default)".to_string()
+            } else {
+                st.api_base.clone()
+            },
+        ),
+        row(3, "Session API Key", masked_key),
+        row(4, "Effort [←/→]", efforts[st.effort_idx % 4].to_string()),
+        row(
+            5,
+            "Custom remote host opt-in [Space]",
+            if st.allow_custom_host { "yes" } else { "no" }.to_string(),
+        ),
+        Line::from(Span::styled(
+            "── Optional: save non-secret metadata to ~/.onyx/config.toml (Ctrl+S) ──",
+            Style::default().fg(Color::DarkGray),
+        )),
+        row(
+            6,
+            "Profile ID (opt)",
+            if st.profile_id.is_empty() {
+                "(e.g. local-ollama)".to_string()
+            } else {
+                st.profile_id.clone()
+            },
+        ),
+        row(
+            7,
+            "API Key Env Name (opt)",
+            if st.api_key_env.is_empty() {
+                "(e.g. OPENAI_API_KEY)".to_string()
+            } else {
+                st.api_key_env.clone()
+            },
+        ),
+    ];
+
+    if !st.profile_summaries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("Registered: {}", st.profile_summaries.join(" · ")),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    if let Some(err) = &st.error {
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Tab/↑↓: move · ←/→: cycle · Enter: apply to session · Ctrl+S: save profile · Esc: close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" LLM Setup & Profiles (/llm) ")
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
+    f.render_widget(widget, popup);
 }
 
 /// Builds the approval banner lines, prepending any Scent-Heated `# impact: ...` summary above
@@ -2483,6 +2890,9 @@ pub(crate) fn resolve_live_llm_header(
     match handle {
         Some(h) => {
             let snap = h.public_snapshot();
+            if !snap.configured {
+                return ("not configured (/llm)".to_string(), None);
+            }
             let effort = if snap.effort == "auto" {
                 None
             } else {
