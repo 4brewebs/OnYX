@@ -4,6 +4,12 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+### Changed (`open-onyx` — Agent context ergonomics)
+
+- **Small-observation Tier 1 retention floor (`open-onyx/src/context.rs`)**: added `DEFAULT_MIN_TIER1_SUMMARY_BYTES = 4096` and `TieredContextConfig::min_summary_bytes` (`4096` default) so age-based Tier 1 degradation beyond `keep_recent_tool_outputs` preserves small bounded tool outputs (`fs_read`, short `glob_files`, etc.) intact at `Tier0Full` while under `soft_char_budget`; soft-budget pressure and superseded `fs_read` invalidation still apply normally.
+- **Delimited harness events without line fusion (`open-onyx/src/context.rs`)**: non-compaction `system` memory entries (`[step]`, `[time-branch]`, `[/fork]`, `[/cancel]`) are now framed as `[system-event]\n…\n[/system-event]\n\n` (prefixed with `\n\n` if the preceding user turn does not end with a newline) while keeping separate `ProjectedTurn::User` entries so Gemini, OpenAI, and Anthropic preserve block/part merging without fusing harness notices onto user prompt lines. Fixed Tier 2 auto-compaction tail projection (`include_goal: false`) so leading `user`/`system` entries are never dropped.
+- **Structured grouped-bullet system prompt (`open-onyx/src/gemini.rs`)**: reformatted `BASE_INSTRUCTION` (shared by Gemini, OpenAI, and Anthropic) from a single prose paragraph into grouped Markdown sections (`## Navigation & Inspection`, `## Tool Boundaries`, `## Editing, Planning & Delegation`) preserving every existing policy rule.
+
 ### Added (`open-onyx` — Workspace "On disk" live API, SSE stream & ADE-style PWA view)
 
 - **Hardened read-only workspace status & diff endpoints (`open-onyx/src/{workspace_view.rs, web.rs}`)**:
