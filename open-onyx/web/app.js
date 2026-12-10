@@ -572,6 +572,10 @@
     } else if (!dom.panelsDrawer.open) {
       dom.panelsDrawer.showModal();
       dom.panelsDrawerClose.focus();
+      if (pendingPanelAlerts > 0 && dom.subagentsCard.open) {
+        pendingPanelAlerts = 0;
+        updatePanelAlertsUI();
+      }
       if (wsPanel) wsPanel.syncSideVisibility();
     }
   });
@@ -762,7 +766,7 @@
       sseOutageTimer = null;
       if (!sseIsDead() || dom.loginDialog.open) return;
       sseOutageAnnounced = true;
-      announce('Connection lost — retrying.', { priority: 'high', pinned: true });
+      announceAlert('Connection lost — retrying.', { pinned: true });
     }, 30000);
   }
 
@@ -1934,6 +1938,10 @@
     else enqueue();
   }
 
+  function announceAlert(msg, opts = {}) {
+    announce(msg, Object.assign({}, opts, { priority: 'high' }));
+  }
+
   let lastAnnouncedApprovalKey = null;
   let untrustedAnnounced = false;
   let ctxChipVisible = false;
@@ -1995,7 +2003,7 @@
     const hasSubActive = agents.some((a) =>
       !a.is_root && ['thinking', 'acting', 'waiting_children', 'waiting_approval'].includes(a.state)
     );
-    dom.stopBtn.textContent = hasSubActive ? 'Stop sub' : 'Stop';
+    dom.stopBtn.textContent = hasSubActive ? '■ Stop sub' : '■ Stop';
 
     // Context telemetry + 80/75 hysteresis chip (add-topbar-conditional-chips)
     const tel = s.telemetry || {};
@@ -2693,5 +2701,24 @@
     return details;
   }
 
-  bootstrap();
+  // Test hook for deterministic Level H verification (no side effects in production).
+  globalThis.OnyxChatApp = {
+    announce,
+    announceAlert,
+    flushAnnouncements,
+    renderState,
+    reportError,
+    showTdbError,
+    openPopover,
+    closePopover,
+    isPopoverOpen,
+    syncPanelHost,
+    applyWideSidebar,
+    getUiState: () => uiState,
+    getPendingPanelAlerts: () => pendingPanelAlerts,
+  };
+
+  if (!window.__ONYX_CHAT_NO_AUTO_CONNECT) {
+    bootstrap();
+  }
 })();

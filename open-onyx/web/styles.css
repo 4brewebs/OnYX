@@ -2160,9 +2160,16 @@ dialog::backdrop {
 .topbar-chips {
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 0.4rem;
   margin-inline-start: 0.45rem;
   min-inline-size: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.topbar-chips::-webkit-scrollbar {
+  display: none;
 }
 
 .topbar-actions {
@@ -2236,7 +2243,11 @@ dialog::backdrop {
 .tool-tick,
 .telemetry-grid dd,
 .menu-value,
-.ctx-label {
+.ctx-label,
+.topbar-chips .pill,
+.tool-tick,
+.panel-status,
+.telemetry-grid dd {
   font-variant-numeric: tabular-nums;
 }
 
@@ -2580,6 +2591,7 @@ details.panel > summary:focus-visible {
 .panel-status {
   margin-inline-start: auto;
   font: 600 0.78rem/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--ink-secondary);
   text-transform: none;
   letter-spacing: 0;

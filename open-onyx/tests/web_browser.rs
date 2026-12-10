@@ -963,6 +963,97 @@ fn graph_wave4_static_spec_invariants() {
     }
 }
 
+#[test]
+fn level_h_chat_pwa_ux_and_visual_polish() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+    let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("tests")
+        .join("pwa-ux.html");
+    let url = file_url(&page, None).unwrap();
+    let result = run_level_h(&chrome, &url).expect("pwa-ux.html level H page must pass");
+    assert_eq!(result["ok"], serde_json::json!(true), "{result}");
+    assert_eq!(result["cspViolations"], serde_json::json!(0), "{result}");
+}
+
+#[test]
+fn chat_pwa_ux_static_spec_invariants() {
+    let web_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+    let index_html = fs::read_to_string(web_dir.join("index.html")).unwrap();
+    let app_js = fs::read_to_string(web_dir.join("app.js")).unwrap();
+    let styles_css = fs::read_to_string(web_dir.join("styles.css")).unwrap();
+    let graph_css = fs::read_to_string(web_dir.join("graph.css")).unwrap();
+
+    // update-chat-watchdog-timeout: zero setInterval in app.js
+    assert!(
+        !app_js.contains("setInterval"),
+        "app.js must not use setInterval"
+    );
+
+    // add-announce-queue: closed live-region allowlist in index.html
+    for tag in index_html.split('<').skip(1) {
+        let Some((open_tag, _)) = tag.split_once('>') else {
+            continue;
+        };
+        let is_live = open_tag.contains("aria-live=")
+            || open_tag.contains("role=\"status\"")
+            || open_tag.contains("role=\"alert\"")
+            || open_tag.contains("role=\"log\"");
+        if is_live {
+            let allowed = open_tag.contains("id=\"sr-status\"")
+                || open_tag.contains("id=\"sr-alert\"")
+                || open_tag.contains("data-sr")
+                || open_tag.contains("id=\"login-error\"")
+                || open_tag.contains("id=\"edit-mem-error\"")
+                || open_tag.contains("id=\"llm-modal-status\"");
+            assert!(
+                allowed,
+                "unexpected live region in index.html: <{open_tag}>"
+            );
+        }
+    }
+
+    // add-topbar-conditional-chips + add-session-popover + add-chat-actions-menu + add-mobile-panels-drawer
+    let chips_start = index_html.find("class=\"topbar-chips\"").unwrap();
+    let chips_end = index_html.find("class=\"topbar-actions\"").unwrap();
+    let chips_slice = &index_html[chips_start..chips_end];
+    for id in [
+        "id=\"trust-pill\"",
+        "id=\"freeze-chip\"",
+        "id=\"ctx-chip\"",
+        "id=\"stop-btn\"",
+    ] {
+        assert!(chips_slice.contains(id), "topbar-chips must contain `{id}`");
+    }
+    assert!(
+        !index_html.contains("role=\"tablist\""),
+        "index.html must not contain mobile tablist"
+    );
+    assert!(
+        index_html.contains("id=\"panels-drawer\""),
+        "index.html must contain #panels-drawer"
+    );
+
+    // polish-pwa-visual-design invariants in styles.css and graph.css
+    for rule in ["@starting-style", "allow-discrete", "tabular-nums", "52rem"] {
+        assert!(
+            styles_css.contains(rule),
+            "styles.css must contain `{rule}`"
+        );
+    }
+    for rule in [
+        "@starting-style",
+        "allow-discrete",
+        "radial-gradient",
+        "color-mix",
+        "tabular-nums",
+    ] {
+        assert!(graph_css.contains(rule), "graph.css must contain `{rule}`");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn ui_state_storage_persists_sidebar_and_panels_on_e_and_m() {
