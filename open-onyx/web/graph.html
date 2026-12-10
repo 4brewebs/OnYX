@@ -18,13 +18,14 @@
       <h1 class="gb-title">Glass-Box Graph</h1>
 
       <div class="gb-toolbar" role="toolbar" aria-label="Graph view controls">
-        <div class="gb-view-group" role="group" aria-label="Graph view">
+        <div class="gb-view-group" role="group" aria-label="View">
           <button id="gb-view-lanes" type="button" class="gb-tool-btn" aria-pressed="true">Lanes</button>
           <button id="gb-view-list" type="button" class="gb-tool-btn" aria-pressed="false">List</button>
+          <button id="gb-view-classic" type="button" class="gb-tool-btn" aria-pressed="false">Classic</button>
         </div>
         <div class="gb-zoom-group" role="group" aria-label="Zoom level">
           <button id="gb-zoom-out" type="button" class="gb-tool-btn" aria-label="Zoom out">−</button>
-          <span id="gb-zoom-level" class="gb-zoom-level" aria-label="Current zoom level">Z2</span>
+          <span id="gb-zoom-level" class="gb-zoom-level" aria-label="Current zoom level">Runs</span>
           <button id="gb-zoom-in" type="button" class="gb-tool-btn" aria-label="Zoom in">+</button>
         </div>
       </div>
@@ -44,6 +45,7 @@
       dedup_stub badges are disabled. Layout and topology stay fully reproducible.
     </p>
     <p id="gb-schema-warn" class="gb-degraded-warn" hidden>Unsupported server version</p>
+    <div id="gb-stream-banner" class="gb-degraded-warn gb-stream-banner" role="alert" hidden></div>
 
     <section id="gb-shelf" class="gb-shelf" aria-label="Concept shelf">
       <div class="gb-shelf-cats">
@@ -72,7 +74,6 @@
         <div id="gb-grid-scroll" class="gb-grid-scroll">
           <div id="gb-grid" class="gb-grid" role="grid" aria-label="Agent timeline grid"></div>
         </div>
-        <div id="gb-list" class="gb-list" hidden></div>
         <div id="gb-empty" class="gb-empty" hidden>
           <p class="gb-empty-title">No topology yet</p>
           <p class="gb-empty-sub">Subscribed to the deterministic SSE stream — the first frame arrives on the next engine tick, or immediately via cold-start.</p>
