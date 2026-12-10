@@ -267,6 +267,101 @@
     return { name: safeLabel(name), dir: safeLabel(dir) };
   }
 
+  function gitVisualState(file) {
+    if (!file || typeof file !== 'object') {
+      return { bucket: 'tracked', letter: 'M', label: 'MODIFIED', cls: 'ws-git--unstaged' };
+    }
+    if (file.untracked === true) {
+      return { bucket: 'untracked', letter: 'U', label: 'UNTRACKED', cls: 'ws-git--untracked' };
+    }
+    const st = String(file.status || '').toLowerCase();
+    if (file.staged === true || st === 'added') {
+      const letter = st === 'deleted' ? 'D' : st === 'modified' ? 'M' : st === 'type_changed' ? 'T' : 'A';
+      const label = st === 'added' ? 'ADDED' : `STAGED (${letter})`;
+      return { bucket: 'tracked', letter, label, cls: 'ws-git--added' };
+    }
+    if (st === 'deleted') {
+      return { bucket: 'tracked', letter: 'D', label: 'DELETED', cls: 'ws-git--unstaged' };
+    }
+    if (st === 'type_changed') {
+      return { bucket: 'tracked', letter: 'T', label: 'TYPE', cls: 'ws-git--unstaged' };
+    }
+    return { bucket: 'tracked', letter: 'M', label: 'MODIFIED', cls: 'ws-git--unstaged' };
+  }
+
+  function buildFileTree(files) {
+    function makeDir(name, fullDir) {
+      return { name, label: name, fullDir, dirsMap: new Map(), dirs: [], files: [], count: 0 };
+    }
+    const rootNode = makeDir('', '');
+    const list = Array.isArray(files) ? files : [];
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      if (!f || typeof f.path !== 'string') continue;
+      const segs = f.path.replace(/\\/g, '/').split('/').filter(Boolean);
+      if (segs.length === 0) continue;
+      let cur = rootNode;
+      let acc = '';
+      for (let d = 0; d < segs.length - 1; d++) {
+        const part = segs[d];
+        acc = acc ? `${acc}/${part}` : part;
+        let next = cur.dirsMap.get(part);
+        if (!next) {
+          next = makeDir(part, acc);
+          cur.dirsMap.set(part, next);
+        }
+        cur = next;
+      }
+      cur.files.push({ name: safeLabel(segs[segs.length - 1]), file: f });
+    }
+
+    function finalize(node, isRoot) {
+      const childDirs = Array.from(node.dirsMap.values())
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((d) => finalize(d, false));
+      const childFiles = node.files.sort((a, b) => a.name.localeCompare(b.name));
+      let count = childFiles.length;
+      for (let i = 0; i < childDirs.length; i++) {
+        count += childDirs[i].count;
+      }
+      let out = {
+        name: safeLabel(node.name),
+        label: safeLabel(node.name),
+        fullDir: node.fullDir,
+        dirs: childDirs,
+        files: childFiles,
+        count,
+      };
+      // VS Code / Zed compact folders: merge single-child directory chains with no direct files.
+      while (!isRoot && out.files.length === 0 && out.dirs.length === 1) {
+        const only = out.dirs[0];
+        out = {
+          name: out.name,
+          label: `${out.label}/${only.label}`,
+          fullDir: only.fullDir,
+          dirs: only.dirs,
+          files: only.files,
+          count: only.count,
+        };
+      }
+      return out;
+    }
+
+    return finalize(rootNode, true);
+  }
+
+  function flattenTreeFiles(node, out) {
+    const acc = out || [];
+    if (!node) return acc;
+    for (let i = 0; i < node.dirs.length; i++) {
+      flattenTreeFiles(node.dirs[i], acc);
+    }
+    for (let i = 0; i < node.files.length; i++) {
+      acc.push(node.files[i].file);
+    }
+    return acc;
+  }
+
   function rowSig(file) {
     if (!file || typeof file !== 'object') return '';
     return [
@@ -274,6 +369,8 @@
       file.status || '',
       file.kind || '',
       file.fp || '',
+      file.untracked ? 'u' : 't',
+      file.staged ? 's' : 'n',
       file.size == null ? '' : file.size,
       file.added == null ? '' : file.added,
       file.removed == null ? '' : file.removed,
@@ -578,11 +675,11 @@
       const status = blk.lastStatus;
       if (!status || !status.available) return;
 
-      const vis = statusVisual(file.status);
+      const gitVis = gitVisualState(file);
       const { name } = splitDisplayName(file.path, null);
       if (inspector.statusEl) {
-        inspector.statusEl.className = `ws-status ${vis.cls}`;
-        inspector.statusEl.textContent = vis.label;
+        inspector.statusEl.className = `ws-status ${gitVis.cls}`;
+        inspector.statusEl.textContent = gitVis.label;
       }
       if (inspector.titleEl) {
         inspector.titleEl.textContent = name || safeLabel(file.path);
@@ -599,7 +696,12 @@
         inspector.subEl.textContent = `${safeLabel(file.path)} \u00b7 vs ${baseLabel} (${viewLabel})`;
       }
 
-      const files = Array.isArray(status.files) ? status.files : [];
+      const files =
+        blk.isSide && Array.isArray(blk.orderedFiles) && blk.orderedFiles.length > 0
+          ? blk.orderedFiles
+          : Array.isArray(status.files)
+            ? status.files
+            : [];
       const idx = files.findIndex((f) => f.path === file.path);
       if (inspector.prevBtn) {
         inspector.prevBtn.disabled = idx <= 0;
@@ -698,7 +800,10 @@
       if (inspector.prevBtn) {
         inspector.prevBtn.addEventListener('click', () => {
           const blk = inspector.activeBlock;
-          const files = (blk && blk.lastStatus && blk.lastStatus.files) || [];
+          const files =
+            blk && blk.isSide && Array.isArray(blk.orderedFiles) && blk.orderedFiles.length > 0
+              ? blk.orderedFiles
+              : (blk && blk.lastStatus && blk.lastStatus.files) || [];
           const idx = files.findIndex((f) => f.path === inspector.activePath);
           if (idx > 0) loadInspectorFile(blk, files[idx - 1], false);
         });
@@ -706,7 +811,10 @@
       if (inspector.nextBtn) {
         inspector.nextBtn.addEventListener('click', () => {
           const blk = inspector.activeBlock;
-          const files = (blk && blk.lastStatus && blk.lastStatus.files) || [];
+          const files =
+            blk && blk.isSide && Array.isArray(blk.orderedFiles) && blk.orderedFiles.length > 0
+              ? blk.orderedFiles
+              : (blk && blk.lastStatus && blk.lastStatus.files) || [];
           const idx = files.findIndex((f) => f.path === inspector.activePath);
           if (idx >= 0 && idx + 1 < files.length) loadInspectorFile(blk, files[idx + 1], false);
         });
@@ -750,6 +858,8 @@
             statusNoteEl: null,
             statusGen: new Generation(),
             rows: new Map(),
+            treeOpen: new Map(),
+            orderedFiles: [],
             lastStatus: null,
           }
         : null;
@@ -970,8 +1080,8 @@
       const note = document.createElement('p');
       note.className = 'ws-note hidden';
 
-      const filesList = document.createElement('ul');
-      filesList.className = blk.isSide ? 'ws-side-files' : 'ws-files';
+      const filesList = document.createElement(blk.isSide ? 'div' : 'ul');
+      filesList.className = blk.isSide ? 'ws-tree-root' : 'ws-files';
 
       body.append(toolbar, note, filesList);
       if (blk.bodyParent) {
@@ -1046,98 +1156,246 @@
       return row;
     }
 
-    function buildSideFileRow(blk, file, allPaths) {
+    function buildSideTreeLeaf(blk, leafName, file) {
       const li = document.createElement('li');
-      li.className = 'ws-side-item';
+      li.className = 'ws-tree-leaf';
 
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'ws-side-row';
+      const gitVis = gitVisualState(file);
+      btn.className = `ws-side-row ${gitVis.cls}`;
       btn.setAttribute('data-path', file.path);
-      btn.title = safeLabel(file.path);
+      btn.title = `${gitVis.label}: ${safeLabel(file.path)}`;
 
-      const vis = statusVisual(file.status);
-      const disp = splitDisplayName(file.path, allPaths);
       const countsText = formatFileCounts(file);
       btn.setAttribute(
         'aria-label',
-        `${vis.label.toLowerCase()} ${safeLabel(file.path)} (${countsText})`
+        `${gitVis.label.toLowerCase()} ${safeLabel(file.path)} (${countsText})`
       );
 
       const st = document.createElement('span');
-      st.className = `ws-side-st ${vis.cls}`;
+      st.className = `ws-side-st ${gitVis.cls}`;
       st.setAttribute('aria-hidden', 'true');
-      st.textContent = vis.short;
+      st.textContent = gitVis.letter;
 
       const nameEl = document.createElement('span');
       nameEl.className = 'ws-side-name';
-      nameEl.textContent = disp.name;
-
-      btn.append(st, nameEl);
-
-      let dirEl = null;
-      if (disp.dir) {
-        dirEl = document.createElement('span');
-        dirEl.className = 'ws-side-dir';
-        dirEl.textContent = disp.dir;
-        btn.appendChild(dirEl);
-      }
+      nameEl.textContent = leafName;
 
       const countsEl = document.createElement('span');
       countsEl.className = 'ws-side-counts';
       countsEl.textContent = countsText;
-      btn.appendChild(countsEl);
 
+      btn.append(st, nameEl, countsEl);
       li.appendChild(btn);
 
-      const row = {
-        path: file.path,
-        sig: rowSig(file),
-        file,
-        li,
-        el: btn,
-        summaryEl: btn,
-        stEl: st,
-        nameEl,
-        dirEl,
-        countsEl,
-        diffWrapEl: null,
-        diffGen: new Generation(),
-      };
-
       btn.addEventListener('click', () => {
-        openDiffInspector(blk, row.file, btn);
+        openDiffInspector(blk, file, btn);
       });
 
-      return row;
+      return li;
     }
 
-    function updateSideFileRow(row, file, allPaths) {
-      const vis = statusVisual(file.status);
-      const disp = splitDisplayName(file.path, allPaths);
-      const countsText = formatFileCounts(file);
-      row.file = file;
-      row.el.title = safeLabel(file.path);
-      row.el.setAttribute(
-        'aria-label',
-        `${vis.label.toLowerCase()} ${safeLabel(file.path)} (${countsText})`
-      );
-      row.stEl.className = `ws-side-st ${vis.cls}`;
-      row.stEl.textContent = vis.short;
-      row.nameEl.textContent = disp.name;
-      if (disp.dir) {
-        if (!row.dirEl) {
-          const d = document.createElement('span');
-          d.className = 'ws-side-dir';
-          row.el.insertBefore(d, row.countsEl);
-          row.dirEl = d;
+    function buildSideTreeBranch(blk, node, groupKey) {
+      const ul = document.createElement('ul');
+      ul.className = 'ws-tree-list';
+
+      for (let i = 0; i < node.dirs.length; i++) {
+        const dirNode = node.dirs[i];
+        const li = document.createElement('li');
+        li.className = 'ws-tree-dir-item';
+
+        const details = document.createElement('details');
+        details.className = 'ws-tree-dir';
+        const dirKey = `dir:${groupKey}:${dirNode.fullDir}`;
+        details.setAttribute('data-dir', dirNode.fullDir);
+        const isOpen = blk.treeOpen.has(dirKey) ? blk.treeOpen.get(dirKey) : true;
+        details.open = Boolean(isOpen);
+
+        const summary = document.createElement('summary');
+        summary.className = 'ws-tree-dir-summary';
+        summary.title = safeLabel(dirNode.fullDir);
+
+        const folderBox = document.createElement('span');
+        folderBox.className = 'ws-folder-box';
+        folderBox.setAttribute('aria-hidden', 'true');
+
+        const dirLabel = document.createElement('span');
+        dirLabel.className = 'ws-tree-dir-name';
+        dirLabel.textContent = dirNode.label;
+
+        const dirCount = document.createElement('span');
+        dirCount.className = 'ws-tree-dir-count';
+        dirCount.textContent = String(dirNode.count);
+
+        summary.append(folderBox, dirLabel, dirCount);
+        details.appendChild(summary);
+
+        const childWrap = document.createElement('div');
+        childWrap.className = 'ws-tree-children';
+        if (details.open) {
+          childWrap.appendChild(buildSideTreeBranch(blk, dirNode, groupKey));
         }
-        row.dirEl.textContent = disp.dir;
-      } else if (row.dirEl) {
-        row.dirEl.remove();
-        row.dirEl = null;
+        details.appendChild(childWrap);
+
+        details.addEventListener('toggle', () => {
+          blk.treeOpen.set(dirKey, details.open);
+          if (details.open) {
+            if (!childWrap.hasChildNodes()) {
+              childWrap.appendChild(buildSideTreeBranch(blk, dirNode, groupKey));
+            }
+          } else {
+            childWrap.replaceChildren();
+          }
+        });
+
+        li.appendChild(details);
+        ul.appendChild(li);
       }
-      row.countsEl.textContent = countsText;
+
+      for (let i = 0; i < node.files.length; i++) {
+        const entry = node.files[i];
+        ul.appendChild(buildSideTreeLeaf(blk, entry.name, entry.file));
+      }
+
+      return ul;
+    }
+
+    function renderSideTree(blk, files) {
+      const active = document.activeElement;
+      const focusedInside = Boolean(active && blk.filesListEl.contains(active));
+      let focusedPath = null;
+      let focusedDir = null;
+      if (focusedInside) {
+        const rowBtn = active.closest ? active.closest('button.ws-side-row') : null;
+        if (rowBtn) focusedPath = rowBtn.getAttribute('data-path');
+        const dirEl = active.closest ? active.closest('details.ws-tree-dir') : null;
+        if (!focusedPath && dirEl) focusedDir = dirEl.getAttribute('data-dir');
+      }
+
+      const tracked = [];
+      const untracked = [];
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        if (gitVisualState(f).bucket === 'untracked') {
+          untracked.push(f);
+        } else {
+          tracked.push(f);
+        }
+      }
+
+      const trackedTree = buildFileTree(tracked);
+      const untrackedTree = buildFileTree(untracked);
+      const ordered = [];
+      flattenTreeFiles(trackedTree, ordered);
+      flattenTreeFiles(untrackedTree, ordered);
+      blk.orderedFiles = ordered;
+
+      const frag = document.createDocumentFragment();
+      const groups = [
+        {
+          key: 'tracked',
+          title: 'Tracked',
+          count: tracked.length,
+          tree: trackedTree,
+          defaultOpen: true,
+        },
+        {
+          key: 'untracked',
+          title: 'Untracked',
+          count: untracked.length,
+          tree: untrackedTree,
+          defaultOpen: tracked.length === 0 || untracked.length <= 20,
+        },
+      ];
+
+      for (let g = 0; g < groups.length; g++) {
+        const grp = groups[g];
+        if (grp.count === 0) continue;
+
+        const details = document.createElement('details');
+        details.className = `ws-tree-group ws-tree-group--${grp.key}`;
+        details.setAttribute('data-group', grp.key);
+        const grpKey = `group:${grp.key}`;
+        details.open = blk.treeOpen.has(grpKey)
+          ? Boolean(blk.treeOpen.get(grpKey))
+          : grp.defaultOpen;
+
+        const summary = document.createElement('summary');
+        summary.className = 'ws-tree-group-summary';
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'ws-tree-group-title';
+        titleSpan.textContent = grp.title;
+
+        const countSpan = document.createElement('span');
+        countSpan.className = 'ws-tree-group-count';
+        countSpan.textContent = String(grp.count);
+
+        summary.append(titleSpan, countSpan);
+        details.appendChild(summary);
+
+        const body = document.createElement('div');
+        body.className = 'ws-tree-group-body';
+        if (details.open) {
+          body.appendChild(buildSideTreeBranch(blk, grp.tree, grp.key));
+        }
+        details.appendChild(body);
+
+        details.addEventListener('toggle', () => {
+          blk.treeOpen.set(grpKey, details.open);
+          if (details.open) {
+            if (!body.hasChildNodes()) {
+              body.appendChild(buildSideTreeBranch(blk, grp.tree, grp.key));
+            }
+          } else {
+            body.replaceChildren();
+          }
+        });
+
+        frag.appendChild(details);
+      }
+
+      blk.filesListEl.replaceChildren(frag);
+
+      if (focusedInside) {
+        let target = null;
+        if (focusedPath) {
+          const btns = blk.filesListEl.querySelectorAll('button.ws-side-row');
+          for (let i = 0; i < btns.length; i++) {
+            if (btns[i].getAttribute('data-path') === focusedPath) {
+              target = btns[i];
+              break;
+            }
+          }
+        } else if (focusedDir) {
+          const dirs = blk.filesListEl.querySelectorAll('details.ws-tree-dir');
+          for (let i = 0; i < dirs.length; i++) {
+            if (dirs[i].getAttribute('data-dir') === focusedDir) {
+              target = dirs[i].querySelector('summary');
+              break;
+            }
+          }
+        }
+        if (!target) target = blk.summaryEl;
+        if (target && typeof target.focus === 'function') {
+          try {
+            target.focus({ preventScroll: true });
+          } catch (_) {}
+        }
+      }
+
+      if (
+        inspector &&
+        inspector.dialogEl.open &&
+        inspector.activeBlock === blk &&
+        inspector.activePath
+      ) {
+        const updatedFile = files.find((f) => f.path === inspector.activePath);
+        if (updatedFile) {
+          loadInspectorFile(blk, updatedFile, false);
+        }
+      }
     }
 
     function renderStatusIntoBlock(blk, statusJson) {
@@ -1180,14 +1438,17 @@
         blk.statusNoteEl.classList.add('hidden');
       }
 
+      if (blk.isSide) {
+        renderSideTree(blk, files);
+        return;
+      }
+
       // Preserve focus & reuse DOM nodes for unchanged rows (keyed by path + rowSig).
       const active = document.activeElement;
       const focusedInsideList = Boolean(active && blk.filesListEl.contains(active));
       let focusedPath = null;
       if (focusedInsideList) {
-        const parentFile = active.closest
-          ? active.closest('details.ws-file, button.ws-side-row')
-          : null;
+        const parentFile = active.closest ? active.closest('details.ws-file') : null;
         if (parentFile) focusedPath = parentFile.getAttribute('data-path');
       }
 
@@ -1212,20 +1473,7 @@
         let row = blk.rows.get(f.path);
         const refNode = prevLi ? prevLi.nextSibling : blk.filesListEl.firstChild;
 
-        if (blk.isSide) {
-          if (row && row.sig === sig) {
-            updateSideFileRow(row, f, allPaths);
-            movePreservingFocus(blk.filesListEl, row.li, refNode);
-          } else if (row) {
-            row.sig = sig;
-            updateSideFileRow(row, f, allPaths);
-            movePreservingFocus(blk.filesListEl, row.li, refNode);
-          } else {
-            row = buildSideFileRow(blk, f, allPaths);
-            blk.rows.set(f.path, row);
-            blk.filesListEl.insertBefore(row.li, refNode);
-          }
-        } else if (row && row.sig === sig) {
+        if (row && row.sig === sig) {
           // Exact same rowSig: keep DOM node untouched (just ensure order).
           movePreservingFocus(blk.filesListEl, row.li, refNode);
         } else if (row) {
@@ -1256,7 +1504,7 @@
 
       if (focusedInsideList && active && !active.isConnected) {
         const remaining = Array.from(
-          blk.filesListEl.querySelectorAll('details.ws-file > summary, button.ws-side-row')
+          blk.filesListEl.querySelectorAll('details.ws-file > summary')
         );
         const target =
           remaining[Math.min(Math.max(fallbackFocusIndex, 0), remaining.length - 1)] ||
@@ -1615,6 +1863,9 @@
       headline,
       sideBadgeText,
       splitDisplayName,
+      gitVisualState,
+      buildFileTree,
+      flattenTreeFiles,
       rowSig,
       Generation,
       lruCache,

@@ -248,13 +248,37 @@ fn init_dirty_secret_repo(ws: &Path) {
     };
     run_git(&["init", "-q"]);
     fs::write(ws.join("notes.txt"), "hello world\n").unwrap();
-    run_git(&["add", "notes.txt"]);
+    fs::create_dir_all(ws.join("open-onyx/src")).unwrap();
+    fs::write(ws.join("open-onyx/src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(ws.join("open-onyx/src/ui.rs"), "pub fn ui() {}\n").unwrap();
+    run_git(&[
+        "add",
+        "notes.txt",
+        "open-onyx/src/main.rs",
+        "open-onyx/src/ui.rs",
+    ]);
     run_git(&["commit", "-q", "-m", "initial"]);
 
     let wide = "wide_token_segment_".repeat(12);
     let dirty =
         format!("hello world\napi_key = \"sk-abcdefghijklmnopqrstuvwxyz1234567890\"\n{wide}\n");
     fs::write(ws.join("notes.txt"), dirty).unwrap();
+    // Staged tracked file (green)
+    fs::write(
+        ws.join("open-onyx/src/main.rs"),
+        "fn main() { println!(\"ok\"); }\n",
+    )
+    .unwrap();
+    run_git(&["add", "open-onyx/src/main.rs"]);
+    // Unstaged tracked file (red)
+    fs::write(
+        ws.join("open-onyx/src/ui.rs"),
+        "pub fn ui() { /* edit */ }\n",
+    )
+    .unwrap();
+    // Untracked file in nested folder (white/neutral)
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::write(ws.join("docs/guide.md"), "# Guide\n").unwrap();
 }
 
 #[cfg(unix)]
@@ -432,7 +456,7 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
     assert_eq!(opened["hasDiff"], serde_json::json!(true), "{opened}");
     let hl_open = opened["headlineAfterOpen"].as_str().unwrap_or("");
     assert!(
-        !hl_open.contains("NaN") && hl_open.contains("1 file changed") && hl_open.contains("+2"),
+        !hl_open.contains("NaN") && hl_open.contains("4 files changed") && !hl_open.contains("(+0"),
         "headline after opening status must show real counts without NaN: {hl_open:?}"
     );
     assert!(
@@ -483,7 +507,7 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
     assert_eq!(closed_after["hasDiff"], serde_json::json!(false));
     assert_eq!(closed_after["csp"], serde_json::json!([]));
 
-    // Abrir sidebar desktop y panel lateral `#panel-workspace` -> filas en 1 línea + modal inspector `#ws-diff-dialog`.
+    // Abrir sidebar desktop y panel lateral `#panel-workspace` -> árbol Tracked/Untracked con carpetas + colores Git + modal inspector.
     let side_check = cdp
         .eval(
             r#"(async () => {
@@ -503,6 +527,18 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
                 }
                 if (!rowBtn) return { stage: 'no_side_row', badgeBefore };
                 const rowRect = rowBtn.getBoundingClientRect();
+                const hasTrackedGroup = Boolean(panel.querySelector('details.ws-tree-group[data-group="tracked"]'));
+                const hasUntrackedGroup = Boolean(panel.querySelector('details.ws-tree-group[data-group="untracked"]'));
+                const srcDir = panel.querySelector('details.ws-tree-dir[data-dir="open-onyx/src"]');
+                const hasFolderBox = Boolean(srcDir && srcDir.querySelector('.ws-folder-box'));
+                const mainBtn = panel.querySelector('button.ws-side-row[data-path="open-onyx/src/main.rs"]');
+                const uiBtn = panel.querySelector('button.ws-side-row[data-path="open-onyx/src/ui.rs"]');
+                const guideBtn = panel.querySelector('button.ws-side-row[data-path="docs/guide.md"]');
+                const mainLeafName = mainBtn ? (mainBtn.querySelector('.ws-side-name') || {}).textContent : '';
+                const mainIsGreen = Boolean(mainBtn && mainBtn.classList.contains('ws-git--added'));
+                const uiIsRed = Boolean(uiBtn && uiBtn.classList.contains('ws-git--unstaged'));
+                const guideIsWhite = Boolean(guideBtn && guideBtn.classList.contains('ws-git--untracked'));
+
                 rowBtn.click();
                 while (Date.now() < deadline) {
                     if (dlg.open && dlg.querySelector('.ws-diff')) break;
@@ -531,6 +567,14 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
                     stage: 'done',
                     badgeBefore,
                     rowHeight: rowRect.height,
+                    hasTrackedGroup,
+                    hasUntrackedGroup,
+                    hasSrcDir: Boolean(srcDir),
+                    hasFolderBox,
+                    mainLeafName,
+                    mainIsGreen,
+                    uiIsRed,
+                    guideIsWhite,
                     dlgOpen,
                     dlgHasDiff,
                     dlgBanner,
@@ -545,7 +589,7 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
                 };
             })()"#,
         )
-        .expect("check ADE sidebar workspace panel + modal inspector");
+        .expect("check ADE sidebar workspace tree + modal inspector");
     assert_eq!(
         side_check["stage"],
         serde_json::json!("done"),
@@ -555,12 +599,52 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
         side_check["badgeBefore"]
             .as_str()
             .unwrap_or("")
-            .contains("1 file"),
+            .contains("4 files"),
         "sidebar badge must reflect dirty file count: {side_check}"
     );
     assert!(
         side_check["rowHeight"].as_f64().unwrap_or(999.0) <= 52.0,
         "sidebar row must stay compact on a single line: {side_check}"
+    );
+    assert_eq!(
+        side_check["hasTrackedGroup"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert_eq!(
+        side_check["hasUntrackedGroup"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert_eq!(
+        side_check["hasSrcDir"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert_eq!(
+        side_check["hasFolderBox"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert_eq!(
+        side_check["mainLeafName"],
+        serde_json::json!("main.rs"),
+        "{side_check}"
+    );
+    assert_eq!(
+        side_check["mainIsGreen"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert_eq!(
+        side_check["uiIsRed"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert_eq!(
+        side_check["guideIsWhite"],
+        serde_json::json!(true),
+        "{side_check}"
     );
     assert_eq!(
         side_check["dlgOpen"],

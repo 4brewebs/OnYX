@@ -374,10 +374,10 @@ pub struct WsFile {
     pub added: Option<u64>,
     pub removed: Option<u64>,
     pub fp: String,
+    pub untracked: bool,
+    pub staged: bool,
     #[serde(skip_serializing)]
     mtime_ns: Option<i128>,
-    #[serde(skip_serializing)]
-    untracked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,6 +507,28 @@ fn compute_live_status(runner: &GitRunner, policy: Option<&WorkspacePolicy>) -> 
         Err(_) => return StatusResult::unavailable("git_error"),
     };
 
+    // 3b. Rutas con cambios en el índice (staged respecto a base_oid), solo lectura.
+    let staged_paths: BTreeSet<Vec<u8>> = match runner.run(&[
+        "diff",
+        "--cached",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        &base_oid,
+        "--",
+    ]) {
+        Ok(o) => o
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_vec())
+            .collect(),
+        Err(_) => BTreeSet::new(),
+    };
+
     // 4. Ficheros sin seguimiento (untracked).
     let untracked_out =
         match runner.run(&["ls-files", "--others", "--exclude-standard", "-z", "--"]) {
@@ -540,7 +562,8 @@ fn compute_live_status(runner: &GitRunner, policy: Option<&WorkspacePolicy>) -> 
         }
 
         let ns = numstats.get(&raw_path);
-        let file = classify_tracked(runner.root(), norm, status, ns);
+        let staged = staged_paths.contains(&raw_path);
+        let file = classify_tracked(runner.root(), norm, status, ns, staged);
         visible.push(file);
     }
 
@@ -727,6 +750,7 @@ fn classify_tracked(
     path: String,
     status: WsStatus,
     numstat: Option<&NumstatEntry>,
+    staged: bool,
 ) -> WsFile {
     if status == WsStatus::Deleted {
         let is_bin = numstat.is_some_and(|n| n.binary);
@@ -750,6 +774,7 @@ fn classify_tracked(
             fp,
             mtime_ns: None,
             untracked: false,
+            staged,
         };
     }
 
@@ -766,6 +791,7 @@ fn classify_tracked(
                 fp,
                 mtime_ns: None,
                 untracked: false,
+                staged,
             }
         }
         SafePathState::SymlinkLeaf(meta) => {
@@ -782,6 +808,7 @@ fn classify_tracked(
                 fp,
                 mtime_ns,
                 untracked: false,
+                staged,
             }
         }
         SafePathState::NonRegular(meta) => {
@@ -798,6 +825,7 @@ fn classify_tracked(
                 fp,
                 mtime_ns,
                 untracked: false,
+                staged,
             }
         }
         SafePathState::RegularFile(_, meta) => {
@@ -826,6 +854,7 @@ fn classify_tracked(
                 fp,
                 mtime_ns,
                 untracked: false,
+                staged,
             }
         }
         SafePathState::MissingOrInvalid => {
@@ -850,6 +879,7 @@ fn classify_tracked(
                 fp,
                 mtime_ns: None,
                 untracked: false,
+                staged,
             }
         }
     }
@@ -874,6 +904,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                 fp,
                 mtime_ns,
                 untracked: true,
+                staged: false,
             })
         }
         SafePathState::NonRegular(meta) => {
@@ -891,6 +922,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                 fp,
                 mtime_ns,
                 untracked: true,
+                staged: false,
             })
         }
         SafePathState::RegularFile(full_path, meta) => {
@@ -908,6 +940,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     fp,
                     mtime_ns,
                     untracked: true,
+                    staged: false,
                 });
             }
 
@@ -923,6 +956,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     fp,
                     mtime_ns,
                     untracked: true,
+                    staged: false,
                 });
             };
             let mut buf = Vec::new();
@@ -939,6 +973,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     fp,
                     mtime_ns,
                     untracked: true,
+                    staged: false,
                 });
             }
             if buf.len() as u64 > MAX_WS_FILE_BYTES {
@@ -953,6 +988,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     fp,
                     mtime_ns,
                     untracked: true,
+                    staged: false,
                 });
             }
             if is_binary_bytes(&buf) {
@@ -967,6 +1003,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                     fp,
                     mtime_ns,
                     untracked: true,
+                    staged: false,
                 });
             }
             let lines = count_lines(&buf);
@@ -983,6 +1020,7 @@ fn classify_untracked(root: &Path, path: String) -> Option<WsFile> {
                 fp,
                 mtime_ns,
                 untracked: true,
+                staged: false,
             })
         }
     }
@@ -1071,6 +1109,7 @@ fn compute_digest(res: &StatusResult) -> [u8; 32] {
         hash_opt_u64(&mut h, f.size);
         h.update(b"|");
         hash_opt_i128(&mut h, f.mtime_ns);
+        h.update(&[u8::from(f.untracked), u8::from(f.staged)]);
     }
     *h.finalize().as_bytes()
 }
@@ -2487,6 +2526,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tracked_staged_unstaged_and_untracked_flags_are_reported() {
+        let tmp = TempDir::new("git_flags");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join("mod.rs"), "v1\n").unwrap();
+        git_in(tmp.path(), &["add", "mod.rs"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+        // 1. Staged added file
+        fs::write(tmp.path().join("staged_new.rs"), "new\n").unwrap();
+        git_in(tmp.path(), &["add", "staged_new.rs"]);
+        // 2. Unstaged modified tracked file
+        fs::write(tmp.path().join("mod.rs"), "v2\n").unwrap();
+        // 3. Untracked file
+        fs::write(tmp.path().join("scratch.txt"), "hello\n").unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+        assert!(status.available);
+
+        let staged_new = status
+            .files
+            .iter()
+            .find(|f| f.path == "staged_new.rs")
+            .unwrap();
+        assert!(!staged_new.untracked);
+        assert!(staged_new.staged);
+
+        let modified = status.files.iter().find(|f| f.path == "mod.rs").unwrap();
+        assert!(!modified.untracked);
+        assert!(!modified.staged);
+
+        let scratch = status
+            .files
+            .iter()
+            .find(|f| f.path == "scratch.txt")
+            .unwrap();
+        assert!(scratch.untracked);
+        assert!(!scratch.staged);
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_is_listed_as_symlink_and_never_read() {
@@ -3306,6 +3386,7 @@ mod tests {
                     fp: "0123456789abcdef".to_string(),
                     mtime_ns: None,
                     untracked: true,
+                    staged: false,
                 },
                 WsFile {
                     path: "img.png".to_string(),
@@ -3317,6 +3398,7 @@ mod tests {
                     fp: "fedcba9876543210".to_string(),
                     mtime_ns: None,
                     untracked: false,
+                    staged: false,
                 },
             ],
             total: 2,

@@ -3352,47 +3352,226 @@ details.ws-file > summary:hover {
     margin-inline-start: 0;
   }
 }
-/* ADE-style sidebar "On disk" panel + large diff inspector modal */
+/* ADE-style sidebar "On disk" Git Tree (VS Code / Zed style) + modal diff inspector */
 .side-workspace > .panel-body {
   padding: 0;
 }
 
 .side-workspace .ws-body {
   border-top: 0;
-  padding: 8px 10px 10px;
+  padding: 8px 8px 10px;
   gap: 8px;
   background: transparent;
 }
 
 .side-workspace .ws-toolbar {
   gap: 8px;
+  padding: 0 2px;
 }
 
-.ws-side-files {
+.ws-tree-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Git sections: Tracked vs Untracked */
+details.ws-tree-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+summary.ws-tree-group-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-block-size: 32px;
+  padding: 4px 8px;
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+summary.ws-tree-group-summary::-webkit-details-marker {
+  display: none;
+}
+
+summary.ws-tree-group-summary::before {
+  content: '\25B8';
+  font-size: 10px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+details.ws-tree-group[open] > summary.ws-tree-group-summary::before {
+  content: '\25BE';
+}
+
+summary.ws-tree-group-summary:hover {
+  color: var(--ink-primary);
+}
+
+summary.ws-tree-group-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ws-tree-group-title {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.ws-tree-group-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.ws-tree-group-body {
+  padding: 4px 4px 6px;
+}
+
+/* Nested folder tree */
+.ws-tree-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 1px;
 }
 
-.ws-side-item {
+.ws-tree-dir-item,
+.ws-tree-leaf {
   margin: 0;
   padding: 0;
 }
 
+details.ws-tree-dir {
+  margin: 0;
+}
+
+summary.ws-tree-dir-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-block-size: 28px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.25;
+  user-select: none;
+}
+
+summary.ws-tree-dir-summary::-webkit-details-marker {
+  display: none;
+}
+
+summary.ws-tree-dir-summary::before {
+  content: '\25B8';
+  font-size: 10px;
+  color: var(--ink-muted);
+  width: 10px;
+  flex-shrink: 0;
+  text-align: center;
+}
+
+details.ws-tree-dir[open] > summary.ws-tree-dir-summary::before {
+  content: '\25BE';
+}
+
+summary.ws-tree-dir-summary:hover {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+}
+
+summary.ws-tree-dir-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Pure CSS folder box icon (CSP-safe, crisp in both themes & forced-colors) */
+.ws-folder-box {
+  position: relative;
+  display: inline-block;
+  inline-size: 13px;
+  block-size: 10px;
+  margin-block-start: 2px;
+  border: 1.5px solid var(--accent);
+  border-radius: 2px;
+  background: var(--accent-soft);
+  flex-shrink: 0;
+}
+
+.ws-folder-box::before {
+  content: '';
+  position: absolute;
+  inset-block-start: -3.5px;
+  inset-inline-start: -1.5px;
+  inline-size: 6px;
+  block-size: 3px;
+  border: 1.5px solid var(--accent);
+  border-bottom: 0;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent-soft);
+}
+
+.ws-tree-dir-name {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.ws-tree-dir-count {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  font-size: 10.5px;
+  padding: 0 3px;
+}
+
+.ws-tree-children {
+  margin-inline-start: 10px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--border);
+}
+
+/* Leaf file rows: always 1 crisp line with filename only */
 .ws-side-row {
   width: 100%;
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 8px;
-  min-block-size: 38px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
+  gap: 7px;
+  min-block-size: 30px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
   color: var(--ink-primary);
   font-family: var(--font-mono);
   font-size: 12px;
@@ -3403,7 +3582,7 @@ details.ws-file > summary:hover {
 
 .ws-side-row:hover {
   background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  border-color: var(--border);
 }
 
 .ws-side-row:focus-visible {
@@ -3415,12 +3594,12 @@ details.ws-file > summary:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-inline-size: 20px;
-  block-size: 20px;
-  padding: 0 4px;
+  min-inline-size: 18px;
+  block-size: 18px;
+  padding: 0 3px;
   border-radius: 4px;
   border: 1px solid var(--border);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
   flex-shrink: 0;
 }
@@ -3431,18 +3610,7 @@ details.ws-file > summary:hover {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--ink-primary);
   font-weight: 500;
-}
-
-.ws-side-dir {
-  flex: 0 1 36%;
-  min-inline-size: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--ink-muted);
-  font-size: 11px;
 }
 
 .ws-side-counts {
@@ -3450,6 +3618,44 @@ details.ws-file > summary:hover {
   white-space: nowrap;
   color: var(--ink-muted);
   font-size: 11px;
+}
+
+/* Git semantic states:
+ * - Added / Staged: green (--emerald)
+ * - Tracked unstaged (modified / deleted / type): red (--crimson)
+ * - Untracked: neutral / white (--ink-primary)
+ */
+.ws-side-st.ws-git--added,
+.ws-status.ws-git--added {
+  color: var(--emerald);
+  border-color: color-mix(in oklab, var(--emerald) 50%, var(--border));
+  background: var(--emerald-soft);
+}
+
+.ws-side-row.ws-git--added .ws-side-name {
+  color: var(--emerald);
+}
+
+.ws-side-st.ws-git--unstaged,
+.ws-status.ws-git--unstaged {
+  color: var(--crimson);
+  border-color: color-mix(in oklab, var(--crimson) 50%, var(--border));
+  background: var(--crimson-soft);
+}
+
+.ws-side-row.ws-git--unstaged .ws-side-name {
+  color: var(--crimson);
+}
+
+.ws-side-st.ws-git--untracked,
+.ws-status.ws-git--untracked {
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.ws-side-row.ws-git--untracked .ws-side-name {
+  color: var(--ink-primary);
 }
 
 /* Inline diff header bar with "Inspect" shortcut */
@@ -3491,7 +3697,9 @@ details.ws-file > summary:hover {
 }
 
 @media (pointer: coarse), (max-width: 48rem) {
-  .ws-side-row {
+  .ws-side-row,
+  summary.ws-tree-dir-summary,
+  summary.ws-tree-group-summary {
     min-block-size: 44px;
   }
 }
@@ -3581,12 +3789,16 @@ dialog.ws-diff-dialog[open] {
 }
 
 @media (forced-colors: active) {
+  details.ws-tree-group,
   .ws-side-row,
   .ws-side-st,
+  .ws-folder-box,
   dialog.ws-diff-dialog {
     border: 1px solid CanvasText !important;
   }
-  .ws-side-row:focus-visible {
+  .ws-side-row:focus-visible,
+  summary.ws-tree-dir-summary:focus-visible,
+  summary.ws-tree-group-summary:focus-visible {
     outline: 2px solid Highlight !important;
   }
 }

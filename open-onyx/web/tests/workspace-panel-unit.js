@@ -126,6 +126,33 @@
     const dupDisp = P.splitDisplayName('open-onyx/tests/common_web/mod.rs', ['open-onyx/tests/common_web/mod.rs', 'open-onyx/tests/common_browser/mod.rs']);
     assert(dupDisp.name === 'mod.rs' && dupDisp.dir.includes('common_web'), 'splitDisplayName duplicate basename includes parent dir');
 
+    // 5b. gitVisualState (green staged/added, red tracked unstaged, white/neutral untracked)
+    const stAdded = P.gitVisualState({ path: 'a.rs', status: 'added', untracked: false, staged: true });
+    assert(stAdded.bucket === 'tracked' && stAdded.cls === 'ws-git--added' && stAdded.letter === 'A', 'staged added is green tracked');
+    const stStagedMod = P.gitVisualState({ path: 'b.rs', status: 'modified', untracked: false, staged: true });
+    assert(stStagedMod.bucket === 'tracked' && stStagedMod.cls === 'ws-git--added', 'staged modified is green tracked');
+    const stUnstaged = P.gitVisualState({ path: 'c.rs', status: 'modified', untracked: false, staged: false });
+    assert(stUnstaged.bucket === 'tracked' && stUnstaged.cls === 'ws-git--unstaged' && stUnstaged.letter === 'M', 'unstaged modified is red tracked');
+    const stUntracked = P.gitVisualState({ path: 'd.rs', status: 'added', untracked: true, staged: false });
+    assert(stUntracked.bucket === 'untracked' && stUntracked.cls === 'ws-git--untracked' && stUntracked.letter === 'U', 'untracked is neutral white');
+
+    // 5c. buildFileTree + flattenTreeFiles (VS Code / Zed style with compact folders)
+    const tree = P.buildFileTree([
+      { path: 'open-onyx/src/main.rs' },
+      { path: 'open-onyx/src/ui.rs' },
+      { path: 'open-onyx/web/app.js' },
+      { path: 'onyx-core/src/main.rs' },
+      { path: 'README.md' },
+    ]);
+    assert(tree.count === 5, 'tree root count is 5');
+    assert(tree.dirs.length === 2, 'tree has 2 top-level dirs (onyx-core/src and open-onyx)');
+    assert(tree.dirs[0].label === 'onyx-core/src' && tree.dirs[0].files[0].name === 'main.rs', 'single-child dir compacted to onyx-core/src');
+    assert(tree.dirs[1].label === 'open-onyx' && tree.dirs[1].dirs.length === 2, 'branching dir open-onyx keeps src and web children');
+    assert(tree.dirs[1].dirs[0].label === 'src' && tree.dirs[1].dirs[0].files.length === 2, 'open-onyx/src holds main.rs and ui.rs');
+    assert(tree.files.length === 1 && tree.files[0].name === 'README.md', 'root file README.md sits at root');
+    const flat = P.flattenTreeFiles(tree).map((f) => f.path);
+    assert(flat.length === 5 && flat[0] === 'onyx-core/src/main.rs' && flat[4] === 'README.md', 'flattenTreeFiles follows visual DFS order');
+
     // 6. rowSig
     const s1 = P.rowSig({ path: 'a.rs', status: 'modified', kind: 'text', fp: '1', added: 2, removed: 1 });
     const s2 = P.rowSig({ path: 'a.rs', status: 'modified', kind: 'text', fp: '2', added: 2, removed: 1 });
