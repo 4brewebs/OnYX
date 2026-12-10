@@ -178,6 +178,15 @@
     goalDialog: document.getElementById('goal-dialog'),
     goalDialogClose: document.getElementById('goal-dialog-close'),
     goalDialogText: document.getElementById('goal-dialog-text'),
+    wsDiffDialog: document.getElementById('ws-diff-dialog'),
+    wsDiffDialogStatus: document.getElementById('ws-diff-dialog-status'),
+    wsDiffDialogTitle: document.getElementById('ws-diff-dialog-title'),
+    wsDiffDialogCounts: document.getElementById('ws-diff-dialog-counts'),
+    wsDiffDialogSub: document.getElementById('ws-diff-dialog-sub'),
+    wsDiffDialogBody: document.getElementById('ws-diff-dialog-body'),
+    wsDiffDialogPrev: document.getElementById('ws-diff-dialog-prev'),
+    wsDiffDialogNext: document.getElementById('ws-diff-dialog-next'),
+    wsDiffDialogClose: document.getElementById('ws-diff-dialog-close'),
   };
 
   let state = null;
@@ -220,6 +229,17 @@
             isHostVisible: () =>
               dom.workspaceShell.dataset.sidebar === 'open' ||
               Boolean(dom.panelsDrawer && dom.panelsDrawer.open),
+          },
+          diffDialog: {
+            dialogEl: dom.wsDiffDialog,
+            statusEl: dom.wsDiffDialogStatus,
+            titleEl: dom.wsDiffDialogTitle,
+            countsEl: dom.wsDiffDialogCounts,
+            subEl: dom.wsDiffDialogSub,
+            bodyEl: dom.wsDiffDialogBody,
+            prevBtn: dom.wsDiffDialogPrev,
+            nextBtn: dom.wsDiffDialogNext,
+            closeBtn: dom.wsDiffDialogClose,
           },
         })
       : null;

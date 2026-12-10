@@ -476,39 +476,74 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
     assert_eq!(closed_after["hasDiff"], serde_json::json!(false));
     assert_eq!(closed_after["csp"], serde_json::json!([]));
 
-    // Abrir sidebar desktop y panel lateral `#panel-workspace` -> carga perezosa + destrucción al cerrar.
+    // Abrir sidebar desktop y panel lateral `#panel-workspace` -> filas en 1 línea + modal inspector `#ws-diff-dialog`.
     let side_check = cdp
         .eval(
             r#"(async () => {
                 const panelsBtn = document.getElementById('panels-btn');
                 const panel = document.getElementById('panel-workspace');
                 const badge = document.getElementById('workspace-badge');
+                const dlg = document.getElementById('ws-diff-dialog');
                 const badgeBefore = badge ? badge.textContent : '';
                 panelsBtn.click();
                 panel.querySelector('summary').click();
                 const deadline = Date.now() + 8000;
-                let row = null;
+                let rowBtn = null;
                 while (Date.now() < deadline) {
-                    row = panel.querySelector('details.ws-file[data-path="notes.txt"]');
-                    if (row) break;
+                    rowBtn = panel.querySelector('button.ws-side-row[data-path="notes.txt"]');
+                    if (rowBtn) break;
                     await new Promise((r) => setTimeout(r, 40));
                 }
-                const hasRowOpen = Boolean(row);
+                if (!rowBtn) return { stage: 'no_side_row', badgeBefore };
+                const rowRect = rowBtn.getBoundingClientRect();
+                rowBtn.click();
+                while (Date.now() < deadline) {
+                    if (dlg.open && dlg.querySelector('.ws-diff')) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                const dlgOpen = dlg.open;
+                const dlgHasDiff = Boolean(dlg.querySelector('.ws-diff'));
+                const dlgBanner = (dlg.querySelector('.ws-redacted-banner') || {}).textContent || '';
+                const dlgRedactedAria = (dlg.querySelector('.ws-redacted') || { getAttribute: () => '' }).getAttribute('aria-label');
+                const dlgTitle = (document.getElementById('ws-diff-dialog-title') || {}).textContent || '';
+                const dlgRawSecret = (dlg.textContent || '').includes('sk-abcdefghijklmnopqrstuvwxyz1234567890');
+                const dlgClosed = new Promise((resolve) =>
+                    dlg.addEventListener('close', () => resolve(), { once: true })
+                );
+                document.getElementById('ws-diff-dialog-close').click();
+                await dlgClosed;
+                const dlgOpenAfterClose = dlg.open;
+                const dlgBodyEmptyAfterClose = (document.getElementById('ws-diff-dialog-body') || {}).childNodes.length === 0;
+
                 const toggled = new Promise((resolve) =>
                     panel.addEventListener('toggle', () => resolve(), { once: true })
                 );
                 panel.querySelector('summary').click();
                 await toggled;
                 return {
+                    stage: 'done',
                     badgeBefore,
-                    hasRowOpen,
+                    rowHeight: rowRect.height,
+                    dlgOpen,
+                    dlgHasDiff,
+                    dlgBanner,
+                    dlgRedactedAria,
+                    dlgTitle,
+                    dlgRawSecret,
+                    dlgOpenAfterClose,
+                    dlgBodyEmptyAfterClose,
                     openAfterClose: panel.open,
                     hasBodyAfterClose: Boolean(panel.querySelector('.ws-body')),
                     csp: window.__onyxCspViolations || []
                 };
             })()"#,
         )
-        .expect("check ADE sidebar workspace panel");
+        .expect("check ADE sidebar workspace panel + modal inspector");
+    assert_eq!(
+        side_check["stage"],
+        serde_json::json!("done"),
+        "{side_check}"
+    );
     assert!(
         side_check["badgeBefore"]
             .as_str()
@@ -516,10 +551,34 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
             .contains("1 file"),
         "sidebar badge must reflect dirty file count: {side_check}"
     );
+    assert!(
+        side_check["rowHeight"].as_f64().unwrap_or(999.0) <= 52.0,
+        "sidebar row must stay compact on a single line: {side_check}"
+    );
     assert_eq!(
-        side_check["hasRowOpen"],
+        side_check["dlgOpen"],
         serde_json::json!(true),
         "{side_check}"
+    );
+    assert_eq!(
+        side_check["dlgHasDiff"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert!(
+        side_check["dlgBanner"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Secrets redacted in this view"),
+        "modal inspector missing redaction banner: {side_check}"
+    );
+    assert_eq!(side_check["dlgRedactedAria"], serde_json::json!("redacted"));
+    assert_eq!(side_check["dlgTitle"], serde_json::json!("notes.txt"));
+    assert_eq!(side_check["dlgRawSecret"], serde_json::json!(false));
+    assert_eq!(side_check["dlgOpenAfterClose"], serde_json::json!(false));
+    assert_eq!(
+        side_check["dlgBodyEmptyAfterClose"],
+        serde_json::json!(true)
     );
     assert_eq!(side_check["openAfterClose"], serde_json::json!(false));
     assert_eq!(side_check["hasBodyAfterClose"], serde_json::json!(false));

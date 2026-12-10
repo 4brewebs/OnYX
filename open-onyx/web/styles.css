@@ -3352,7 +3352,7 @@ details.ws-file > summary:hover {
     margin-inline-start: 0;
   }
 }
-/* ADE-style sidebar "On disk" panel integration */
+/* ADE-style sidebar "On disk" panel + large diff inspector modal */
 .side-workspace > .panel-body {
   padding: 0;
 }
@@ -3360,13 +3360,233 @@ details.ws-file > summary:hover {
 .side-workspace .ws-body {
   border-top: 0;
   padding: 8px 10px 10px;
+  gap: 8px;
   background: transparent;
-}
-
-.side-workspace .ws-path {
-  flex: 1 1 96px;
 }
 
 .side-workspace .ws-toolbar {
   gap: 8px;
+}
+
+.ws-side-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ws-side-item {
+  margin: 0;
+  padding: 0;
+}
+
+.ws-side-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-block-size: 38px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.25;
+  text-align: start;
+  cursor: pointer;
+}
+
+.ws-side-row:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.ws-side-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ws-side-st {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 20px;
+  block-size: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.ws-side-name {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
+.ws-side-dir {
+  flex: 0 1 36%;
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.ws-side-counts {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+/* Inline diff header bar with "Inspect" shortcut */
+.ws-diff-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.ws-diff-fullpath {
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-expand-btn {
+  flex-shrink: 0;
+  min-block-size: 32px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+/* On desktop inline file rows stay crisp on a single line with ellipsis */
+@media (min-width: 48rem) {
+  details.ws-file > summary {
+    flex-wrap: nowrap;
+  }
+  details.ws-file > summary .ws-path {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+@media (pointer: coarse), (max-width: 48rem) {
+  .ws-side-row {
+    min-block-size: 44px;
+  }
+}
+
+/* Large modal diff inspector (ADE-style) */
+dialog.ws-diff-dialog {
+  max-inline-size: min(62rem, calc(100dvw - 1.5rem));
+  max-block-size: 88dvh;
+  inline-size: 100%;
+  overflow: hidden;
+}
+
+dialog.ws-diff-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.ws-diff-dialog-shell {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  max-block-size: 88dvh;
+  padding: 1rem 1.2rem 1.15rem;
+  gap: 10px;
+}
+
+.ws-diff-dialog-head {
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ws-diff-dialog-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  flex: 1 1 220px;
+}
+
+.ws-diff-dialog-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+
+.ws-diff-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ws-diff-dialog-actions .chip-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.ws-diff-dialog-sub {
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.ws-diff-dialog-body {
+  flex: 1 1 auto;
+  min-block-size: 120px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ws-diff-dialog-body .ws-diff {
+  flex: 1 1 auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+@media (forced-colors: active) {
+  .ws-side-row,
+  .ws-side-st,
+  dialog.ws-diff-dialog {
+    border: 1px solid CanvasText !important;
+  }
+  .ws-side-row:focus-visible {
+    outline: 2px solid Highlight !important;
+  }
 }

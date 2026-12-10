@@ -106,6 +106,10 @@
     assert(P.sideBadgeText({ available: false, reason: 'not_git' }) === 'Unavailable', 'sideBadgeText unavailable');
     assert(P.sideBadgeText({ available: true, summary: { files: 0, added: 0, removed: 0, hidden: 0 } }) === 'Clean', 'sideBadgeText clean');
     assert(P.sideBadgeText({ available: true, summary: { files: 1, added: 4, removed: 2, hidden: 0 } }).includes('1 file (+4'), 'sideBadgeText dirty');
+    const uniqueDisp = P.splitDisplayName('open-onyx/web/app.js', ['open-onyx/web/app.js', 'open-onyx/src/web.rs']);
+    assert(uniqueDisp.name === 'app.js' && uniqueDisp.dir === '', 'splitDisplayName unique basename has empty dir');
+    const dupDisp = P.splitDisplayName('open-onyx/tests/common_web/mod.rs', ['open-onyx/tests/common_web/mod.rs', 'open-onyx/tests/common_browser/mod.rs']);
+    assert(dupDisp.name === 'mod.rs' && dupDisp.dir.includes('common_web'), 'splitDisplayName duplicate basename includes parent dir');
 
     // 6. rowSig
     const s1 = P.rowSig({ path: 'a.rs', status: 'modified', kind: 'text', fp: '1', added: 2, removed: 1 });

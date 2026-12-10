@@ -202,6 +202,36 @@
     return `${files} ${noun} (+${added} \u2212${removed})`;
   }
 
+  function splitDisplayName(filePath, allPaths) {
+    const raw = String(filePath || '');
+    const norm = raw.replace(/\\/g, '/');
+    const slash = norm.lastIndexOf('/');
+    const name = slash >= 0 ? norm.slice(slash + 1) : norm;
+    const dirFull = slash >= 0 ? norm.slice(0, slash) : '';
+    let duplicate = false;
+    if (Array.isArray(allPaths) && dirFull) {
+      let count = 0;
+      for (let i = 0; i < allPaths.length; i++) {
+        const p = String(allPaths[i] || '').replace(/\\/g, '/');
+        const idx = p.lastIndexOf('/');
+        const base = idx >= 0 ? p.slice(idx + 1) : p;
+        if (base === name) {
+          count += 1;
+          if (count > 1) {
+            duplicate = true;
+            break;
+          }
+        }
+      }
+    }
+    let dir = '';
+    if (duplicate && dirFull) {
+      const segs = dirFull.split('/').filter(Boolean);
+      dir = segs.length > 2 ? `\u2026/${segs.slice(-2).join('/')}` : dirFull;
+    }
+    return { name: safeLabel(name), dir: safeLabel(dir) };
+  }
+
   function rowSig(file) {
     if (!file || typeof file !== 'object') return '';
     return [
@@ -295,13 +325,13 @@
   function statusVisual(status) {
     switch (String(status || '').toLowerCase()) {
       case 'added':
-        return { label: 'ADDED', glyph: '+', cls: 'ws-status--added' };
+        return { label: 'ADDED', short: 'A', glyph: '+', cls: 'ws-status--added' };
       case 'deleted':
-        return { label: 'DELETED', glyph: '\u2212', cls: 'ws-status--deleted' };
+        return { label: 'DELETED', short: 'D', glyph: '\u2212', cls: 'ws-status--deleted' };
       case 'type_changed':
-        return { label: 'TYPE', glyph: '\u21c4', cls: 'ws-status--type' };
+        return { label: 'TYPE', short: 'T', glyph: '\u21c4', cls: 'ws-status--type' };
       default:
-        return { label: 'MODIFIED', glyph: '~', cls: 'ws-status--modified' };
+        return { label: 'MODIFIED', short: 'M', glyph: '~', cls: 'ws-status--modified' };
     }
   }
 
@@ -460,6 +490,7 @@
     const announce = opts.announce;
     const onAuthExpired = opts.onAuthExpired;
     const sidePanelOpt = opts.sidePanel || null;
+    const diffDialogOpt = opts.diffDialog || null;
 
     const announcer = lastRunAnnouncer(announce);
     const diffCache = lruCache(LRU_CAPACITY);
@@ -476,6 +507,189 @@
     let currentBlock = null;
     let refreshCoalesceTimer = null;
     let scrubCoalesceTimer = null;
+
+    const inspector =
+      diffDialogOpt && diffDialogOpt.dialogEl && diffDialogOpt.bodyEl
+        ? {
+            dialogEl: diffDialogOpt.dialogEl,
+            statusEl: diffDialogOpt.statusEl || null,
+            titleEl: diffDialogOpt.titleEl || null,
+            countsEl: diffDialogOpt.countsEl || null,
+            subEl: diffDialogOpt.subEl || null,
+            bodyEl: diffDialogOpt.bodyEl,
+            prevBtn: diffDialogOpt.prevBtn || null,
+            nextBtn: diffDialogOpt.nextBtn || null,
+            closeBtn: diffDialogOpt.closeBtn || null,
+            gen: new Generation(),
+            activeBlock: null,
+            activePath: null,
+            returnFocusEl: null,
+          }
+        : null;
+
+    function closeDiffInspector() {
+      if (!inspector) return;
+      inspector.gen.abort();
+      inspector.bodyEl.replaceChildren();
+      inspector.activePath = null;
+      inspector.activeBlock = null;
+      if (inspector.dialogEl.open) {
+        inspector.dialogEl.close();
+      }
+    }
+
+    async function loadInspectorFile(blk, file, isRetry) {
+      if (!inspector || !blk || !file) return;
+      const status = blk.lastStatus;
+      if (!status || !status.available) return;
+
+      const vis = statusVisual(file.status);
+      const { name } = splitDisplayName(file.path, null);
+      if (inspector.statusEl) {
+        inspector.statusEl.className = `ws-status ${vis.cls}`;
+        inspector.statusEl.textContent = vis.label;
+      }
+      if (inspector.titleEl) {
+        inspector.titleEl.textContent = name || safeLabel(file.path);
+      }
+      if (inspector.countsEl) {
+        inspector.countsEl.textContent = formatFileCounts(file);
+      }
+      if (inspector.subEl) {
+        const baseLabel = status.base === 'empty-tree' ? 'empty-tree' : 'git HEAD';
+        const viewLabel =
+          status.view && status.view.kind === 'tick'
+            ? `tick ${status.view.resolved_tick}`
+            : 'live';
+        inspector.subEl.textContent = `${safeLabel(file.path)} \u00b7 vs ${baseLabel} (${viewLabel})`;
+      }
+
+      const files = Array.isArray(status.files) ? status.files : [];
+      const idx = files.findIndex((f) => f.path === file.path);
+      if (inspector.prevBtn) {
+        inspector.prevBtn.disabled = idx <= 0;
+      }
+      if (inspector.nextBtn) {
+        inspector.nextBtn.disabled = idx < 0 || idx >= files.length - 1;
+      }
+
+      inspector.activeBlock = blk;
+      inspector.activePath = file.path;
+
+      if (file.kind !== 'text') {
+        inspector.bodyEl.replaceChildren(
+          buildDiffFragment({ kind: file.kind, diff: null, redacted: false }, file.path)
+        );
+        return;
+      }
+
+      const rev = status.rev;
+      const boot = status.boot || currentBoot;
+      const cacheKey = `${boot}:${rev}:${file.path}`;
+      const cached = diffCache.get(cacheKey);
+      if (cached) {
+        inspector.bodyEl.replaceChildren(buildDiffFragment(cached, file.path));
+        return;
+      }
+
+      const loading = document.createElement('p');
+      loading.className = 'ws-note';
+      loading.textContent = 'Loading diff\u2026';
+      inspector.bodyEl.replaceChildren(loading);
+
+      const { gen, signal } = inspector.gen.next(DIFF_FETCH_TIMEOUT_MS);
+      const url = `/api/v1/workspace/diff?path=${encodeURIComponent(file.path)}&rev=${encodeURIComponent(String(rev))}`;
+
+      try {
+        const res = await fetchJson(url, signal);
+        if (!inspector.gen.isCurrent(gen) || !inspector.dialogEl.open) return;
+
+        if (res.status === 409 && !isRetry) {
+          await loadBlockStatus(blk, false);
+          if (
+            inspector.dialogEl.open &&
+            blk.lastStatus &&
+            blk.lastStatus.available &&
+            blk.lastStatus.rev !== rev
+          ) {
+            const refreshed = (blk.lastStatus.files || []).find((f) => f.path === file.path);
+            if (refreshed) {
+              await loadInspectorFile(blk, refreshed, true);
+              return;
+            }
+          }
+          const gone = document.createElement('p');
+          gone.className = 'ws-note';
+          gone.textContent = reasonText('not_changed');
+          inspector.bodyEl.replaceChildren(gone);
+          return;
+        }
+        if (res.ok && res.json) {
+          diffCache.set(cacheKey, res.json);
+          inspector.bodyEl.replaceChildren(buildDiffFragment(res.json, file.path));
+        } else {
+          const p = document.createElement('p');
+          p.className = 'ws-note';
+          p.textContent = reasonText((res.json && res.json.error) || `HTTP ${res.status}`);
+          inspector.bodyEl.replaceChildren(p);
+        }
+      } catch (err) {
+        if (!inspector.gen.isCurrent(gen) || !inspector.dialogEl.open) return;
+        const p = document.createElement('p');
+        p.className = 'ws-note';
+        p.textContent =
+          err && err.name === 'AbortError'
+            ? reasonText('timeout')
+            : reasonText((err && err.message) || 'git_error');
+        inspector.bodyEl.replaceChildren(p);
+      }
+    }
+
+    function openDiffInspector(blk, file, triggerEl) {
+      if (!inspector || !blk || !file) return;
+      inspector.returnFocusEl = triggerEl || document.activeElement || null;
+      if (!inspector.dialogEl.open) {
+        inspector.dialogEl.showModal();
+      }
+      loadInspectorFile(blk, file, false);
+    }
+
+    if (inspector) {
+      if (inspector.closeBtn) {
+        inspector.closeBtn.addEventListener('click', () => {
+          closeDiffInspector();
+        });
+      }
+      if (inspector.prevBtn) {
+        inspector.prevBtn.addEventListener('click', () => {
+          const blk = inspector.activeBlock;
+          const files = (blk && blk.lastStatus && blk.lastStatus.files) || [];
+          const idx = files.findIndex((f) => f.path === inspector.activePath);
+          if (idx > 0) loadInspectorFile(blk, files[idx - 1], false);
+        });
+      }
+      if (inspector.nextBtn) {
+        inspector.nextBtn.addEventListener('click', () => {
+          const blk = inspector.activeBlock;
+          const files = (blk && blk.lastStatus && blk.lastStatus.files) || [];
+          const idx = files.findIndex((f) => f.path === inspector.activePath);
+          if (idx >= 0 && idx + 1 < files.length) loadInspectorFile(blk, files[idx + 1], false);
+        });
+      }
+      inspector.dialogEl.addEventListener('close', () => {
+        inspector.gen.abort();
+        inspector.bodyEl.replaceChildren();
+        inspector.activePath = null;
+        inspector.activeBlock = null;
+        const ret = inspector.returnFocusEl;
+        inspector.returnFocusEl = null;
+        if (ret && ret.isConnected && typeof ret.focus === 'function') {
+          try {
+            ret.focus();
+          } catch (_) {}
+        }
+      });
+    }
 
     const sideBlock =
       sidePanelOpt && sidePanelOpt.detailsEl && sidePanelOpt.bodyHostEl
@@ -579,6 +793,7 @@
       if (sideBlock) {
         destroyBlockBody(sideBlock);
       }
+      closeDiffInspector();
     }
 
     function destroyBlockBody(blk) {
@@ -721,7 +936,7 @@
       note.className = 'ws-note hidden';
 
       const filesList = document.createElement('ul');
-      filesList.className = 'ws-files';
+      filesList.className = blk.isSide ? 'ws-side-files' : 'ws-files';
 
       body.append(toolbar, note, filesList);
       if (blk.bodyParent) {
@@ -759,6 +974,7 @@
 
       const pathSpan = document.createElement('span');
       pathSpan.className = 'ws-path';
+      pathSpan.title = safeLabel(file.path);
       pathSpan.textContent = safeLabel(file.path);
 
       const countsSpan = document.createElement('span');
@@ -793,6 +1009,100 @@
       });
 
       return row;
+    }
+
+    function buildSideFileRow(blk, file, allPaths) {
+      const li = document.createElement('li');
+      li.className = 'ws-side-item';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ws-side-row';
+      btn.setAttribute('data-path', file.path);
+      btn.title = safeLabel(file.path);
+
+      const vis = statusVisual(file.status);
+      const disp = splitDisplayName(file.path, allPaths);
+      const countsText = formatFileCounts(file);
+      btn.setAttribute(
+        'aria-label',
+        `${vis.label.toLowerCase()} ${safeLabel(file.path)} (${countsText})`
+      );
+
+      const st = document.createElement('span');
+      st.className = `ws-side-st ${vis.cls}`;
+      st.setAttribute('aria-hidden', 'true');
+      st.textContent = vis.short;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'ws-side-name';
+      nameEl.textContent = disp.name;
+
+      btn.append(st, nameEl);
+
+      let dirEl = null;
+      if (disp.dir) {
+        dirEl = document.createElement('span');
+        dirEl.className = 'ws-side-dir';
+        dirEl.textContent = disp.dir;
+        btn.appendChild(dirEl);
+      }
+
+      const countsEl = document.createElement('span');
+      countsEl.className = 'ws-side-counts';
+      countsEl.textContent = countsText;
+      btn.appendChild(countsEl);
+
+      li.appendChild(btn);
+
+      const row = {
+        path: file.path,
+        sig: rowSig(file),
+        file,
+        li,
+        el: btn,
+        summaryEl: btn,
+        stEl: st,
+        nameEl,
+        dirEl,
+        countsEl,
+        diffWrapEl: null,
+        diffGen: new Generation(),
+      };
+
+      btn.addEventListener('click', () => {
+        openDiffInspector(blk, row.file, btn);
+      });
+
+      return row;
+    }
+
+    function updateSideFileRow(row, file, allPaths) {
+      const vis = statusVisual(file.status);
+      const disp = splitDisplayName(file.path, allPaths);
+      const countsText = formatFileCounts(file);
+      row.file = file;
+      row.el.title = safeLabel(file.path);
+      row.el.setAttribute(
+        'aria-label',
+        `${vis.label.toLowerCase()} ${safeLabel(file.path)} (${countsText})`
+      );
+      row.stEl.className = `ws-side-st ${vis.cls}`;
+      row.stEl.textContent = vis.short;
+      row.nameEl.textContent = disp.name;
+      if (disp.dir) {
+        if (!row.dirEl) {
+          const d = document.createElement('span');
+          d.className = 'ws-side-dir';
+          row.el.insertBefore(d, row.countsEl);
+          row.dirEl = d;
+        }
+        row.dirEl.textContent = disp.dir;
+      } else if (row.dirEl) {
+        row.dirEl.remove();
+        row.dirEl = null;
+      }
+      row.countsEl.textContent = countsText;
     }
 
     function renderStatusIntoBlock(blk, statusJson) {
@@ -840,11 +1150,14 @@
       const focusedInsideList = Boolean(active && blk.filesListEl.contains(active));
       let focusedPath = null;
       if (focusedInsideList) {
-        const parentFile = active.closest ? active.closest('details.ws-file') : null;
+        const parentFile = active.closest
+          ? active.closest('details.ws-file, button.ws-side-row')
+          : null;
         if (parentFile) focusedPath = parentFile.getAttribute('data-path');
       }
 
-      const nextPaths = new Set(files.map((f) => f.path));
+      const allPaths = files.map((f) => f.path);
+      const nextPaths = new Set(allPaths);
       let fallbackFocusIndex = -1;
       let idxCounter = 0;
       for (const [oldPath, oldRow] of Array.from(blk.rows.entries())) {
@@ -864,7 +1177,20 @@
         let row = blk.rows.get(f.path);
         const refNode = prevLi ? prevLi.nextSibling : blk.filesListEl.firstChild;
 
-        if (row && row.sig === sig) {
+        if (blk.isSide) {
+          if (row && row.sig === sig) {
+            updateSideFileRow(row, f, allPaths);
+            movePreservingFocus(blk.filesListEl, row.li, refNode);
+          } else if (row) {
+            row.sig = sig;
+            updateSideFileRow(row, f, allPaths);
+            movePreservingFocus(blk.filesListEl, row.li, refNode);
+          } else {
+            row = buildSideFileRow(blk, f, allPaths);
+            blk.rows.set(f.path, row);
+            blk.filesListEl.insertBefore(row.li, refNode);
+          }
+        } else if (row && row.sig === sig) {
           // Exact same rowSig: keep DOM node untouched (just ensure order).
           movePreservingFocus(blk.filesListEl, row.li, refNode);
         } else if (row) {
@@ -894,7 +1220,9 @@
       }
 
       if (focusedInsideList && active && !active.isConnected) {
-        const remaining = Array.from(blk.filesListEl.querySelectorAll('details.ws-file > summary'));
+        const remaining = Array.from(
+          blk.filesListEl.querySelectorAll('details.ws-file > summary, button.ws-side-row')
+        );
         const target =
           remaining[Math.min(Math.max(fallbackFocusIndex, 0), remaining.length - 1)] ||
           blk.summaryEl;
@@ -902,6 +1230,14 @@
           try {
             target.focus({ preventScroll: true });
           } catch (_) {}
+        }
+      }
+
+      // If the modal diff inspector is open for this block, keep it fresh if the file updated.
+      if (inspector && inspector.dialogEl.open && inspector.activeBlock === blk && inspector.activePath) {
+        const updatedFile = files.find((f) => f.path === inspector.activePath);
+        if (updatedFile) {
+          loadInspectorFile(blk, updatedFile, false);
         }
       }
     }
@@ -962,7 +1298,7 @@
       const cached = diffCache.get(cacheKey);
       if (cached) {
         const wrap = ensureDiffWrap(row);
-        wrap.replaceChildren(buildDiffFragment(cached, row.path));
+        wrap.replaceChildren(buildInlineDiffHeader(blk, row), buildDiffFragment(cached, row.path));
         return;
       }
 
@@ -996,7 +1332,10 @@
         }
         if (res.ok && res.json) {
           diffCache.set(cacheKey, res.json);
-          wrap.replaceChildren(buildDiffFragment(res.json, row.path));
+          wrap.replaceChildren(
+            buildInlineDiffHeader(blk, row),
+            buildDiffFragment(res.json, row.path)
+          );
         } else {
           const p = document.createElement('p');
           p.className = 'ws-note';
@@ -1013,6 +1352,26 @@
             : reasonText((err && err.message) || 'git_error');
         wrap.replaceChildren(p);
       }
+    }
+
+    function buildInlineDiffHeader(blk, row) {
+      const frag = document.createDocumentFragment();
+      if (!inspector) return frag;
+      const bar = document.createElement('div');
+      bar.className = 'ws-diff-actions';
+      const fullPath = document.createElement('span');
+      fullPath.className = 'ws-diff-fullpath';
+      fullPath.textContent = safeLabel(row.path);
+      const expandBtn = document.createElement('button');
+      expandBtn.type = 'button';
+      expandBtn.className = 'chip-btn ws-expand-btn';
+      expandBtn.textContent = 'Inspect';
+      expandBtn.addEventListener('click', () => {
+        openDiffInspector(blk, row.file, expandBtn);
+      });
+      bar.append(fullPath, expandBtn);
+      frag.appendChild(bar);
+      return frag;
     }
 
     function ensureDiffWrap(row) {
@@ -1220,6 +1579,7 @@
       reasonText,
       headline,
       sideBadgeText,
+      splitDisplayName,
       rowSig,
       Generation,
       lruCache,

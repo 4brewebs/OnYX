@@ -498,6 +498,27 @@
     </div>
   </dialog>
 
+  <!-- Native modal dialog: ADE-style Workspace diff inspector -->
+  <dialog id="ws-diff-dialog" class="ws-diff-dialog" closedby="any" aria-labelledby="ws-diff-dialog-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
+    <div class="ws-diff-dialog-shell">
+      <div class="dialog-head-row ws-diff-dialog-head">
+        <div class="ws-diff-dialog-meta">
+          <span id="ws-diff-dialog-status" class="ws-status ws-status--modified">MODIFIED</span>
+          <h2 id="ws-diff-dialog-title" class="ws-diff-dialog-title">Workspace diff</h2>
+          <span id="ws-diff-dialog-counts" class="ws-counts"></span>
+        </div>
+        <div class="ws-diff-dialog-actions">
+          <button id="ws-diff-dialog-prev" type="button" class="chip-btn" aria-label="Previous changed file" title="Previous changed file">← Prev</button>
+          <button id="ws-diff-dialog-next" type="button" class="chip-btn" aria-label="Next changed file" title="Next changed file">Next →</button>
+          <button id="ws-diff-dialog-close" type="button" class="icon-btn" aria-label="Close diff inspector" autofocus>✕</button>
+        </div>
+      </div>
+      <div id="ws-diff-dialog-sub" class="ws-diff-dialog-sub"></div>
+      <div id="ws-diff-dialog-body" class="ws-diff-dialog-body"></div>
+    </div>
+  </dialog>
+
   <script src="/workspace-panel.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
