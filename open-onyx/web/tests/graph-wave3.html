@@ -13,9 +13,10 @@
       <a id="back-chat" href="/" class="gb-back" aria-label="Back to chat">← Chat</a>
       <h1 class="gb-title">Glass-Box Graph</h1>
       <div class="gb-toolbar" role="toolbar" aria-label="Graph view controls">
-        <div class="gb-view-group" role="group" aria-label="Graph view">
+        <div class="gb-view-group" role="group" aria-label="View">
           <button id="gb-view-lanes" type="button" class="gb-tool-btn" aria-pressed="true">Lanes</button>
           <button id="gb-view-list" type="button" class="gb-tool-btn" aria-pressed="false">List</button>
+          <button id="gb-view-classic" type="button" class="gb-tool-btn" aria-pressed="false">Classic</button>
         </div>
         <div class="gb-zoom-group" role="group" aria-label="Zoom level">
           <button id="gb-zoom-out" type="button" class="gb-tool-btn" aria-label="Zoom out">−</button>
@@ -33,6 +34,7 @@
     <div id="gb-sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
     <p id="gb-degraded-warn" class="gb-degraded-warn" hidden></p>
     <p id="gb-schema-warn" class="gb-degraded-warn" hidden>Unsupported server version</p>
+    <div id="gb-stream-banner" class="gb-degraded-warn gb-stream-banner" role="alert" hidden></div>
     <section id="gb-shelf" class="gb-shelf" aria-label="Concept shelf">
       <div class="gb-shelf-cats">
         <details class="gb-shelf-cat" data-cat="agents"><summary><span class="gb-shelf-cat-title">Agents</span> <span class="gb-shelf-count" data-count="agents">0</span></summary><div class="gb-shelf-chips" data-chips="agents"></div></details>
@@ -79,6 +81,7 @@
   <script src="fixtures/fixtures.js"></script>
   <script src="graph-wave3-pre.js"></script>
   <script src="../graph-layout.js"></script>
+  <script src="../graph-classic.js"></script>
   <script src="../graph.js"></script>
   <script src="graph-wave3.js"></script>
 </body>

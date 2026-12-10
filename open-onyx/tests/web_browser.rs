@@ -921,6 +921,48 @@ fn level_h_graph_wave3_views_and_inspector() {
     assert_eq!(result["cspViolations"], serde_json::json!(0), "{result}");
 }
 
+#[test]
+fn level_h_graph_wave4_zoom_classic_switcher_sse_budget() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+    let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("tests")
+        .join("graph-wave4.html");
+    let url = file_url(&page, None).unwrap();
+    let result = run_level_h(&chrome, &url).expect("graph-wave4.html level H page must pass");
+    assert_eq!(result["ok"], serde_json::json!(true), "{result}");
+    assert_eq!(result["cspViolations"], serde_json::json!(0), "{result}");
+    let f3_dom = result["f3DomCount"].as_u64().unwrap_or(u64::MAX);
+    assert!(f3_dom <= 2500, "F3 DOM count exceeded 2500: {result}");
+    let f3_cols = result["f3ColCount"].as_u64().unwrap_or(0);
+    assert!(f3_cols > 600, "F3 column count must be > 600: {result}");
+}
+
+#[test]
+fn graph_wave4_static_spec_invariants() {
+    let web_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+    let graph_js = fs::read_to_string(web_dir.join("graph.js")).unwrap();
+    assert!(
+        !graph_js.contains("setInterval"),
+        "graph.js must not contain setInterval anywhere"
+    );
+
+    let classic_js = fs::read_to_string(web_dir.join("graph-classic.js")).unwrap();
+    for sym in ["layoutDesktop", "layoutMobile", "drawCard", "edgeGeometry"] {
+        assert!(
+            classic_js.contains(sym),
+            "graph-classic.js must define `{sym}`"
+        );
+    }
+
+    let graph_css = fs::read_to_string(web_dir.join("graph.css")).unwrap();
+    for rule in [".gb-svg", ".gb-edge", ".gb-card", ".gb-zoom-hud", "--col-w"] {
+        assert!(graph_css.contains(rule), "graph.css must contain `{rule}`");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn ui_state_storage_persists_sidebar_and_panels_on_e_and_m() {

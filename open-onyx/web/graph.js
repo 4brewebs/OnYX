@@ -1,5 +1,6 @@
-// openOnyx Glass-Box Graph — 2D DAW Lanes Grid, Run Grouping, Shared Inspector,
-// Neighbors, Linear List View & Time-Travel Scrubber.
+// openOnyx Glass-Box Graph — 2D DAW Lanes Grid, Run Grouping, Semantic Zoom,
+// View Switcher (Lanes / List / Classic), Shared Inspector, Neighbors,
+// Hardened SSE Stream, Render Window Budget & Time-Travel Scrubber.
 // 100% DOM-safe (createElement + textContent + setAttribute only).
 // Strict-CSP + Trusted Types compatible; confirmations use native <dialog>.
 
@@ -7,10 +8,15 @@
   'use strict';
 
   const L = globalThis.OnyxGraphLayout;
+  const C = globalThis.OnyxGraphClassic;
 
   // ── Shared `onyx.ui.v1` RMW storage (graphView only; add-ui-state-storage) ─
   const UI_STATE_KEY = 'onyx.ui.v1';
+  const GRAPH_PREFS_KEY = 'onyx.graph.v1';
   const VALID_GRAPH_VIEWS = new Set(['lanes', 'list', 'classic']);
+  const ZOOM_LEVELS = ['overview', 'runs', 'detail'];
+  const ZOOM_LABELS = { overview: 'Overview', runs: 'Runs', detail: 'Detail' };
+  const ZOOM_COL_REM = { overview: 3.25, runs: 7.5, detail: 12 };
   const DEFAULT_PANELS = {
     plan: false,
     workspace: false,
@@ -28,7 +34,7 @@
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || parsed.v !== 1) return 'lanes';
       if (typeof parsed.graphView === 'string' && VALID_GRAPH_VIEWS.has(parsed.graphView)) {
-        return parsed.graphView === 'classic' ? 'lanes' : parsed.graphView;
+        return parsed.graphView;
       }
       return 'lanes';
     } catch (_) {
@@ -62,7 +68,78 @@
     } catch (_) {}
   }
 
-  // ── DOM references ─────────────────────────────────────────────────────────
+  function defaultZoomForViewport() {
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      return window.matchMedia('(min-width: 60rem)').matches ? 'runs' : 'overview';
+    }
+    return 'runs';
+  }
+
+  function readZoomPref() {
+    try {
+      const raw = localStorage.getItem(GRAPH_PREFS_KEY);
+      if (!raw) return defaultZoomForViewport();
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && ZOOM_LEVELS.includes(parsed.zoom)) {
+        return parsed.zoom;
+      }
+      return defaultZoomForViewport();
+    } catch (_) {
+      return defaultZoomForViewport();
+    }
+  }
+
+  function writeZoomPref(zoom) {
+    if (!ZOOM_LEVELS.includes(zoom)) return;
+    try {
+      let base = {};
+      const raw = localStorage.getItem(GRAPH_PREFS_KEY);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') base = Object.assign({}, parsed);
+        } catch (_) {}
+      }
+      base.zoom = zoom;
+      localStorage.setItem(GRAPH_PREFS_KEY, JSON.stringify(base));
+    } catch (_) {}
+  }
+
+  // Apply shared theme token (`onyx_theme`) matching the chat PWA.
+  try {
+    const savedTheme = localStorage.getItem('onyx_theme') || 'auto';
+    if (savedTheme === 'dark' || savedTheme === 'light') {
+      document.documentElement.setAttribute('data-theme', savedTheme);
+    }
+  } catch (_) {}
+
+  // ── DOM references & dynamic view hosts ────────────────────────────────────
+  const stageEl = document.getElementById('gb-stage');
+  let gridScrollEl = document.getElementById('gb-grid-scroll');
+  let gridEl = document.getElementById('gb-grid');
+  if (!gridScrollEl) {
+    gridScrollEl = document.createElement('div');
+    gridScrollEl.id = 'gb-grid-scroll';
+    gridScrollEl.className = 'gb-grid-scroll';
+  }
+  if (!gridEl) {
+    gridEl = document.createElement('div');
+    gridEl.id = 'gb-grid';
+    gridEl.className = 'gb-grid';
+    gridEl.setAttribute('role', 'grid');
+    gridEl.setAttribute('aria-label', 'Agent timeline grid');
+    gridScrollEl.appendChild(gridEl);
+  }
+
+  let listEl = document.getElementById('gb-list');
+  if (!listEl) {
+    listEl = document.createElement('div');
+    listEl.id = 'gb-list';
+    listEl.className = 'gb-list';
+  } else {
+    listEl.hidden = false;
+  }
+
   const dom = {
     statusDot: document.getElementById('gb-status-dot'),
     statusLabel: document.getElementById('gb-status-label'),
@@ -71,18 +148,20 @@
     srStatus: document.getElementById('gb-sr-status'),
     degradedWarn: document.getElementById('gb-degraded-warn'),
     schemaWarn: document.getElementById('gb-schema-warn'),
+    streamBanner: document.getElementById('gb-stream-banner'),
     viewLanes: document.getElementById('gb-view-lanes'),
     viewList: document.getElementById('gb-view-list'),
+    viewClassic: document.getElementById('gb-view-classic'),
     zoomOut: document.getElementById('gb-zoom-out'),
     zoomLevel: document.getElementById('gb-zoom-level'),
     zoomIn: document.getElementById('gb-zoom-in'),
     shelf: document.getElementById('gb-shelf'),
     filterPill: document.getElementById('gb-filter-pill'),
     main: document.getElementById('gb-main'),
-    stage: document.getElementById('gb-stage'),
-    gridScroll: document.getElementById('gb-grid-scroll'),
-    grid: document.getElementById('gb-grid'),
-    list: document.getElementById('gb-list'),
+    stage: stageEl,
+    gridScroll: gridScrollEl,
+    grid: gridEl,
+    list: listEl,
     empty: document.getElementById('gb-empty'),
     inspector: document.getElementById('gb-inspector'),
     inspTitle: document.getElementById('gb-insp-title'),
@@ -147,8 +226,11 @@
   // ── Unidirectional state & per-zone render signatures ──────────────────────
   const state = {
     mode: 'live', // 'live' | 'historical'
-    view: readGraphViewPref(), // 'lanes' | 'list'
+    view: readGraphViewPref(), // 'lanes' | 'list' | 'classic'
+    zoom: readZoomPref(), // 'overview' | 'runs' | 'detail'
     connected: false,
+    authLocked: false,
+    streamBanner: null, // { kind: 'auth' | 'cap', text: string }
     liveTick: 0,
     viewedTick: 0,
     liveFrame: null,
@@ -352,6 +434,39 @@
     });
   }
 
+  // ── Mount/Unmount active view host (EXACTLY ONE of #gb-grid/#gb-list/#gb-svg)
+  function mountViewHost(view) {
+    if (view !== 'classic' && C && typeof C.isMounted === 'function' && C.isMounted()) {
+      C.unmount();
+    }
+    if (view !== 'lanes' && dom.gridScroll.parentNode) {
+      dom.gridScroll.parentNode.removeChild(dom.gridScroll);
+    }
+    if (view !== 'list' && dom.list.parentNode) {
+      dom.list.parentNode.removeChild(dom.list);
+    }
+
+    if (view === 'lanes') {
+      if (!dom.gridScroll.parentNode) {
+        dom.stage.insertBefore(dom.gridScroll, dom.empty);
+      }
+      dom.gridScroll.hidden = false;
+    } else if (view === 'list') {
+      if (!dom.list.parentNode) {
+        dom.stage.insertBefore(dom.list, dom.empty);
+      }
+      dom.list.hidden = false;
+    } else if (view === 'classic') {
+      if (C && typeof C.mount === 'function' && (!C.isMounted || !C.isMounted())) {
+        C.mount(dom.stage, {
+          onSelectNode: (node) => {
+            if (node && typeof node.id === 'number') selectNode(node.id, true);
+          },
+        });
+      }
+    }
+  }
+
   // ── Render scheduler ───────────────────────────────────────────────────────
   let rafPending = false;
   function scheduleRender() {
@@ -364,6 +479,7 @@
   }
 
   function renderAll() {
+    mountViewHost(state.view);
     renderHeader();
     renderShelf();
     renderActiveView();
@@ -372,7 +488,7 @@
     renderScrubber();
   }
 
-  // ── Zone 1: Header & Toolbar ───────────────────────────────────────────────
+  // ── Zone 1: Header, Toolbar & Stream Banner ────────────────────────────────
   function renderHeader() {
     const nextSig = [
       state.connected,
@@ -380,27 +496,54 @@
       state.viewedTick,
       state.liveTick,
       state.view,
+      state.zoom,
       Boolean(state.model && state.model.degraded),
       state.unsupportedSchema,
+      state.streamBanner ? state.streamBanner.kind + ':' + state.streamBanner.text : '',
     ].join('|');
     if (nextSig === sig.header) return;
     sig.header = nextSig;
 
     dom.statusDot.className = 'gb-dot ' + (state.connected ? 'is-live' : 'is-off');
-    dom.statusLabel.textContent = state.connected ? 'live' : 'reconnecting…';
+    dom.statusLabel.textContent = state.connected
+      ? 'live'
+      : state.authLocked
+      ? 'locked'
+      : 'reconnecting…';
     dom.tickLabel.textContent = 't ' + state.viewedTick;
     dom.modePill.hidden = state.mode !== 'historical';
     dom.modePill.textContent = '◆ historical';
     dom.degradedWarn.hidden = !(state.model && state.model.degraded);
     dom.schemaWarn.hidden = !state.unsupportedSchema;
 
+    if (dom.streamBanner) {
+      dom.streamBanner.replaceChildren();
+      if (state.streamBanner) {
+        dom.streamBanner.hidden = false;
+        const msgSpan = document.createElement('span');
+        msgSpan.textContent = state.streamBanner.text;
+        dom.streamBanner.appendChild(msgSpan);
+        if (state.streamBanner.kind === 'auth') {
+          const link = document.createElement('a');
+          link.href = '/';
+          link.className = 'gb-stream-link';
+          link.textContent = 'Open chat';
+          dom.streamBanner.appendChild(link);
+        }
+      } else {
+        dom.streamBanner.hidden = true;
+      }
+    }
+
     if (dom.viewLanes) dom.viewLanes.setAttribute('aria-pressed', state.view === 'lanes' ? 'true' : 'false');
     if (dom.viewList) dom.viewList.setAttribute('aria-pressed', state.view === 'list' ? 'true' : 'false');
+    if (dom.viewClassic) dom.viewClassic.setAttribute('aria-pressed', state.view === 'classic' ? 'true' : 'false');
 
-    const disableZoom = state.view === 'list';
-    if (dom.zoomOut) dom.zoomOut.disabled = disableZoom;
-    if (dom.zoomIn) dom.zoomIn.disabled = disableZoom;
+    const disableZoom = state.view !== 'lanes';
+    if (dom.zoomOut) dom.zoomOut.disabled = disableZoom || state.zoom === 'overview';
+    if (dom.zoomIn) dom.zoomIn.disabled = disableZoom || state.zoom === 'detail';
     if (dom.zoomLevel) {
+      dom.zoomLevel.textContent = ZOOM_LABELS[state.zoom] || 'Runs';
       dom.zoomLevel.setAttribute('aria-disabled', disableZoom ? 'true' : 'false');
       if (disableZoom) dom.zoomLevel.setAttribute('disabled', '');
       else dom.zoomLevel.removeAttribute('disabled');
@@ -436,6 +579,11 @@
   }
 
   function renderShelf() {
+    if (dom.shelf) {
+      dom.shelf.hidden = state.view === 'classic';
+    }
+    if (state.view === 'classic') return;
+
     const model = state.model;
     const agents = model ? model.agents : [];
     const concepts = model ? model.concepts : [];
@@ -444,6 +592,7 @@
     const other = concepts.filter((c) => c.kind !== 'tool' && c.kind !== 'file');
 
     const nextSig = JSON.stringify({
+      view: state.view,
       a: agents.map((a) => [a.id, a.label, a.state, a.badges]),
       t: tools.map((c) => [c.id, c.label, c.badges]),
       f: files.map((c) => [c.id, c.label, c.badges]),
@@ -540,17 +689,16 @@
   }
 
   // ── Build grouped rows shared by Lanes & List ──────────────────────────────
-  function buildVisibleRows(model) {
+  function buildVisibleRows(model, zoomOverride) {
     const lanes = model ? model.lanes : [];
     const agentsById = {};
     for (const a of model ? model.agents : []) agentsById[a.id] = a;
 
-    // Count how many agents actually have events per lane kind so single-agent stays concise
-    // while multi-agent splits cleanly (root first, then by id).
-    const rows = [];
+    const zoomMode = zoomOverride || (state.view === 'lanes' ? state.zoom : 'runs');
     const selectedEventId =
       state.selectedKey && state.selectedKey.startsWith('ev:') ? Number(state.selectedKey.slice(3)) : null;
 
+    const rows = [];
     for (const lane of lanes) {
       if (lane.kind === 'unplaced' && lane.events.length === 0) continue;
       const ag = lane.agentId != null ? agentsById[lane.agentId] : null;
@@ -562,12 +710,23 @@
         const agLabel = ag ? '#' + ag.id + (ag.isRoot ? ' root' : ' ' + ag.label) : '';
         headerText = prefix + (agLabel ? ' · ' + agLabel : '');
       }
+
+      const effectiveExpanded = zoomMode === 'overview' ? new Set() : state.expandedRuns;
       const grouped = L.runs(lane.events, {
         laneId: lane.id,
         milestones: state.milestones,
-        expandedRuns: state.expandedRuns,
-        selectedEventId,
+        expandedRuns: effectiveExpanded,
+        selectedEventId: zoomMode === 'overview' ? null : selectedEventId,
       });
+
+      if (zoomMode === 'detail') {
+        for (let gi = 0; gi < grouped.length; gi += 1) {
+          if (grouped[gi].kind === 'run') {
+            grouped[gi] = Object.assign({}, grouped[gi], { expanded: true });
+          }
+        }
+      }
+
       rows.push({
         id: lane.id,
         kind: lane.kind,
@@ -579,15 +738,74 @@
     return rows;
   }
 
+  // ── Live Render Budget (`add-graph-live-render-budget`) ────────────────────
+  const WINDOW_COL_THRESHOLD = 200;
+  const WINDOW_CELL_THRESHOLD = 1200;
+  const MAX_GRID_DOM_NODES = 2500;
+
+  let gridNavIndex = {
+    useWindow: false,
+    columnsCount: 0,
+    rowCount: 0,
+    colWidthPx: 120,
+    rowHeadPx: 200,
+    winStart: 0,
+    winEnd: 0,
+    keyToPos: new Map(), // focusKey -> { rowIdx, colIdx }
+    rowKeys: [], // rowIdx -> [{ key, colIdx }]
+    allKeys: [], // [{ key, rowIdx, colIdx }]
+  };
+
+  function getRootFontSizePx() {
+    if (typeof window === 'undefined' || !window.getComputedStyle) return 16;
+    const fs = parseFloat(window.getComputedStyle(document.documentElement).fontSize);
+    return Number.isFinite(fs) && fs > 0 ? fs : 16;
+  }
+
+  function currentColWidthPx() {
+    const rootFs = getRootFontSizePx();
+    return (ZOOM_COL_REM[state.zoom] || 7.5) * rootFs;
+  }
+
+  function currentRowHeadPx() {
+    const rootFs = getRootFontSizePx();
+    const narrow = window.matchMedia && window.matchMedia('(max-width: 47.99rem)').matches;
+    return (narrow ? 8.5 : 12.5) * rootFs;
+  }
+
+  function computeColumnWindow(totalCols, rowCount, scrollLeft, viewportW, colW, rowHeadW) {
+    const safeColW = Math.max(24, colW);
+    const safeVpW = Math.max(safeColW * 2, viewportW || 1024);
+    const visibleSpan = Math.max(1, Math.ceil(safeVpW / safeColW));
+    const effectiveScroll = Math.max(0, scrollLeft - rowHeadW * 0.5);
+    const visStart = Math.max(0, Math.floor(effectiveScroll / safeColW));
+    const visEnd = Math.min(totalCols - 1, visStart + visibleSpan);
+
+    // Keep total DOM elements inside `#gb-grid` well under 2500 (1-viewport overscan capped by budget).
+    const nodesPerColEstimate = Math.max(8, 2 + rowCount * 4);
+    const maxColsForBudget = Math.max(visibleSpan + 4, Math.floor((MAX_GRID_DOM_NODES - 120) / nodesPerColEstimate));
+    const maxOverscan = Math.max(2, Math.floor((maxColsForBudget - visibleSpan) / 2));
+    const overscan = Math.min(visibleSpan, maxOverscan);
+
+    const start = Math.max(0, visStart - overscan);
+    const end = Math.min(totalCols - 1, visEnd + overscan);
+    return { start, end };
+  }
+
   // ── Zone 3A: Lanes 2D Grid (`role="grid"`, zero SVG descendants) ───────────
   function renderActiveView() {
+    mountViewHost(state.view);
     const model = state.model;
-    const hasData = Boolean(model && model.ok && (model.events.length > 0 || model.agents.length > 0));
+    const hasData =
+      state.view === 'classic'
+        ? Boolean(state.activeFrame && Array.isArray(state.activeFrame.nodes) && state.activeFrame.nodes.length > 0)
+        : Boolean(model && model.ok && (model.events.length > 0 || model.agents.length > 0));
     dom.empty.hidden = hasData;
 
     const expandedSig = Array.from(state.expandedRuns).sort().join(',');
     const nextSig = [
       state.view,
+      state.zoom,
       state.mode,
       state.liveTick,
       state.viewedTick,
@@ -601,22 +819,26 @@
     if (nextSig === sig.view) return;
     sig.view = nextSig;
 
+    if (state.view === 'classic') {
+      if (C && typeof C.render === 'function') {
+        C.render(state.activeFrame, state.selectedIds);
+      }
+      return;
+    }
+
     if (state.view === 'list') {
-      dom.gridScroll.hidden = true;
-      dom.grid.replaceChildren();
       dom.list.hidden = !hasData;
       if (hasData) renderListView(model);
       else dom.list.replaceChildren();
-    } else {
-      dom.list.hidden = true;
-      dom.list.replaceChildren();
-      dom.gridScroll.hidden = !hasData;
-      if (hasData) renderLanesGrid(model);
-      else dom.grid.replaceChildren();
+      return;
     }
+
+    dom.gridScroll.hidden = !hasData;
+    if (hasData) renderLanesGrid(model);
+    else dom.grid.replaceChildren();
   }
 
-  function renderLanesGrid(model) {
+  function renderLanesGrid(model, opts) {
     const rows = buildVisibleRows(model);
     const axis = model.axis;
     const columns = axis.columns.slice();
@@ -635,14 +857,136 @@
     const msByTick = {};
     for (const m of state.milestones) msByTick[m.tick] = m;
 
+    // Pre-bucket every row's entries by column index and build full navigation index.
+    const rowBuckets = [];
+    const keyToPos = new Map();
+    const rowKeys = [];
+    const allKeys = [];
+    let firstLaneLastKey = null;
+
+    for (let ri = 0; ri < rows.length; ri += 1) {
+      const row = rows[ri];
+      const byCol = new Map();
+      const thisRowKeys = [];
+
+      for (const item of row.items) {
+        if (item.kind === 'run') {
+          if (!item.expanded) {
+            const cIdx = axis.colByTick[String(item.firstTick)];
+            const colIdx = cIdx !== undefined ? cIdx : 0;
+            if (!byCol.has(colIdx)) byCol.set(colIdx, []);
+            byCol.get(colIdx).push(item);
+            const k = 'run:' + item.runId;
+            keyToPos.set(k, { rowIdx: ri, colIdx });
+            thisRowKeys.push({ key: k, colIdx });
+            allKeys.push({ key: k, rowIdx: ri, colIdx });
+            if (ri === 0) firstLaneLastKey = k;
+          } else {
+            for (let mi = 0; mi < item.members.length; mi += 1) {
+              const mem = item.members[mi];
+              const cIdx = axis.colByTick[String(mem.tick)];
+              const colIdx = cIdx !== undefined ? cIdx : 0;
+              if (!byCol.has(colIdx)) byCol.set(colIdx, []);
+              byCol.get(colIdx).push({
+                kind: 'event',
+                event: mem,
+                parentRunId: item.runId,
+                isFirstOfRun: mi === 0,
+              });
+              const k = 'ev:' + mem.id;
+              keyToPos.set(k, { rowIdx: ri, colIdx });
+              thisRowKeys.push({ key: k, colIdx });
+              allKeys.push({ key: k, rowIdx: ri, colIdx });
+              if (ri === 0) firstLaneLastKey = k;
+            }
+          }
+        } else {
+          const ev = item.event;
+          const cIdx = axis.colByTick[String(ev.tick)];
+          const colIdx = cIdx !== undefined ? cIdx : 0;
+          if (!byCol.has(colIdx)) byCol.set(colIdx, []);
+          byCol.get(colIdx).push(item);
+          const k = 'ev:' + ev.id;
+          keyToPos.set(k, { rowIdx: ri, colIdx });
+          thisRowKeys.push({ key: k, colIdx });
+          allKeys.push({ key: k, rowIdx: ri, colIdx });
+          if (ri === 0) firstLaneLastKey = k;
+        }
+      }
+      thisRowKeys.sort((a, b) => a.colIdx - b.colIdx);
+      rowBuckets.push(byCol);
+      rowKeys.push(thisRowKeys);
+    }
+
+    const compactEmpty = columns.length > 100;
+    const estimatedFullNodes = compactEmpty
+      ? 2 + columns.length * 2 + rows.length * 2 + model.events.length * 4
+      : 2 + columns.length * (2 + rows.length) + model.events.length * 3;
+    const useWindow =
+      model.events.length > WINDOW_CELL_THRESHOLD ||
+      (columns.length > WINDOW_COL_THRESHOLD && estimatedFullNodes > MAX_GRID_DOM_NODES);
+
+    // Read phase (before DOM writes) for scroll window & focus preservation.
     const prevActive = document.activeElement;
     const preserveFocusKey =
-      prevActive && dom.grid.contains(prevActive) ? prevActive.dataset.focusKey || null : null;
+      (opts && opts.forceFocusKey) ||
+      (prevActive && dom.grid.contains(prevActive) ? prevActive.dataset.focusKey || null : null);
+    const colW = currentColWidthPx();
+    const rowHeadW = currentRowHeadPx();
+    const vpW = dom.gridScroll.clientWidth || window.innerWidth || 1024;
+    const totalGridWidthPx = rowHeadW + columns.length * colW;
+    const effectiveScrollLeft = !state.initialScrollDone
+      ? Math.max(0, totalGridWidthPx - vpW)
+      : dom.gridScroll.scrollLeft;
 
+    let winStart = 0;
+    let winEnd = Math.max(0, columns.length - 1);
+    const mountedCols = new Set();
+
+    if (useWindow && columns.length > 0) {
+      const win = computeColumnWindow(columns.length, rows.length, effectiveScrollLeft, vpW, colW, rowHeadW);
+      winStart = win.start;
+      winEnd = win.end;
+      for (let ci = winStart; ci <= winEnd; ci += 1) mountedCols.add(ci);
+
+      // Always pin focused cell, selected cell, and viewing column.
+      const focusTarget = preserveFocusKey || state.focusedKey || firstLaneLastKey;
+      if (focusTarget && keyToPos.has(focusTarget)) {
+        mountedCols.add(keyToPos.get(focusTarget).colIdx);
+      }
+      if (state.selectedKey && keyToPos.has(state.selectedKey)) {
+        mountedCols.add(keyToPos.get(state.selectedKey).colIdx);
+      }
+      if (state.mode === 'historical' && columns.length > 0) {
+        mountedCols.add(columns.length - 1);
+      }
+    } else {
+      for (let ci = 0; ci < columns.length; ci += 1) mountedCols.add(ci);
+    }
+
+    const sortedCols = Array.from(mountedCols).sort((a, b) => a - b);
+
+    gridNavIndex = {
+      useWindow,
+      columnsCount: columns.length,
+      rowCount: rows.length,
+      colWidthPx: colW,
+      rowHeadPx: rowHeadW,
+      winStart,
+      winEnd,
+      keyToPos,
+      rowKeys,
+      allKeys,
+    };
+
+    // Write phase.
     dom.grid.replaceChildren();
+    dom.grid.setAttribute('data-zoom', state.zoom);
     dom.grid.setAttribute('aria-rowcount', String(rows.length + 1));
     dom.grid.setAttribute('aria-colcount', String(columns.length + 1));
-    dom.grid.style.setProperty('--gb-cols', String(Math.max(1, columns.length)));
+    dom.grid.style.setProperty('--cols', String(Math.max(1, columns.length)));
+
+    const frag = document.createDocumentFragment();
 
     // Header row (`aria-rowindex="1"`).
     const headRow = document.createElement('div');
@@ -654,10 +998,13 @@
     corner.className = 'gb-grid-corner';
     corner.setAttribute('role', 'columnheader');
     corner.setAttribute('aria-colindex', '1');
+    corner.style.gridColumnStart = '1';
+    corner.style.gridRowStart = '1';
     corner.textContent = 'Lane';
     headRow.appendChild(corner);
 
-    for (let ci = 0; ci < columns.length; ci += 1) {
+    for (let si = 0; si < sortedCols.length; si += 1) {
+      const ci = sortedCols[si];
       const col = columns[ci];
       const th = document.createElement('div');
       th.className = 'gb-colhead';
@@ -666,6 +1013,9 @@
       if (col.isViewing) th.classList.add('is-viewing');
       th.setAttribute('role', 'columnheader');
       th.setAttribute('aria-colindex', String(ci + 2));
+      th.dataset.colIdx = String(ci);
+      th.style.gridColumnStart = String(ci + 2);
+      th.style.gridRowStart = '1';
 
       if (col.gapLabel) {
         const gapSpan = document.createElement('span');
@@ -691,14 +1041,15 @@
       }
       headRow.appendChild(th);
     }
-    dom.grid.appendChild(headRow);
+    frag.appendChild(headRow);
 
     // Data rows (`aria-rowindex = 2 .. rows.length + 1`).
-    let firstLaneLastKey = null;
     const allButtons = [];
+    const showDetailLine = state.zoom === 'detail';
 
     for (let ri = 0; ri < rows.length; ri += 1) {
       const row = rows[ri];
+      const byCol = rowBuckets[ri];
       const rowEl = document.createElement('div');
       rowEl.className = 'gb-grid-row';
       rowEl.dataset.rowIdx = String(ri);
@@ -709,60 +1060,37 @@
       rh.className = 'gb-rowhead';
       rh.setAttribute('role', 'rowheader');
       rh.setAttribute('aria-colindex', '1');
+      rh.style.gridColumnStart = '1';
+      rh.style.gridRowStart = String(ri + 2);
       rh.textContent = row.headerText;
       rowEl.appendChild(rh);
-
-      // Bucket cells by column index so every column has a deterministic gridcell.
-      const byCol = new Map();
-      for (const item of row.items) {
-        if (item.kind === 'run') {
-          if (!item.expanded) {
-            const cIdx = axis.colByTick[String(item.firstTick)];
-            const colIdx = cIdx !== undefined ? cIdx : 0;
-            if (!byCol.has(colIdx)) byCol.set(colIdx, []);
-            byCol.get(colIdx).push(item);
-          } else {
-            for (let mi = 0; mi < item.members.length; mi += 1) {
-              const mem = item.members[mi];
-              const cIdx = axis.colByTick[String(mem.tick)];
-              const colIdx = cIdx !== undefined ? cIdx : 0;
-              if (!byCol.has(colIdx)) byCol.set(colIdx, []);
-              byCol.get(colIdx).push({
-                kind: 'event',
-                event: mem,
-                parentRunId: item.runId,
-                isFirstOfRun: mi === 0,
-              });
-            }
-          }
-        } else {
-          const ev = item.event;
-          const cIdx = axis.colByTick[String(ev.tick)];
-          const colIdx = cIdx !== undefined ? cIdx : 0;
-          if (!byCol.has(colIdx)) byCol.set(colIdx, []);
-          byCol.get(colIdx).push(item);
-        }
-      }
 
       const ghost =
         row.agentId != null && axis.prunedGhosts ? axis.prunedGhosts[String(row.agentId)] : null;
 
-      for (let ci = 0; ci < columns.length; ci += 1) {
+      for (let si = 0; si < sortedCols.length; si += 1) {
+        const ci = sortedCols[si];
+        const entries = byCol.get(ci) || [];
+        const hasGhost = Boolean(ghost && ghost.columnIndex === ci);
+        if (compactEmpty && entries.length === 0 && !hasGhost && !columns[ci].isViewing && !columns[ci].isNow) {
+          continue;
+        }
         const cell = document.createElement('div');
         cell.className = 'gb-gridcell';
         if (columns[ci].isViewing) cell.classList.add('is-viewing');
         if (columns[ci].isNow) cell.classList.add('is-now');
         cell.setAttribute('role', 'gridcell');
         cell.setAttribute('aria-colindex', String(ci + 2));
+        cell.style.gridColumnStart = String(ci + 2);
+        cell.style.gridRowStart = String(ri + 2);
 
-        if (ghost && ghost.columnIndex === ci) {
+        if (hasGhost) {
           const gSpan = document.createElement('span');
           gSpan.className = 'gb-pruned-ghost';
           gSpan.textContent = ghost.text;
           cell.appendChild(gSpan);
         }
 
-        const entries = byCol.get(ci) || [];
         for (const entry of entries) {
           if (entry.kind === 'run') {
             const runKeyStr = 'run:' + entry.runId;
@@ -795,7 +1123,6 @@
             });
             cell.appendChild(btn);
             allButtons.push(btn);
-            if (ri === 0) firstLaneLastKey = runKeyStr;
           } else {
             const ev = entry.event;
             const evKeyStr = 'ev:' + ev.id;
@@ -824,18 +1151,28 @@
             btn.appendChild(top);
             btn.appendChild(bot);
 
+            if (showDetailLine) {
+              const detSpan = document.createElement('span');
+              detSpan.className = 'gb-node-detail';
+              const seqVal = typeof ev.memSeq === 'number' ? ev.memSeq : 0;
+              const tickVal = typeof ev.tick === 'number' ? ev.tick : 0;
+              detSpan.textContent = '#' + seqVal + ' · t' + tickVal;
+              btn.appendChild(detSpan);
+            }
+
             btn.addEventListener('click', () => {
               selectEvent(ev, true);
             });
             cell.appendChild(btn);
             allButtons.push(btn);
-            if (ri === 0) firstLaneLastKey = evKeyStr;
           }
         }
         rowEl.appendChild(cell);
       }
-      dom.grid.appendChild(rowEl);
+      frag.appendChild(rowEl);
     }
+
+    dom.grid.appendChild(frag);
 
     // Roving tabindex: exactly one `.gb-node` button has tabindex="0".
     const targetKey =
@@ -863,9 +1200,43 @@
     }
   }
 
+  // Read-then-write scroll handler to update horizontal render window on large sessions.
+  let scrollRafPending = false;
+  dom.gridScroll.addEventListener(
+    'scroll',
+    () => {
+      if (!gridNavIndex.useWindow || state.view !== 'lanes' || scrollRafPending) return;
+      scrollRafPending = true;
+      requestAnimationFrame(() => {
+        scrollRafPending = false;
+        if (!gridNavIndex.useWindow || state.view !== 'lanes' || !state.model || !state.model.ok) return;
+        const sl = dom.gridScroll.scrollLeft;
+        const vw = dom.gridScroll.clientWidth || window.innerWidth || 1024;
+        const nextWin = computeColumnWindow(
+          gridNavIndex.columnsCount,
+          gridNavIndex.rowCount,
+          sl,
+          vw,
+          gridNavIndex.colWidthPx,
+          gridNavIndex.rowHeadPx
+        );
+        if (nextWin.start !== gridNavIndex.winStart || nextWin.end !== gridNavIndex.winEnd) {
+          renderLanesGrid(state.model);
+        }
+      });
+    },
+    { passive: true }
+  );
+
   function toggleRunExpansion(run, triggerBtn) {
     const runId = run.runId;
     const beforeRect = triggerBtn ? triggerBtn.getBoundingClientRect() : null;
+    // In Z1 Overview all runs stay collapsed; clicking a run promotes to Z2 Runs so it can open.
+    if (state.zoom === 'overview') {
+      state.zoom = 'runs';
+      writeZoomPref('runs');
+      sig.header = '';
+    }
     const expanding = !state.expandedRuns.has(runId);
 
     if (expanding) {
@@ -876,6 +1247,7 @@
       state.selectedTitle = run.label;
       state.selectedStale = false;
       sig.view = '';
+      renderHeader();
       renderActiveView();
 
       const firstBtn = firstEv
@@ -920,24 +1292,165 @@
     announce('Collapsed.');
   }
 
+  // ── Semantic Zoom (`add-graph-zoom-levels`) ────────────────────────────────
+  function setZoomLevel(nextZoom, anchorOpts) {
+    if (!ZOOM_LEVELS.includes(nextZoom) || nextZoom === state.zoom) return;
+    const prevColW = currentColWidthPx();
+    const rowHeadW = currentRowHeadPx();
+    const scRect = dom.gridScroll.getBoundingClientRect();
+
+    let anchorElKey = null;
+    let anchorBeforeLeft = null;
+    let pointerColFrac = null;
+    let pointerClientX = null;
+
+    if (state.view === 'lanes' && dom.gridScroll.isConnected) {
+      if (anchorOpts && typeof anchorOpts.clientX === 'number') {
+        pointerClientX = anchorOpts.clientX;
+        const contentX = dom.gridScroll.scrollLeft + (pointerClientX - scRect.left) - rowHeadW;
+        pointerColFrac = Math.max(0, contentX / Math.max(1, prevColW));
+      } else {
+        const focusEl =
+          (document.activeElement && dom.grid.contains(document.activeElement) && document.activeElement.dataset.focusKey
+            ? document.activeElement
+            : null) ||
+          (state.focusedKey
+            ? dom.grid.querySelector('[data-focus-key="' + CSS.escape(state.focusedKey) + '"]')
+            : null) ||
+          (state.selectedKey
+            ? dom.grid.querySelector('[data-focus-key="' + CSS.escape(state.selectedKey) + '"]')
+            : null);
+        if (focusEl) {
+          anchorElKey = focusEl.dataset.focusKey;
+          anchorBeforeLeft = focusEl.getBoundingClientRect().left;
+        }
+      }
+    }
+
+    state.zoom = nextZoom;
+    writeZoomPref(nextZoom);
+    sig.header = '';
+    sig.view = '';
+    renderHeader();
+    renderActiveView();
+
+    if (state.view === 'lanes' && dom.gridScroll.isConnected) {
+      const newColW = currentColWidthPx();
+      if (anchorElKey && anchorBeforeLeft != null) {
+        const afterEl = dom.grid.querySelector('[data-focus-key="' + CSS.escape(anchorElKey) + '"]');
+        if (afterEl) {
+          const afterLeft = afterEl.getBoundingClientRect().left;
+          const dx = afterLeft - anchorBeforeLeft;
+          if (Math.abs(dx) > 0.5) {
+            dom.gridScroll.scrollLeft = Math.max(0, dom.gridScroll.scrollLeft + dx);
+          }
+        }
+      } else if (pointerColFrac != null && pointerClientX != null) {
+        const targetScroll = pointerColFrac * newColW + rowHeadW - (pointerClientX - scRect.left);
+        dom.gridScroll.scrollLeft = Math.max(0, targetScroll);
+      }
+    }
+
+    announce('Zoom: ' + ZOOM_LABELS[nextZoom]);
+  }
+
+  function stepZoom(delta, anchorOpts) {
+    if (state.view !== 'lanes') return;
+    const idx = ZOOM_LEVELS.indexOf(state.zoom);
+    const nextIdx = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, idx + delta));
+    if (nextIdx !== idx) {
+      setZoomLevel(ZOOM_LEVELS[nextIdx], anchorOpts);
+    }
+  }
+
+  if (dom.zoomIn) dom.zoomIn.addEventListener('click', () => stepZoom(1));
+  if (dom.zoomOut) dom.zoomOut.addEventListener('click', () => stepZoom(-1));
+
+  // Ctrl/Cmd+wheel zoom in Lanes (240 accumulated units per step); plain wheel scrolls natively.
+  let wheelZoomAccum = 0;
+  dom.gridScroll.addEventListener(
+    'wheel',
+    (e) => {
+      if (state.view !== 'lanes') return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const unitDelta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+      wheelZoomAccum += unitDelta;
+      while (Math.abs(wheelZoomAccum) >= 240) {
+        if (wheelZoomAccum < 0) {
+          wheelZoomAccum += 240;
+          stepZoom(1, { clientX: e.clientX });
+        } else {
+          wheelZoomAccum -= 240;
+          stepZoom(-1, { clientX: e.clientX });
+        }
+      }
+    },
+    { passive: false }
+  );
+
+  // Two-pointer pinch zoom in Lanes (240 accumulated units per step).
+  const pinchPointers = new Map();
+  let pinchPrevDist = null;
+  let pinchAccum = 0;
+
+  dom.gridScroll.addEventListener('pointerdown', (e) => {
+    if (state.view !== 'lanes') return;
+    pinchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinchPointers.size === 2) {
+      const pts = Array.from(pinchPointers.values());
+      pinchPrevDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      pinchAccum = 0;
+    }
+  });
+
+  dom.gridScroll.addEventListener('pointermove', (e) => {
+    if (state.view !== 'lanes' || !pinchPointers.has(e.pointerId)) return;
+    pinchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinchPointers.size === 2 && pinchPrevDist != null) {
+      const pts = Array.from(pinchPointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const midX = (pts[0].x + pts[1].x) / 2;
+      pinchAccum += dist - pinchPrevDist;
+      pinchPrevDist = dist;
+      while (Math.abs(pinchAccum) >= 240) {
+        if (pinchAccum > 0) {
+          pinchAccum -= 240;
+          stepZoom(1, { clientX: midX });
+        } else {
+          pinchAccum += 240;
+          stepZoom(-1, { clientX: midX });
+        }
+      }
+    }
+  });
+
+  function clearPinchPointer(e) {
+    pinchPointers.delete(e.pointerId);
+    if (pinchPointers.size < 2) {
+      pinchPrevDist = null;
+      pinchAccum = 0;
+    }
+  }
+  dom.gridScroll.addEventListener('pointerup', clearPinchPointer);
+  dom.gridScroll.addEventListener('pointercancel', clearPinchPointer);
+
   // ── Zone 3B: Linear List View (`<section>`/`<h3>`/`<ol>`, render window) ──
   const LIST_WINDOW_THRESHOLD = 200;
   const LIST_WINDOW_RADIUS = 80;
 
   function renderListView(model) {
-    const rows = buildVisibleRows(model);
+    const rows = buildVisibleRows(model, 'runs');
     const prevActive = document.activeElement;
     const preserveFocusKey =
       prevActive && dom.list.contains(prevActive) ? prevActive.dataset.focusKey || null : null;
 
     dom.list.replaceChildren();
 
-    // Count total visible items to decide whether to apply the ±80 render window.
     let totalItems = 0;
     for (const row of rows) totalItems += row.items.length;
     const useWindow = totalItems > LIST_WINDOW_THRESHOLD;
 
-    // Locate anchor index around focused or selected item.
     const anchorKey = preserveFocusKey || state.focusedKey || state.selectedKey || null;
     let flatIdx = 0;
     let anchorFlat = Math.max(0, totalItems - 1);
@@ -959,7 +1472,6 @@
 
     let cursor = 0;
     let firstLaneLastKey = null;
-    const focusables = [];
 
     for (let ri = 0; ri < rows.length; ri += 1) {
       const row = rows[ri];
@@ -1019,18 +1531,15 @@
             const mBtn = buildListItemButton(mem, item.runId);
             mli.appendChild(mBtn);
             innerOl.appendChild(mli);
-            focusables.push(mBtn);
           }
 
           details.appendChild(summary);
           details.appendChild(innerOl);
           li.appendChild(details);
-          focusables.push(summary);
           if (ri === 0) firstLaneLastKey = runKeyStr;
         } else {
           const btn = buildListItemButton(item.event, null);
           li.appendChild(btn);
-          focusables.push(btn);
           if (ri === 0) firstLaneLastKey = btn.dataset.focusKey;
         }
         ol.appendChild(li);
@@ -1088,7 +1597,7 @@
     return btn;
   }
 
-  // ── Keyboard models (`keyboard.md` for Grid and List) ──────────────────────
+  // ── Keyboard models (`keyboard.md` for Grid and List, window-aware) ────────
   function isElVisible(el) {
     if (!el || !el.isConnected) return false;
     if (typeof el.checkVisibility === 'function') return el.checkVisibility();
@@ -1103,11 +1612,37 @@
     state.focusedKey = target.dataset.focusKey || null;
   }
 
-  function focusItemByKey(key) {
-    const rootEl = state.view === 'list' ? dom.list : dom.grid;
-    const el = rootEl.querySelector('[data-focus-key="' + CSS.escape(key) + '"]');
+  function focusGridKey(targetKey) {
+    if (!targetKey) return false;
+    let el = dom.grid.querySelector('[data-focus-key="' + CSS.escape(targetKey) + '"]');
+    if (!el && gridNavIndex.keyToPos.has(targetKey) && state.model && state.model.ok) {
+      const pos = gridNavIndex.keyToPos.get(targetKey);
+      const targetScroll = Math.max(
+        0,
+        pos.colIdx * gridNavIndex.colWidthPx - Math.floor((dom.gridScroll.clientWidth || 800) * 0.35)
+      );
+      dom.gridScroll.scrollLeft = targetScroll;
+      state.focusedKey = targetKey;
+      renderLanesGrid(state.model, { forceFocusKey: targetKey });
+      el = dom.grid.querySelector('[data-focus-key="' + CSS.escape(targetKey) + '"]');
+    }
     if (!el) return false;
-    setRovingFocus(rootEl, el);
+    setRovingFocus(dom.grid, el);
+    el.focus();
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    return true;
+  }
+
+  function focusItemByKey(key) {
+    if (state.view === 'classic') {
+      const svg = document.getElementById('gb-svg');
+      if (svg) svg.focus();
+      return Boolean(svg);
+    }
+    if (state.view === 'lanes') return focusGridKey(key);
+    const el = dom.list.querySelector('[data-focus-key="' + CSS.escape(key) + '"]');
+    if (!el) return false;
+    setRovingFocus(dom.list, el);
     el.focus();
     el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     return true;
@@ -1127,19 +1662,47 @@
     const current = document.activeElement;
     if (!current || !dom.grid.contains(current) || !current.classList.contains('gb-node')) return;
 
+    const curKey = current.dataset.focusKey || '';
+    const curRow = Number(current.dataset.rowIdx);
+    const fullRow = gridNavIndex.rowKeys[curRow] || [];
+    const fullRowPos = fullRow.findIndex((it) => it.key === curKey);
+
+    // Handle full-model horizontal jumps even when the destination column is outside the render window.
+    if (e.key === 'Home') {
+      const destEntry = isCtrlHomeEnd ? gridNavIndex.allKeys[0] : fullRow[0];
+      if (destEntry) {
+        e.preventDefault();
+        focusGridKey(destEntry.key);
+      }
+      return;
+    }
+    if (e.key === 'End') {
+      const destEntry = isCtrlHomeEnd
+        ? gridNavIndex.allKeys[gridNavIndex.allKeys.length - 1]
+        : fullRow[fullRow.length - 1];
+      if (destEntry) {
+        e.preventDefault();
+        focusGridKey(destEntry.key);
+      }
+      return;
+    }
+    if (e.key === 'ArrowRight' && fullRowPos >= 0 && fullRowPos + 1 < fullRow.length) {
+      e.preventDefault();
+      focusGridKey(fullRow[fullRowPos + 1].key);
+      return;
+    }
+    if (e.key === 'ArrowLeft' && fullRowPos > 0) {
+      e.preventDefault();
+      focusGridKey(fullRow[fullRowPos - 1].key);
+      return;
+    }
+
     const candidates = Array.from(dom.grid.querySelectorAll('.gb-node')).filter(isElVisible);
     if (!candidates.length) return;
-
-    const curRow = Number(current.dataset.rowIdx);
     const sameRow = candidates.filter((c) => Number(c.dataset.rowIdx) === curRow);
-    const rowPos = sameRow.indexOf(current);
     let dest = null;
 
-    if (e.key === 'ArrowRight') {
-      if (rowPos >= 0 && rowPos + 1 < sameRow.length) dest = sameRow[rowPos + 1];
-    } else if (e.key === 'ArrowLeft') {
-      if (rowPos > 0) dest = sameRow[rowPos - 1];
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const dir = e.key === 'ArrowDown' ? 1 : -1;
       const curRect = current.getBoundingClientRect();
       const rowIndices = Array.from(new Set(candidates.map((c) => Number(c.dataset.rowIdx)))).sort(
@@ -1150,7 +1713,6 @@
       if (nextRowIdx >= 0 && nextRowIdx < rowIndices.length) {
         const targetRow = rowIndices[nextRowIdx];
         const rowCands = candidates.filter((c) => Number(c.dataset.rowIdx) === targetRow);
-        // Spatial navigation: horizontal overlap first, else gap + 2 * offset.
         let bestOverlap = null;
         let bestOverlapDist = Infinity;
         let bestAny = null;
@@ -1173,10 +1735,6 @@
         }
         dest = bestOverlap || bestAny;
       }
-    } else if (e.key === 'Home') {
-      dest = isCtrlHomeEnd ? candidates[0] : sameRow[0] || null;
-    } else if (e.key === 'End') {
-      dest = isCtrlHomeEnd ? candidates[candidates.length - 1] : sameRow[sameRow.length - 1] || null;
     } else if (e.key === 'PageDown' || e.key === 'PageUp') {
       const curRect = current.getBoundingClientRect();
       const vpW = dom.gridScroll.clientWidth || 400;
@@ -1211,7 +1769,6 @@
       return;
     }
 
-    // No destination -> DO NOT call preventDefault (native scroll).
     if (!dest) return;
     e.preventDefault();
     setRovingFocus(dom.grid, dest);
@@ -1240,8 +1797,7 @@
     } else if (e.key === 'Home') {
       dest = items[0] || null;
     } else if (e.key === 'End') {
-      // If windowed, ensure last item is mounted before focusing.
-      const rows = buildVisibleRows(state.model);
+      const rows = buildVisibleRows(state.model, 'runs');
       const lastRow = rows[rows.length - 1];
       const lastItem = lastRow && lastRow.items[lastRow.items.length - 1];
       if (lastItem) {
@@ -1372,7 +1928,6 @@
   function selectNode(nodeId, openSheet) {
     const model = state.model;
     const node = model && model.nodesById ? model.nodesById[String(nodeId)] : null;
-    // If this node belongs to a paired event, select that event instead so both views stay aligned.
     if (model) {
       const ev = model.events.find((e) => e.id === nodeId || (e.ids && e.ids.includes(nodeId)));
       if (ev) {
@@ -1661,7 +2216,7 @@
     renderInspectorZone();
     renderNeighborsZone();
 
-    if (state.selectedKey) {
+    if (state.selectedKey && state.view !== 'classic') {
       const rootEl = state.view === 'list' ? dom.list : dom.grid;
       const itemEl = rootEl.querySelector('[data-focus-key="' + CSS.escape(state.selectedKey) + '"]');
       if (itemEl) {
@@ -1706,7 +2261,7 @@
     if (ticks.length > 0) {
       dom.slider.disabled = false;
       dom.slider.min = '0';
-      dom.slider.max = String(ticks.length); // far end = LIVE
+      dom.slider.max = String(ticks.length);
       if (state.mode === 'live') {
         dom.slider.value = String(ticks.length);
       } else {
@@ -1864,24 +2419,80 @@
   dom.rewindBtn.addEventListener('click', () => runConfirmedCommand('rewind'));
   dom.forkBtn.addEventListener('click', () => runConfirmedCommand('fork'));
 
-  // View toggle buttons (`Lanes` / `List`).
+  // ── View Switcher (`add-graph-view-switcher`: Lanes / List / Classic) ──────
   function switchView(nextView) {
-    if (nextView !== 'lanes' && nextView !== 'list') return;
+    if (!VALID_GRAPH_VIEWS.has(nextView)) return;
     if (state.view === nextView) return;
+    if (dom.inspSheet && dom.inspSheet.open) {
+      dom.inspSheet.close();
+      dom.stage.inert = false;
+    }
     state.view = nextView;
     writeGraphViewPref(nextView);
+    mountViewHost(nextView);
     sig.header = '';
+    sig.shelf = '';
     sig.view = '';
     renderHeader();
+    renderShelf();
     renderActiveView();
-    announce(nextView === 'lanes' ? 'Lanes view' : 'List view');
+
+    if (nextView === 'classic') {
+      const svg = document.getElementById('gb-svg');
+      if (svg) svg.focus();
+      announce('Classic view');
+    } else if (nextView === 'list') {
+      const key = state.selectedKey || state.focusedKey;
+      if (!key || !focusItemByKey(key)) {
+        const first = dom.list.querySelector('[tabindex="0"]');
+        if (first) first.focus();
+      }
+      announce('List view');
+    } else {
+      const key = state.selectedKey || state.focusedKey;
+      if (!key || !focusItemByKey(key)) {
+        const first = dom.grid.querySelector('[tabindex="0"]');
+        if (first) first.focus();
+      }
+      announce('Lanes view');
+    }
   }
 
   if (dom.viewLanes) dom.viewLanes.addEventListener('click', () => switchView('lanes'));
   if (dom.viewList) dom.viewList.addEventListener('click', () => switchView('list'));
+  if (dom.viewClassic) dom.viewClassic.addEventListener('click', () => switchView('classic'));
 
-  // ── Incoming live topology & milestones handling ───────────────────────────
+  // ── Incoming live topology & milestones handling + sliced long rebuilds ────
+  function yieldToBrowser() {
+    if (typeof scheduler !== 'undefined' && typeof scheduler.yield === 'function') {
+      return scheduler.yield();
+    }
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  let rebuildSeq = 0;
+
+  async function applyLiveTopologyFrameSliced(frame) {
+    const mySeq = ++rebuildSeq;
+    if (dom.grid) dom.grid.setAttribute('aria-busy', 'true');
+    try {
+      await yieldToBrowser();
+      if (mySeq !== rebuildSeq) return;
+      applyLiveTopologyFrame(frame);
+      await yieldToBrowser();
+    } finally {
+      if (mySeq === rebuildSeq && dom.grid) {
+        dom.grid.setAttribute('aria-busy', 'false');
+      }
+    }
+  }
+
   function applyLiveTopologyFrame(frame) {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+    if (typeof performance !== 'undefined' && performance.mark) {
+      performance.mark('onyx:applyFrame:start');
+    }
+
     const prevLive = state.liveModel;
     const nextModel = L.buildModel(frame, prevLive, {
       liveTick: typeof frame.tick === 'number' ? frame.tick : state.liveTick,
@@ -1898,7 +2509,6 @@
     state.liveModel = nextModel;
     state.liveTick = nextModel.tick;
 
-    // If a rewind rebuilt the live timeline while viewing historical mode, return to live.
     if (state.mode === 'historical' && nextModel.rebuilt && announceState.hadRewindCommand) {
       state.mode = 'live';
     }
@@ -1910,7 +2520,24 @@
       checkSelectionStale(nextModel);
     }
     detectModelAnnouncements(prevLive, nextModel);
-    scheduleRender();
+
+    if (typeof performance !== 'undefined' && performance.mark && performance.measure) {
+      performance.mark('onyx:applyFrame:end');
+      try {
+        performance.measure('onyx:applyFrame', 'onyx:applyFrame:start', 'onyx:applyFrame:end');
+      } catch (_) {}
+    }
+
+    const elapsed = typeof performance !== 'undefined' ? performance.now() - t0 : 0;
+    if (elapsed > 50 && dom.grid) {
+      dom.grid.setAttribute('aria-busy', 'true');
+      yieldToBrowser().then(() => {
+        renderAll();
+        if (dom.grid) dom.grid.setAttribute('aria-busy', 'false');
+      });
+    } else {
+      scheduleRender();
+    }
   }
 
   function applyMilestonesPayload(data) {
@@ -1936,82 +2563,273 @@
     } catch (_) {}
   }
 
-  // ── SSE stream (`/api/v1/graph/events`, ignores `workspace` events) ────────
-  let es = null;
-  let lastTopologyRaw = '';
+  // ── Hardened SSE Stream (`update-graph-sse-reconnect`) ─────────────────────
+  const LIVENESS_TIMEOUT_MS = 45000;
+  const BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 16000, 30000];
+  const FAST_FAIL_WINDOW_MS = 2000;
+  const FAST_FAIL_CAP_COUNT = 3;
 
-  function connectStream() {
-    if (es) return;
-    es = new EventSource('/api/v1/graph/events');
-    es.onopen = () => {
-      state.connected = true;
-      if (announceState.dropTimer) {
-        clearTimeout(announceState.dropTimer);
+  const streamState = {
+    es: null,
+    livenessTimer: null,
+    reconnectTimer: null,
+    backoffIndex: 0,
+    openedAt: 0,
+    fastFailCount: 0,
+    probeInFlight: false,
+    lastData: '',
+    pendingRaw: null,
+    pendingRaf: false,
+    milestonesReceived: false,
+    milestonesFallbackSent: false,
+    appliedCount: 0,
+    receivedCount: 0,
+  };
+
+  function computeBackoffDelayMs(index, randFn) {
+    const base = BACKOFF_STEPS_MS[Math.min(index, BACKOFF_STEPS_MS.length - 1)];
+    const r = typeof randFn === 'function' ? randFn() : Math.random();
+    const factor = 0.8 + r * 0.4; // ±20% jitter
+    return Math.round(base * factor);
+  }
+
+  function clearStreamTimers() {
+    if (streamState.livenessTimer) {
+      clearTimeout(streamState.livenessTimer);
+      streamState.livenessTimer = null;
+    }
+    if (streamState.reconnectTimer) {
+      clearTimeout(streamState.reconnectTimer);
+      streamState.reconnectTimer = null;
+    }
+  }
+
+  function armDeadline() {
+    if (streamState.livenessTimer) {
+      clearTimeout(streamState.livenessTimer);
+    }
+    streamState.livenessTimer = setTimeout(() => {
+      streamState.livenessTimer = null;
+      if (streamState.es) {
+        closeStream();
+        scheduleReconnect('liveness_timeout');
+      }
+    }, LIVENESS_TIMEOUT_MS);
+  }
+
+  function startOutageAnnouncementTimer() {
+    if (!announceState.dropTimer && !announceState.announcedDrop) {
+      announceState.dropTimer = setTimeout(() => {
         announceState.dropTimer = null;
+        if (!state.connected && !state.authLocked) {
+          announceState.announcedDrop = true;
+          announce('Graph stream lost — retrying.');
+        }
+      }, 30000);
+    }
+  }
+
+  function clearOutageAnnouncementTimer(announceRecovery) {
+    if (announceState.dropTimer) {
+      clearTimeout(announceState.dropTimer);
+      announceState.dropTimer = null;
+    }
+    if (announceRecovery && announceState.announcedDrop) {
+      announceState.announcedDrop = false;
+      announce('Graph stream restored.');
+    }
+  }
+
+  async function probeStreamFailure() {
+    if (streamState.probeInFlight) return;
+    streamState.probeInFlight = true;
+    try {
+      const res = await fetch('/api/v1/graph/milestones', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        state.authLocked = true;
+        state.connected = false;
+        state.streamBanner = {
+          kind: 'auth',
+          text: 'Session locked — open the chat to sign in',
+        };
+        closeStream();
+        clearOutageAnnouncementTimer(false);
+        sig.header = '';
+        scheduleRender();
+        return;
       }
-      if (announceState.announcedDrop) {
-        announceState.announcedDrop = false;
-        announce('Graph stream restored.');
+      if (res.ok && streamState.fastFailCount >= FAST_FAIL_CAP_COUNT) {
+        state.streamBanner = {
+          kind: 'cap',
+          text: 'Too many graph tabs open (max 4)',
+        };
+        sig.header = '';
+        scheduleRender();
       }
-      sig.header = '';
-      scheduleRender();
-    };
-    es.onerror = () => {
-      state.connected = false;
-      if (!announceState.dropTimer && !announceState.announcedDrop) {
-        announceState.dropTimer = setTimeout(() => {
-          announceState.dropTimer = null;
-          if (!state.connected) {
-            announceState.announcedDrop = true;
-            announce('Graph stream lost — retrying.');
-          }
-        }, 30000);
-      }
-      sig.header = '';
-      scheduleRender();
-    };
-    es.addEventListener('topology', (ev) => {
-      if (!ev.data || ev.data === lastTopologyRaw) return;
-      lastTopologyRaw = ev.data;
+    } catch (_) {
+      // Network offline; keep exponential backoff running.
+    } finally {
+      streamState.probeInFlight = false;
+    }
+  }
+
+  function scheduleReconnect() {
+    if (state.authLocked || document.hidden) return;
+    if (streamState.reconnectTimer) return;
+    const delay = computeBackoffDelayMs(streamState.backoffIndex);
+    streamState.backoffIndex = Math.min(streamState.backoffIndex + 1, BACKOFF_STEPS_MS.length - 1);
+    streamState.reconnectTimer = setTimeout(() => {
+      streamState.reconnectTimer = null;
+      if (!state.authLocked && !document.hidden) openStream();
+    }, delay);
+  }
+
+  function ingestTopologyRaw(raw) {
+    streamState.receivedCount += 1;
+    if (!raw || raw === streamState.lastData) return;
+    streamState.lastData = raw;
+    streamState.pendingRaw = raw;
+    if (streamState.pendingRaf) return;
+    streamState.pendingRaf = true;
+    requestAnimationFrame(() => {
+      streamState.pendingRaf = false;
+      const latest = streamState.pendingRaw;
+      streamState.pendingRaw = null;
+      if (!latest) return;
       try {
-        applyLiveTopologyFrame(JSON.parse(ev.data));
+        const parsed = JSON.parse(latest);
+        streamState.appliedCount += 1;
+        applyLiveTopologyFrame(parsed);
+        if (!streamState.milestonesReceived && !streamState.milestonesFallbackSent) {
+          streamState.milestonesFallbackSent = true;
+          if (!window.__ONYX_GRAPH_NO_AUTO_CONNECT) {
+            fetchMilestonesFallback();
+          }
+        }
       } catch (_) {}
     });
+  }
+
+  function openStream() {
+    if (state.authLocked || document.hidden) return;
+    closeStream();
+    streamState.openedAt = Date.now();
+    const es = new EventSource('/api/v1/graph/events');
+    streamState.es = es;
+    armDeadline();
+
+    es.onopen = () => {
+      if (streamState.es !== es) return;
+      state.connected = true;
+      if (state.streamBanner && state.streamBanner.kind === 'cap') {
+        state.streamBanner = null;
+      }
+      streamState.backoffIndex = 0;
+      armDeadline();
+      clearOutageAnnouncementTimer(true);
+      sig.header = '';
+      scheduleRender();
+    };
+
+    es.onerror = () => {
+      if (streamState.es !== es) return;
+      const livedMs = Date.now() - streamState.openedAt;
+      if (livedMs < FAST_FAIL_WINDOW_MS) {
+        streamState.fastFailCount += 1;
+      } else {
+        streamState.fastFailCount = 0;
+      }
+      state.connected = false;
+      closeStream();
+      startOutageAnnouncementTimer();
+      sig.header = '';
+      scheduleRender();
+      probeStreamFailure().then(() => {
+        if (!state.authLocked) scheduleReconnect();
+      });
+    };
+
+    es.addEventListener('topology', (ev) => {
+      if (streamState.es !== es) return;
+      streamState.fastFailCount = 0;
+      streamState.backoffIndex = 0;
+      armDeadline();
+      ingestTopologyRaw(ev.data);
+    });
+
     es.addEventListener('milestones', (ev) => {
-      if (!ev.data) return;
+      if (streamState.es !== es || !ev.data) return;
+      streamState.milestonesReceived = true;
+      armDeadline();
       try {
         applyMilestonesPayload(JSON.parse(ev.data));
       } catch (_) {}
     });
-    es.addEventListener('ping', () => {});
+
+    es.addEventListener('ping', () => {
+      if (streamState.es !== es) return;
+      streamState.fastFailCount = 0;
+      armDeadline();
+    });
   }
 
   function closeStream() {
-    if (es) {
-      es.close();
-      es = null;
+    clearStreamTimers();
+    if (streamState.es) {
+      streamState.es.close();
+      streamState.es = null;
     }
   }
 
   window.addEventListener('pagehide', closeStream);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) closeStream();
-    else connectStream();
+    if (document.hidden) {
+      closeStream();
+    } else if (!state.authLocked && !window.__ONYX_GRAPH_NO_AUTO_CONNECT) {
+      streamState.backoffIndex = 0;
+      openStream();
+    }
+  });
+  window.addEventListener('online', () => {
+    if (!state.authLocked && !document.hidden && !window.__ONYX_GRAPH_NO_AUTO_CONNECT) {
+      streamState.backoffIndex = 0;
+      openStream();
+    }
+  });
+  window.addEventListener('offline', () => {
+    state.connected = false;
+    closeStream();
+    startOutageAnnouncementTimer();
+    sig.header = '';
+    scheduleRender();
   });
 
-  // ── Test hook for Level H/C deterministic injection without network ────────
+  // ── Test hook for Level H/C deterministic verification ─────────────────────
   globalThis.OnyxGraphApp = {
+    applyFrame: applyLiveTopologyFrame,
     applyLiveTopologyFrame,
+    applyLiveTopologyFrameSliced,
     applyMilestonesPayload,
+    ingestTopologyRaw,
+    computeBackoffDelayMs,
     switchView,
+    setZoomLevel,
     flushRender: renderAll,
     getState: () => state,
+    getStreamStats: () => ({
+      appliedCount: streamState.appliedCount,
+      receivedCount: streamState.receivedCount,
+      backoffIndex: streamState.backoffIndex,
+      fastFailCount: streamState.fastFailCount,
+      milestonesReceived: streamState.milestonesReceived,
+      milestonesFallbackSent: streamState.milestonesFallbackSent,
+    }),
+    getGridNavIndex: () => gridNavIndex,
   };
 
   syncInspectorHost();
   renderAll();
   if (!window.__ONYX_GRAPH_NO_AUTO_CONNECT) {
-    connectStream();
-    fetchMilestonesFallback();
+    openStream();
   }
 })();

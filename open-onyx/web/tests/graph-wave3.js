@@ -167,6 +167,7 @@
     // 6. Stale selection notice on rewind without moving focus.
     app.applyLiveTopologyFrame(F.makeF1());
     app.flushRender();
+    document.getElementById('gb-live-btn').focus();
     var focusedBeforeStale = document.activeElement;
     app.applyLiveTopologyFrame({
       schema: 'onyx.graph.topology.v1',
