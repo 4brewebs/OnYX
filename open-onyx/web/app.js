@@ -141,6 +141,9 @@
     panelPlan: document.getElementById('panel-plan'),
     planBadge: document.getElementById('plan-badge'),
     planBody: document.getElementById('plan-body'),
+    panelWorkspace: document.getElementById('panel-workspace'),
+    workspaceBadge: document.getElementById('workspace-badge'),
+    workspaceSideBody: document.getElementById('workspace-side-body'),
     panelServices: document.getElementById('panel-services'),
     servicesStatus: document.getElementById('services-status'),
     servicesBody: document.getElementById('services-body'),
@@ -210,6 +213,14 @@
           getEntries: () => renderedEntries.items,
           announce: (...args) => announce(...args),
           onAuthExpired: () => openLoginModal(),
+          sidePanel: {
+            detailsEl: dom.panelWorkspace,
+            badgeEl: dom.workspaceBadge,
+            bodyHostEl: dom.workspaceSideBody,
+            isHostVisible: () =>
+              dom.workspaceShell.dataset.sidebar === 'open' ||
+              Boolean(dom.panelsDrawer && dom.panelsDrawer.open),
+          },
         })
       : null;
 
@@ -244,7 +255,7 @@
 
   // ── Versioned UI state storage (`onyx.ui.v1`, add-ui-state-storage) ────────
   const UI_STATE_KEY = 'onyx.ui.v1';
-  const PANEL_KEYS = ['plan', 'services', 'subagents', 'telemetry', 'tdb-bench', 'tdb-nongoal'];
+  const PANEL_KEYS = ['plan', 'workspace', 'services', 'subagents', 'telemetry', 'tdb-bench', 'tdb-nongoal'];
   const VALID_GRAPH_VIEWS = new Set(['lanes', 'list', 'classic']);
 
   function defaultUiState() {
@@ -494,6 +505,7 @@
       uiState.sidebar = open;
       writeUiState({ sidebar: open });
     }
+    if (wsPanel) wsPanel.syncSideVisibility();
   }
 
   function syncPanelHost(fromMediaChange) {
@@ -540,11 +552,13 @@
     } else if (!dom.panelsDrawer.open) {
       dom.panelsDrawer.showModal();
       dom.panelsDrawerClose.focus();
+      if (wsPanel) wsPanel.syncSideVisibility();
     }
   });
 
   dom.panelsDrawerClose.addEventListener('click', () => dom.panelsDrawer.close());
   dom.panelsDrawer.addEventListener('close', () => {
+    if (wsPanel) wsPanel.syncSideVisibility();
     if (drawerSkipFocusReturn) {
       drawerSkipFocusReturn = false;
       return;

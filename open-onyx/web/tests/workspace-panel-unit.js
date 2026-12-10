@@ -96,13 +96,16 @@
       'duplicate run_id silent'
     );
 
-    // 5. reasonText & headline
+    // 5. reasonText, headline & sideBadgeText
     assert(P.reasonText('not_git').includes('Not a Git'), 'reasonText not_git');
     assert(P.reasonText('busy').includes('busy'), 'reasonText busy');
     assert(P.headline({ available: false, reason: 'not_git' }).includes('Unavailable'), 'headline unavailable');
     assert(P.headline({ available: true, summary: { files: 0, added: 0, removed: 0, hidden: 0 } }) === 'Clean working tree', 'headline clean');
     const hl = P.headline({ available: true, summary: { files: 2, added: 14, removed: 3, hidden: 1, truncated: false } });
     assert(hl.includes('2 files changed') && hl.includes('+14') && hl.includes('1 hidden'), `headline populated: ${hl}`);
+    assert(P.sideBadgeText({ available: false, reason: 'not_git' }) === 'Unavailable', 'sideBadgeText unavailable');
+    assert(P.sideBadgeText({ available: true, summary: { files: 0, added: 0, removed: 0, hidden: 0 } }) === 'Clean', 'sideBadgeText clean');
+    assert(P.sideBadgeText({ available: true, summary: { files: 1, added: 4, removed: 2, hidden: 0 } }).includes('1 file (+4'), 'sideBadgeText dirty');
 
     // 6. rowSig
     const s1 = P.rowSig({ path: 'a.rs', status: 'modified', kind: 'text', fp: '1', added: 2, removed: 1 });

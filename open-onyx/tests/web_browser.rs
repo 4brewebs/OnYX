@@ -475,6 +475,55 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
     assert_eq!(closed_after["hasBody"], serde_json::json!(false));
     assert_eq!(closed_after["hasDiff"], serde_json::json!(false));
     assert_eq!(closed_after["csp"], serde_json::json!([]));
+
+    // Abrir sidebar desktop y panel lateral `#panel-workspace` -> carga perezosa + destrucción al cerrar.
+    let side_check = cdp
+        .eval(
+            r#"(async () => {
+                const panelsBtn = document.getElementById('panels-btn');
+                const panel = document.getElementById('panel-workspace');
+                const badge = document.getElementById('workspace-badge');
+                const badgeBefore = badge ? badge.textContent : '';
+                panelsBtn.click();
+                panel.querySelector('summary').click();
+                const deadline = Date.now() + 8000;
+                let row = null;
+                while (Date.now() < deadline) {
+                    row = panel.querySelector('details.ws-file[data-path="notes.txt"]');
+                    if (row) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                const hasRowOpen = Boolean(row);
+                const toggled = new Promise((resolve) =>
+                    panel.addEventListener('toggle', () => resolve(), { once: true })
+                );
+                panel.querySelector('summary').click();
+                await toggled;
+                return {
+                    badgeBefore,
+                    hasRowOpen,
+                    openAfterClose: panel.open,
+                    hasBodyAfterClose: Boolean(panel.querySelector('.ws-body')),
+                    csp: window.__onyxCspViolations || []
+                };
+            })()"#,
+        )
+        .expect("check ADE sidebar workspace panel");
+    assert!(
+        side_check["badgeBefore"]
+            .as_str()
+            .unwrap_or("")
+            .contains("1 file"),
+        "sidebar badge must reflect dirty file count: {side_check}"
+    );
+    assert_eq!(
+        side_check["hasRowOpen"],
+        serde_json::json!(true),
+        "{side_check}"
+    );
+    assert_eq!(side_check["openAfterClose"], serde_json::json!(false));
+    assert_eq!(side_check["hasBodyAfterClose"], serde_json::json!(false));
+    assert_eq!(side_check["csp"], serde_json::json!([]));
 }
 
 #[cfg(unix)]

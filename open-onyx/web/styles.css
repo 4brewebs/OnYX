@@ -3352,3 +3352,21 @@ details.ws-file > summary:hover {
     margin-inline-start: 0;
   }
 }
+/* ADE-style sidebar "On disk" panel integration */
+.side-workspace > .panel-body {
+  padding: 0;
+}
+
+.side-workspace .ws-body {
+  border-top: 0;
+  padding: 8px 10px 10px;
+  background: transparent;
+}
+
+.side-workspace .ws-path {
+  flex: 1 1 96px;
+}
+
+.side-workspace .ws-toolbar {
+  gap: 8px;
+}

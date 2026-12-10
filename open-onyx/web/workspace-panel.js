@@ -183,6 +183,25 @@
     return `${files} ${noun} changed ${counts}${trunc}${hid}`;
   }
 
+  function sideBadgeText(input) {
+    if (!input || typeof input !== 'object') {
+      return '\u2014';
+    }
+    if (input.available === false) {
+      return 'Unavailable';
+    }
+    const summary = input.summary && typeof input.summary === 'object' ? input.summary : input;
+    const files = Number(summary.files != null ? summary.files : input.total || 0);
+    const added = Number(summary.added || 0);
+    const removed = Number(summary.removed || 0);
+    const hidden = Number(summary.hidden || 0);
+    if (files === 0) {
+      return hidden > 0 ? `0 (${hidden} hidden)` : 'Clean';
+    }
+    const noun = files === 1 ? 'file' : 'files';
+    return `${files} ${noun} (+${added} \u2212${removed})`;
+  }
+
   function rowSig(file) {
     if (!file || typeof file !== 'object') return '';
     return [
@@ -440,10 +459,11 @@
     const getEntries = opts.getEntries;
     const announce = opts.announce;
     const onAuthExpired = opts.onAuthExpired;
+    const sidePanelOpt = opts.sidePanel || null;
 
     const announcer = lastRunAnnouncer(announce);
     const diffCache = lruCache(LRU_CAPACITY);
-    const diskBlocks = new Map(); // key `${agentId}:${boot}:${rev}` -> block state
+    const diskBlocks = new Map(); // key `${boot}:${rev}` -> block state
     const diskOpen = new Map(); // key -> boolean
 
     let currentAgentId = null;
@@ -456,6 +476,67 @@
     let currentBlock = null;
     let refreshCoalesceTimer = null;
     let scrubCoalesceTimer = null;
+
+    const sideBlock =
+      sidePanelOpt && sidePanelOpt.detailsEl && sidePanelOpt.bodyHostEl
+        ? {
+            key: '__side__',
+            isCurrent: true,
+            isSide: true,
+            historyEntry: null,
+            el: sidePanelOpt.detailsEl,
+            summaryEl: sidePanelOpt.detailsEl.querySelector('summary'),
+            headlineEl: null,
+            badgeEl: sidePanelOpt.badgeEl || null,
+            bodyParent: sidePanelOpt.bodyHostEl,
+            isHostVisible:
+              typeof sidePanelOpt.isHostVisible === 'function'
+                ? sidePanelOpt.isHostVisible
+                : () => true,
+            testsBadgeEl: null,
+            bodyEl: null,
+            refreshBtnEl: null,
+            toolbarMetaEl: null,
+            filesListEl: null,
+            statusNoteEl: null,
+            statusGen: new Generation(),
+            rows: new Map(),
+            lastStatus: null,
+          }
+        : null;
+
+    function isSideActive() {
+      return Boolean(
+        sideBlock &&
+          sideBlock.el.open &&
+          currentIsRoot &&
+          latestEvent &&
+          sideBlock.isHostVisible()
+      );
+    }
+
+    function updateSideSummary() {
+      if (!sideBlock) return;
+      if (!currentIsRoot) {
+        sideBlock.el.classList.add('hidden');
+        destroyBlockBody(sideBlock);
+        return;
+      }
+      sideBlock.el.classList.remove('hidden');
+      if (sideBlock.badgeEl) {
+        sideBlock.badgeEl.textContent = sideBadgeText(latestEvent);
+      }
+    }
+
+    if (sideBlock) {
+      sideBlock.el.addEventListener('toggle', () => {
+        if (isSideActive()) {
+          loadBlockStatus(sideBlock, false);
+        } else if (!sideBlock.el.open) {
+          destroyBlockBody(sideBlock);
+        }
+      });
+    }
 
     async function fetchJson(url, signal) {
       const res = await fetch(url, {
@@ -495,6 +576,9 @@
         if (currentBlock.el.parentNode) currentBlock.el.remove();
         currentBlock = null;
       }
+      if (sideBlock) {
+        destroyBlockBody(sideBlock);
+      }
     }
 
     function destroyBlockBody(blk) {
@@ -515,7 +599,15 @@
     }
 
     function updateBlockSummary(blk, eventOrEntry, lastRun) {
-      blk.headlineEl.textContent = headline(eventOrEntry);
+      if (blk.isSide) {
+        if (blk.badgeEl) {
+          blk.badgeEl.textContent = sideBadgeText(eventOrEntry);
+        }
+        return;
+      }
+      if (blk.headlineEl) {
+        blk.headlineEl.textContent = headline(eventOrEntry);
+      }
       if (blk.isCurrent) {
         const badge = formatTestsBadge(lastRun);
         if (badge) {
@@ -632,7 +724,11 @@
       filesList.className = 'ws-files';
 
       body.append(toolbar, note, filesList);
-      blk.el.appendChild(body);
+      if (blk.bodyParent) {
+        blk.bodyParent.replaceChildren(body);
+      } else {
+        blk.el.appendChild(body);
+      }
       blk.bodyEl = body;
       blk.refreshBtnEl = refreshBtn;
       blk.toolbarMetaEl = meta;
@@ -937,7 +1033,21 @@
         if (currentBlock && currentBlock.el.open) {
           loadBlockStatus(currentBlock, false);
         }
+        if (isSideActive()) {
+          loadBlockStatus(sideBlock, false);
+        }
       }, COALESCE_MS);
+    }
+
+    function syncSideVisibility() {
+      if (!sideBlock) return;
+      if (isSideActive()) {
+        if (!sideBlock.bodyEl) {
+          loadBlockStatus(sideBlock, false);
+        }
+      } else if (sideBlock.bodyEl) {
+        destroyBlockBody(sideBlock);
+      }
     }
 
     function placeWorkspaceBlocks(focused) {
@@ -955,8 +1065,11 @@
 
       if (!currentIsRoot || !latestEvent) {
         if (currentSlot.childNodes.length) currentSlot.replaceChildren();
+        updateSideSummary();
         return;
       }
+
+      updateSideSummary();
 
       const boot = latestEvent.boot || '';
       const curRev = latestEvent.rev || 0;
@@ -1040,8 +1153,10 @@
 
       placeWorkspaceBlocks(focused);
 
-      if (revChanged && currentBlock && currentBlock.el.open) {
+      if (revChanged && ((currentBlock && currentBlock.el.open) || isSideActive())) {
         scheduleOpenRefresh();
+      } else if (isSideActive() && sideBlock && !sideBlock.bodyEl) {
+        loadBlockStatus(sideBlock, false);
       }
     }
 
@@ -1064,12 +1179,19 @@
         }
       }
 
-      if (cursorMoved && currentBlock && currentBlock.el.open) {
+      if (sideBlock && currentIsRoot && sideBlock.refreshBtnEl) {
+        sideBlock.refreshBtnEl.classList.toggle('hidden', currentFrozen);
+      }
+
+      if (cursorMoved && ((currentBlock && currentBlock.el.open) || isSideActive())) {
         if (scrubCoalesceTimer) clearTimeout(scrubCoalesceTimer);
         scrubCoalesceTimer = setTimeout(() => {
           scrubCoalesceTimer = null;
           if (currentBlock && currentBlock.el.open) {
             loadBlockStatus(currentBlock, false);
+          }
+          if (isSideActive()) {
+            loadBlockStatus(sideBlock, false);
           }
         }, COALESCE_MS);
       }
@@ -1079,6 +1201,7 @@
       onWorkspaceEvent,
       onState,
       placeWorkspaceBlocks,
+      syncSideVisibility,
       getCurrentBlock: () => currentBlock,
       clearAll: clearAllForBootOrAgent,
     };
@@ -1096,6 +1219,7 @@
       lastRunAnnouncer,
       reasonText,
       headline,
+      sideBadgeText,
       rowSig,
       Generation,
       lruCache,
