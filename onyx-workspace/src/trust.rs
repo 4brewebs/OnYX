@@ -443,7 +443,10 @@ fn write_trust_records(path: &Path, records: &[WorkspaceTrustRecord]) -> Result<
 }
 
 fn escape_toml_string(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn parse_quoted_toml_string(raw: &str) -> Result<String, String> {
@@ -478,4 +481,63 @@ fn parse_quoted_toml_string(raw: &str) -> Result<String, String> {
         return Ok(out);
     }
     Err(format!("expected quoted string, found `{trimmed}`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_store_toml_round_trips_newlines_and_carriage_returns() {
+        let dir =
+            std::env::temp_dir().join(format!("onyx_trust_unit_escape_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("trusted_workspaces.toml");
+
+        let records = vec![
+            WorkspaceTrustRecord {
+                root: "/tmp/good".to_string(),
+                config_blake3: Some("a".repeat(64)),
+                sprout_blake3: None,
+                trusted_at: 1,
+            },
+            WorkspaceTrustRecord {
+                root: "/tmp/odd\nroot = \"x\"".to_string(),
+                config_blake3: Some("b".repeat(64)),
+                sprout_blake3: None,
+                trusted_at: 2,
+            },
+            WorkspaceTrustRecord {
+                root: "/tmp/odd\rdir".to_string(),
+                config_blake3: Some("c".repeat(64)),
+                sprout_blake3: None,
+                trusted_at: 3,
+            },
+            WorkspaceTrustRecord {
+                root: "/tmp/a\n[[workspace]]\nroot = \"x\"".to_string(),
+                config_blake3: Some("d".repeat(64)),
+                sprout_blake3: None,
+                trusted_at: 4,
+            },
+            WorkspaceTrustRecord {
+                root: "/tmp/we\"ird\\#\tdir".to_string(),
+                config_blake3: Some("e".repeat(64)),
+                sprout_blake3: None,
+                trusted_at: 5,
+            },
+        ];
+
+        write_trust_records(&store, &records).unwrap();
+        let loaded = load_trust_records(&store).expect("store must stay readable");
+        let roots: Vec<_> = loaded.iter().map(|r| r.root.as_str()).collect();
+        let expected: Vec<_> = records.iter().map(|r| r.root.as_str()).collect();
+        assert_eq!(roots, expected);
+        assert!(
+            !roots.contains(&"x"),
+            "forged root `x` must not appear: {roots:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

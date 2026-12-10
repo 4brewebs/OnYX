@@ -333,7 +333,6 @@ fn workspace_path_with_quote_backslash_and_hash_round_trips() {
 /// ilegible: se pierde la confianza de TODOS los workspaces y no se puede confiar ninguno más.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: escape_toml_string no escapa \\n/\\r; un workspace con salto de línea en la ruta corrompe trusted_workspaces.toml y revoca la confianza de todos los demás (onyx-workspace/src/trust.rs:419, :445-447)"]
 fn workspace_path_with_newline_does_not_corrupt_the_store() {
     let env = Env::new("newline");
     let good = env.workspace("good");
@@ -343,7 +342,22 @@ fn workspace_path_with_newline_does_not_corrupt_the_store() {
 
     let odd = env.workspace("odd\nroot = \"x\"");
     write_config(&odd, "a = 1\n");
-    let _ = trust_workspace(&odd, Some(&env.store()));
+    trust_workspace(&odd, Some(&env.store())).unwrap();
+
+    assert_eq!(
+        eval(&env, &odd).status,
+        WorkspaceTrustStatus::Trusted,
+        "odd workspace with newline must evaluate as trusted"
+    );
+    let listed: Vec<_> = list_trusted_workspaces(Some(&env.store()))
+        .unwrap()
+        .into_iter()
+        .map(|r| r.root)
+        .collect();
+    assert!(
+        listed.contains(&normalize_workspace_key(&odd)),
+        "listed roots must preserve the newline intact: {listed:?}"
+    );
 
     assert_eq!(
         eval(&env, &good).status,
@@ -357,4 +371,37 @@ fn workspace_path_with_newline_does_not_corrupt_the_store() {
         trust_workspace(&other, Some(&env.store())).is_ok(),
         "the store must stay writable"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_path_with_carriage_return_round_trips() {
+    let env = Env::new("cr");
+    let ws = env.workspace("odd\rdir");
+    write_config(&ws, "a = 1\n");
+    trust_workspace(&ws, Some(&env.store())).unwrap();
+
+    let records = list_trusted_workspaces(Some(&env.store())).unwrap();
+    let roots: Vec<_> = records.into_iter().map(|r| r.root).collect();
+    assert_eq!(roots, vec![normalize_workspace_key(&ws)]);
+    assert_eq!(eval(&env, &ws).status, WorkspaceTrustStatus::Trusted);
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_path_cannot_forge_a_second_record() {
+    let env = Env::new("forge");
+    let ws = env.workspace("a\n[[workspace]]\nroot = \"x\"");
+    write_config(&ws, "a = 1\n");
+    trust_workspace(&ws, Some(&env.store())).unwrap();
+
+    let records = list_trusted_workspaces(Some(&env.store())).unwrap();
+    let roots: Vec<_> = records.into_iter().map(|r| r.root).collect();
+    assert_eq!(roots.len(), 1, "must list exactly one record: {roots:?}");
+    assert_eq!(roots[0], normalize_workspace_key(&ws));
+    assert!(
+        !roots.iter().any(|r| r == "x"),
+        "forged root `x` must not appear: {roots:?}"
+    );
+    assert_eq!(eval(&env, &ws).status, WorkspaceTrustStatus::Trusted);
 }

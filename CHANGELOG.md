@@ -4,6 +4,10 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+### Fixed (`onyx-workspace` — FIX-103: escape line breaks in trust store TOML)
+
+- **Trust store writer escapes `\n` and `\r` (`onyx-workspace/src/trust.rs`)**: `escape_toml_string` now escapes line feeds (`\n`) and carriage returns (`\r`) after `\` and `"` when writing `root = "..."` entries to `trusted_workspaces.toml`, so a workspace path with a line break no longer corrupts `trusted_workspaces.toml`, cannot forge additional `[[workspace]]` records, and round-trips identically through the existing reader. Already-corrupt stores keep failing closed without being overwritten.
+
 ### Security (`onyx-workspace` — FIX-102: hardened checkpoint git)
 
 - **Checkpoint and restore git no longer runs repository-controlled programs (`onyx-workspace/src/state.rs`)**: every git process run by checkpoint capture and restore goes through a hardened `git_cmd` helper plus per-repository filter neutralization:
