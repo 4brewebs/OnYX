@@ -17,7 +17,7 @@ use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -1181,13 +1181,16 @@ fn generate_boot_id() -> Result<String, String> {
 }
 
 struct WatchState {
-    pending: bool,
+    pending_urgent: bool,
+    pending_tick: bool,
+    dirty: bool,
     pending_cause: Option<WsCause>,
-    pending_tick: u64,
+    pending_tick_num: u64,
     request_seq: u64,
     completed_seq: u64,
     rev: u64,
     snapshot: Option<Arc<LiveSnapshot>>,
+    last_tick_run_at: Option<Instant>,
     last_computed_at: Option<Instant>,
 }
 
@@ -1197,6 +1200,7 @@ pub struct WorkspaceWatch {
     state: Arc<Mutex<WatchState>>,
     cv: Arc<Condvar>,
     git_lock: Arc<Mutex<()>>,
+    sse_clients: Arc<AtomicUsize>,
     quit: Arc<AtomicBool>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -1206,6 +1210,7 @@ impl WorkspaceWatch {
         workspace_root: Option<PathBuf>,
         policy: Option<WorkspacePolicy>,
         quit: Arc<AtomicBool>,
+        sse_clients: Arc<AtomicUsize>,
     ) -> Result<Arc<Self>, String> {
         let boot = generate_boot_id()?;
         let compute: Box<dyn Fn(&WsView) -> StatusResult + Send> = Box::new(move |view| {
@@ -1215,7 +1220,14 @@ impl WorkspaceWatch {
             let runner = GitRunner::new(root.clone());
             compute_status(&runner, policy.as_ref(), view)
         });
-        Self::spawn_with(boot, quit, compute, Box::new(Instant::now))
+        Self::spawn_with_viewers(
+            boot,
+            quit,
+            sse_clients,
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            compute,
+            Box::new(Instant::now),
+        )
     }
 
     pub fn spawn_with(
@@ -1224,14 +1236,35 @@ impl WorkspaceWatch {
         compute: Box<dyn Fn(&WsView) -> StatusResult + Send>,
         clock: Box<dyn Fn() -> Instant + Send>,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_with_viewers(
+            boot,
+            quit,
+            Arc::new(AtomicUsize::new(1)),
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            compute,
+            clock,
+        )
+    }
+
+    pub fn spawn_with_viewers(
+        boot: String,
+        quit: Arc<AtomicBool>,
+        sse_clients: Arc<AtomicUsize>,
+        tick_min_interval: Duration,
+        compute: Box<dyn Fn(&WsView) -> StatusResult + Send>,
+        clock: Box<dyn Fn() -> Instant + Send>,
+    ) -> Result<Arc<Self>, String> {
         let state = Arc::new(Mutex::new(WatchState {
-            pending: false,
+            pending_urgent: false,
+            pending_tick: false,
+            dirty: false,
             pending_cause: None,
-            pending_tick: 0,
+            pending_tick_num: 0,
             request_seq: 0,
             completed_seq: 0,
             rev: 0,
             snapshot: None,
+            last_tick_run_at: None,
             last_computed_at: None,
         }));
         let cv = Arc::new(Condvar::new());
@@ -1247,23 +1280,47 @@ impl WorkspaceWatch {
             .name("onyx-ws-watch".into())
             .spawn(move || {
                 loop {
-                    let target_seq = {
+                    let (target_seq, cause_ran) = {
                         let mut guard = match w_state.lock() {
                             Ok(g) => g,
                             Err(poisoned) => poisoned.into_inner(),
                         };
-                        while !guard.pending && !w_quit.load(Ordering::Acquire) {
+                        loop {
+                            if w_quit.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if guard.pending_urgent {
+                                guard.pending_urgent = false;
+                                guard.pending_tick = false;
+                                guard.dirty = false;
+                                let cause = guard.pending_cause.take().unwrap_or(WsCause::Fresh);
+                                break (guard.request_seq, cause);
+                            }
+                            if guard.pending_tick {
+                                let now = clock();
+                                let wait_for = match guard.last_tick_run_at {
+                                    None => Duration::ZERO,
+                                    Some(prev) => tick_min_interval
+                                        .saturating_sub(now.saturating_duration_since(prev)),
+                                };
+                                if wait_for.is_zero() {
+                                    guard.pending_tick = false;
+                                    guard.dirty = false;
+                                    let cause = guard.pending_cause.take().unwrap_or(WsCause::Tick);
+                                    break (guard.request_seq, cause);
+                                }
+                                let (next_guard, _) = match w_cv.wait_timeout(guard, wait_for) {
+                                    Ok(pair) => pair,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                guard = next_guard;
+                                continue;
+                            }
                             guard = match w_cv.wait(guard) {
                                 Ok(g) => g,
                                 Err(poisoned) => poisoned.into_inner(),
                             };
                         }
-                        if w_quit.load(Ordering::Acquire) {
-                            break;
-                        }
-                        guard.pending = false;
-                        let _cause = guard.pending_cause.take();
-                        guard.request_seq
                     };
 
                     // Un solo proceso git del panel a la vez.
@@ -1296,6 +1353,9 @@ impl WorkspaceWatch {
                         json,
                     }));
                     guard.last_computed_at = Some(now);
+                    if cause_ran == WsCause::Tick {
+                        guard.last_tick_run_at = Some(now);
+                    }
                     if target_seq > guard.completed_seq {
                         guard.completed_seq = target_seq;
                     }
@@ -1309,6 +1369,7 @@ impl WorkspaceWatch {
             state,
             cv,
             git_lock,
+            sse_clients,
             quit,
             worker: Mutex::new(Some(handle)),
         }))
@@ -1322,17 +1383,69 @@ impl WorkspaceWatch {
         &self.git_lock
     }
 
-    /// Nunca bloquea en I/O: solo adquiere el mutex de estado, marca pendiente y notifica.
+    /// Nunca bloquea en I/O: solo adquiere el mutex de estado, marca campos y notifica.
     pub fn trigger(&self, cause: WsCause, session_tick: u64) {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.pending = true;
-        guard.pending_cause = Some(cause);
-        guard.pending_tick = session_tick;
-        guard.request_seq = guard.request_seq.saturating_add(1);
-        self.cv.notify_all();
+        match cause {
+            WsCause::Initial | WsCause::Fresh => {
+                guard.dirty = false;
+                guard.pending_urgent = true;
+                guard.pending_cause = Some(cause);
+                guard.pending_tick_num = session_tick;
+                guard.request_seq = guard.request_seq.saturating_add(1);
+                self.cv.notify_one();
+            }
+            WsCause::Tool | WsCause::Rewind => {
+                if self.sse_clients.load(Ordering::Acquire) == 0 {
+                    guard.dirty = true;
+                    guard.pending_cause = Some(cause);
+                    guard.pending_tick_num = session_tick;
+                } else {
+                    guard.dirty = false;
+                    guard.pending_urgent = true;
+                    guard.pending_cause = Some(cause);
+                    guard.pending_tick_num = session_tick;
+                    guard.request_seq = guard.request_seq.saturating_add(1);
+                    self.cv.notify_one();
+                }
+            }
+            WsCause::Tick => {
+                if self.sse_clients.load(Ordering::Acquire) == 0 {
+                    guard.dirty = true;
+                    guard.pending_tick_num = session_tick;
+                    if guard.pending_cause.is_none() {
+                        guard.pending_cause = Some(WsCause::Tick);
+                    }
+                } else {
+                    guard.dirty = false;
+                    guard.pending_tick = true;
+                    guard.pending_tick_num = session_tick;
+                    if !guard.pending_urgent {
+                        guard.pending_cause = Some(WsCause::Tick);
+                    }
+                    guard.request_seq = guard.request_seq.saturating_add(1);
+                    self.cv.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Llamado al conectarse un cliente SSE del chat: si estaba sucio o sin foto, recomputa.
+    pub fn on_subscriber_connected(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.dirty || guard.snapshot.is_none() {
+            guard.dirty = false;
+            guard.pending_urgent = true;
+            guard.pending_cause = Some(WsCause::Initial);
+            guard.request_seq = guard.request_seq.saturating_add(1);
+            self.cv.notify_one();
+        }
     }
 
     pub fn current(&self) -> Option<Arc<LiveSnapshot>> {
@@ -1343,28 +1456,30 @@ impl WorkspaceWatch {
         guard.snapshot.clone()
     }
 
-    /// Devuelve el último resultado cacheado si existe; si aún no se ha calculado ninguno,
-    /// dispara `WsCause::Initial` y espera hasta `wait`.
+    /// Devuelve el último resultado cacheado si existe y no está sucio (D-20);
+    /// si no existe o está sucio (disparadores llegados sin clientes SSE), recomputa como `fresh=1`.
     pub fn initial_or_current(&self, wait: Duration) -> Option<Arc<LiveSnapshot>> {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(ref snap) = guard.snapshot {
-            return Some(Arc::clone(snap));
+        if guard.snapshot.is_some() && !guard.dirty {
+            return guard.snapshot.clone();
         }
-        if !guard.pending {
-            guard.pending = true;
-            guard.pending_cause = Some(WsCause::Initial);
-            guard.request_seq = guard.request_seq.saturating_add(1);
-            self.cv.notify_all();
-        }
-        let target_seq = guard.request_seq.max(1);
+        let cause = if guard.snapshot.is_none() {
+            WsCause::Initial
+        } else {
+            WsCause::Fresh
+        };
+        guard.dirty = false;
+        guard.pending_urgent = true;
+        guard.pending_cause = Some(cause);
+        guard.request_seq = guard.request_seq.saturating_add(1);
+        let target_seq = guard.request_seq;
+        self.cv.notify_one();
+
         let deadline = Instant::now() + wait;
-        while guard.snapshot.is_none()
-            && guard.completed_seq < target_seq
-            && !self.quit.load(Ordering::Acquire)
-        {
+        while guard.completed_seq < target_seq && !self.quit.load(Ordering::Acquire) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -1388,11 +1503,12 @@ impl WorkspaceWatch {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.pending = true;
+        guard.dirty = false;
+        guard.pending_urgent = true;
         guard.pending_cause = Some(WsCause::Fresh);
         guard.request_seq = guard.request_seq.saturating_add(1);
         let target_seq = guard.request_seq;
-        self.cv.notify_all();
+        self.cv.notify_one();
 
         let deadline = Instant::now() + wait;
         while guard.completed_seq < target_seq && !self.quit.load(Ordering::Acquire) {
@@ -1410,6 +1526,11 @@ impl WorkspaceWatch {
             }
         }
         guard.snapshot.clone()
+    }
+
+    #[cfg(test)]
+    fn notify_clock(&self) {
+        self.cv.notify_all();
     }
 
     pub fn notify_shutdown(&self) {
@@ -2547,5 +2668,255 @@ mod tests {
         let scrubbed = scrub_secrets("key = sk-abcdefghijklmnopqrstuvwxyz");
         assert!(scrubbed.contains("[REDACTED]"));
         assert!(!scrubbed.contains(WS_REDACTION_MARK));
+    }
+
+    fn wait_calls(calls: &AtomicU64, want: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if calls.load(Ordering::SeqCst) >= want {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        calls.load(Ordering::SeqCst) >= want
+    }
+
+    #[test]
+    fn tick_triggers_are_rate_limited_to_one_per_interval() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let viewers = Arc::new(AtomicUsize::new(1));
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_cl = Arc::clone(&now);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+
+        let watch = WorkspaceWatch::spawn_with_viewers(
+            "aaaa0000bbbb1111".to_string(),
+            Arc::clone(&quit),
+            viewers,
+            Duration::from_millis(1000),
+            Box::new(move |_| {
+                let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(n, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(move || *now_cl.lock().unwrap()),
+        )
+        .unwrap();
+
+        // 1er tick en t=0 corre inmediatamente.
+        watch.trigger(WsCause::Tick, 1);
+        assert!(wait_calls(&calls, 1, Duration::from_secs(1)));
+
+        // 9 ticks más dentro de la ventana de 1 s quedan coalescidos.
+        for t in 2..=10 {
+            *now.lock().unwrap() += Duration::from_millis(80);
+            watch.trigger(WsCause::Tick, t);
+        }
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "ticks inside the 1s window must not run early"
+        );
+
+        // Al cumplirse el intervalo de 1 s, se ejecuta una sola recomputación coalescida.
+        *now.lock().unwrap() += Duration::from_millis(500);
+        watch.notify_clock();
+        assert!(wait_calls(&calls, 2, Duration::from_secs(1)));
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn tool_trigger_is_urgent_and_bypasses_interval() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let viewers = Arc::new(AtomicUsize::new(1));
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_cl = Arc::clone(&now);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+
+        let watch = WorkspaceWatch::spawn_with_viewers(
+            "aaaa0000bbbb2222".to_string(),
+            Arc::clone(&quit),
+            viewers,
+            Duration::from_secs(10),
+            Box::new(move |_| {
+                let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(n, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(move || *now_cl.lock().unwrap()),
+        )
+        .unwrap();
+
+        // Un Tick deja abierta la ventana de 10 s.
+        watch.trigger(WsCause::Tick, 1);
+        assert!(wait_calls(&calls, 1, Duration::from_secs(1)));
+
+        // Sin avanzar el reloj, un trigger Tool salta la ventana inmediatamente.
+        watch.trigger(WsCause::Tool, 1);
+        assert!(
+            wait_calls(&calls, 2, Duration::from_secs(1)),
+            "Tool trigger must bypass tick interval"
+        );
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn trigger_during_run_causes_exactly_one_rerun() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let viewers = Arc::new(AtomicUsize::new(1));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_cl = Arc::clone(&entered);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_cl = Arc::clone(&release);
+
+        let watch = WorkspaceWatch::spawn_with_viewers(
+            "aaaa0000bbbb3333".to_string(),
+            Arc::clone(&quit),
+            viewers,
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            Box::new(move |_| {
+                let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    {
+                        let (l, cv) = &*entered_cl;
+                        *l.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (l, cv) = &*release_cl;
+                    let mut ok = l.lock().unwrap();
+                    while !*ok {
+                        ok = cv.wait(ok).unwrap();
+                    }
+                }
+                fake_result(n, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        watch.trigger(WsCause::Tool, 1);
+        {
+            let (l, cv) = &*entered;
+            let mut started = l.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*started && Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let (next, _) = cv.wait_timeout(started, rem).unwrap();
+                started = next;
+            }
+            assert!(*started, "first run never started");
+        }
+
+        // Tres triggers durante la ejecución activa → exactamente 1 rerun al terminar.
+        watch.trigger(WsCause::Tool, 2);
+        watch.trigger(WsCause::Tool, 3);
+        watch.trigger(WsCause::Tick, 4);
+
+        {
+            let (l, cv) = &*release;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        assert!(wait_calls(&calls, 2, Duration::from_secs(2)));
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "multiple triggers during a run must coalesce into exactly one rerun"
+        );
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn no_subscribers_marks_dirty_and_connect_recomputes() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let viewers = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+
+        let watch = WorkspaceWatch::spawn_with_viewers(
+            "aaaa0000bbbb4444".to_string(),
+            Arc::clone(&quit),
+            Arc::clone(&viewers),
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            Box::new(move |_| {
+                let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(n, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        for i in 0..5 {
+            watch.trigger(WsCause::Tool, i);
+        }
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "idle server with 0 SSE clients must not run recomputations"
+        );
+
+        viewers.store(1, Ordering::Release);
+        watch.on_subscriber_connected();
+        assert!(wait_calls(&calls, 1, Duration::from_secs(2)));
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn status_request_while_dirty_recomputes() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let viewers = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+
+        let watch = WorkspaceWatch::spawn_with_viewers(
+            "aaaa0000bbbb5555".to_string(),
+            Arc::clone(&quit),
+            viewers,
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            Box::new(move |_| {
+                let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(n, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        let s1 = watch.initial_or_current(Duration::from_secs(2)).unwrap();
+        assert_eq!(s1.rev, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Con 0 suscriptores SSE, un trigger marca `dirty` sin ejecutar git todavía.
+        watch.trigger(WsCause::Tool, 1);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // D-20: una petición de status sin `fresh` estando dirty recomputa.
+        let s2 = watch.initial_or_current(Duration::from_secs(2)).unwrap();
+        assert_eq!(s2.rev, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
     }
 }
