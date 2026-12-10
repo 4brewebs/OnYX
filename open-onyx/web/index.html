@@ -63,6 +63,12 @@
           popovertarget="session-menu"
           title="Context window usage — open Session menu"
         >◔ ctx 0%</button>
+        <button
+          id="stop-btn"
+          type="button"
+          class="pill pill-danger hidden"
+          title="Interrupt active subagent or current turn (/cancel)"
+        >■ Stop</button>
       </div>
 
       <div class="topbar-actions">
@@ -203,7 +209,6 @@
             >Type a goal or slash command below.</button>
           </div>
           <div class="agent-banner-actions">
-            <button id="stop-btn" type="button" class="chip-btn chip-btn-stop hidden" title="Interrupt active subagent or current turn (/cancel)">Stop</button>
             <button
               id="chat-actions-btn"
               type="button"

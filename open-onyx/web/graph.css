@@ -406,6 +406,11 @@ body {
   overflow: auto;
   -webkit-overflow-scrolling: touch;
   padding: 0.6rem;
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--gb-ink-3) 20%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
 }
 
 .gb-grid {
@@ -473,8 +478,8 @@ body {
 .gb-colhead,
 .gb-rowhead,
 .gb-gridcell {
-  border-inline-end: 1px solid var(--gb-border);
-  border-block-end: 1px solid var(--gb-border);
+  border-inline-end: 1px solid color-mix(in oklab, var(--gb-border) 72%, transparent);
+  border-block-end: 1px solid color-mix(in oklab, var(--gb-border) 72%, transparent);
 }
 
 .gb-grid-corner,
@@ -487,6 +492,7 @@ body {
   padding: 0.45rem 0.55rem;
   font-size: 12px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -515,6 +521,7 @@ body {
 .gb-gridcell.is-viewing {
   border: 2px dashed var(--gb-accent);
   background: var(--gb-accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--gb-accent) 28%, transparent);
 }
 
 .gb-colhead.is-now,
@@ -632,6 +639,7 @@ body {
 .gb-list-btn[aria-current='true'] {
   outline: 3px solid var(--gb-accent);
   outline-offset: 1px;
+  box-shadow: 0 0 0 5px var(--gb-accent-soft);
 }
 
 .gb-node[data-dim='true'],
@@ -1238,6 +1246,28 @@ body {
 }
 
 /* ── Reduced motion (`getAnimations()` === []) ────────────────────────────── */
+@media (prefers-reduced-motion: no-preference) {
+  .gb-insp-sheet[open],
+  .gb-confirm[open] {
+    transition:
+      opacity 160ms ease,
+      transform 160ms ease,
+      display 160ms allow-discrete,
+      overlay 160ms allow-discrete;
+  }
+
+  @starting-style {
+    .gb-insp-sheet[open] {
+      opacity: 0;
+      transform: translateY(14px);
+    }
+    .gb-confirm[open] {
+      opacity: 0;
+      transform: scale(0.98);
+    }
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
