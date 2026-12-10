@@ -601,6 +601,17 @@ impl Cdp {
             .cloned()
             .unwrap_or(Value::Null))
     }
+
+    /// Drena los eventos CDP acumulados hasta el momento sin bloquear.
+    pub fn drain_events(&mut self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.buffered_events.drain(..).collect();
+        while let Ok(Ok(frame)) = self.rx.try_recv() {
+            if frame.get("method").is_some() {
+                out.push(frame);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(unix)]

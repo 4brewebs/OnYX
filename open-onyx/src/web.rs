@@ -82,6 +82,7 @@ const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
 const ASSET_INDEX_HTML: &str = include_str!("../web/index.html");
 const ASSET_STYLES_CSS: &str = include_str!("../web/styles.css");
 const ASSET_APP_JS: &str = include_str!("../web/app.js");
+const ASSET_WORKSPACE_PANEL_JS: &str = include_str!("../web/workspace-panel.js");
 const ASSET_GRAPH_HTML: &str = include_str!("../web/graph.html");
 const ASSET_GRAPH_JS: &str = include_str!("../web/graph.js");
 const ASSET_GRAPH_CSS: &str = include_str!("../web/graph.css");
@@ -2480,6 +2481,18 @@ fn dispatch_http_request<W: Write>(
                 )?;
                 return Ok(None);
             }
+            "/workspace-panel.js" => {
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ASSET_WORKSPACE_PANEL_JS.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
             // SDD-12 Fase 3: visor Glass-Box aislado (misma CSP estricta de `/`).
             "/graph" | "/graph.html" => {
                 write_public_asset_response(
@@ -4233,6 +4246,7 @@ fn is_public_route(path: &str) -> bool {
         "/" | "/index.html"
             | "/styles.css"
             | "/app.js"
+            | "/workspace-panel.js"
             | "/graph"
             | "/graph.html"
             | "/graph.js"

@@ -210,3 +210,375 @@ fn cdp_hello_roundtrip() {
         }
     }
 }
+
+#[test]
+fn workspace_panel_unit_helpers_pass_under_csp() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+
+    let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("tests")
+        .join("workspace-panel-unit.html");
+    let url = file_url(&page, None).unwrap();
+    let result = run_level_h(&chrome, &url)
+        .expect("workspace-panel-unit.html must pass under production CSP + Trusted Types");
+    assert_eq!(result["ok"], serde_json::json!(true));
+    assert_eq!(result["cspViolations"], serde_json::json!([]));
+    assert!(
+        result["passed"].as_u64().unwrap_or(0) >= 20,
+        "expected >= 20 passing assertions in workspace-panel-unit.js: {result}"
+    );
+}
+
+#[cfg(unix)]
+fn init_dirty_secret_repo(ws: &Path) {
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(ws)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("spawn git");
+        assert!(st.success(), "git {args:?} failed with {st}");
+    };
+    run_git(&["init", "-q"]);
+    fs::write(ws.join("notes.txt"), "hello world\n").unwrap();
+    run_git(&["add", "notes.txt"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let wide = "wide_token_segment_".repeat(12);
+    let dirty =
+        format!("hello world\napi_key = \"sk-abcdefghijklmnopqrstuvwxyz1234567890\"\n{wide}\n");
+    fs::write(ws.join("notes.txt"), dirty).unwrap();
+}
+
+#[cfg(unix)]
+fn login_and_reload_with_csp_probe(cdp: &mut common_browser::Cdp, url: &str, api_key: &str) {
+    cdp.navigate(url).expect("initial navigate");
+    let login_expr = format!(
+        r#"(async () => {{
+            const r = await fetch('/api/v1/auth/login', {{
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ api_key: {key} }})
+            }});
+            return r.status;
+        }})()"#,
+        key = serde_json::to_string(api_key).unwrap()
+    );
+    let status = cdp.eval(&login_expr).expect("login fetch");
+    assert_eq!(status, serde_json::json!(200), "login must succeed");
+
+    cdp.call_session("Network.enable", serde_json::json!({}))
+        .expect("Network.enable");
+    cdp.call_session(
+        "Page.addScriptToEvaluateOnNewDocument",
+        serde_json::json!({
+            "source": "window.__onyxCspViolations = []; window.addEventListener('securitypolicyviolation', (e) => window.__onyxCspViolations.push(e.violatedDirective || e.effectiveDirective || 'violation'));"
+        }),
+    )
+    .expect("install CSP probe");
+    cdp.navigate(url).expect("authenticated reload");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+
+    let srv = common_web::ServeGuard::start_with(
+        "ws_chat_block_lazy",
+        common_web::ServeOpts {
+            prepare: Some(&init_dirty_secret_repo),
+            ..Default::default()
+        },
+    );
+    let url = format!("http://{}/", srv.addr);
+    let mut cdp = common_browser::Cdp::launch(&chrome).expect("launch Chrome CDP");
+    login_and_reload_with_csp_probe(&mut cdp, &url, &srv.api_key);
+
+    // Esperar al bloque `.ws-current` creado al llegar `event: workspace` + `event: state`.
+    let closed_state = cdp
+        .eval(
+            r#"(async () => {
+                const deadline = Date.now() + 8000;
+                while (Date.now() < deadline) {
+                    const blk = document.querySelector('details.ws-block.ws-current');
+                    if (blk) {
+                        const msgs = document.getElementById('messages');
+                        const classes = Array.from(msgs.children).map((c) => c.id || c.className);
+                        const srStatus = (document.getElementById('sr-status') || {}).textContent || '';
+                        const srAlert = (document.getElementById('sr-alert') || {}).textContent || '';
+                        return {
+                            found: true,
+                            open: blk.open,
+                            hasBody: Boolean(blk.querySelector('.ws-body')),
+                            headline: (blk.querySelector('.ws-headline') || {}).textContent || '',
+                            slots: classes,
+                            srStatus: srStatus.trim(),
+                            srAlert: srAlert.trim(),
+                            csp: window.__onyxCspViolations || []
+                        };
+                    }
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                return { found: false };
+            })()"#,
+        )
+        .expect("wait for .ws-current");
+
+    assert_eq!(
+        closed_state["found"],
+        serde_json::json!(true),
+        "block missing: {closed_state}"
+    );
+    assert_eq!(
+        closed_state["open"],
+        serde_json::json!(false),
+        "block must boot closed"
+    );
+    assert_eq!(
+        closed_state["hasBody"],
+        serde_json::json!(false),
+        "closed block must have no .ws-body"
+    );
+    assert_eq!(
+        closed_state["slots"],
+        serde_json::json!(["messages-history", "ws-current-slot", "live-activity-slot"]),
+        "#messages slot order must be [history, ws-current-slot, liveSlot]"
+    );
+    assert_eq!(
+        closed_state["srStatus"],
+        serde_json::json!(""),
+        "workspace block arrival must not announce in #sr-status"
+    );
+    assert_eq!(
+        closed_state["srAlert"],
+        serde_json::json!(""),
+        "workspace block arrival must not announce in #sr-alert"
+    );
+    assert_eq!(closed_state["csp"], serde_json::json!([]));
+
+    // Mientras está cerrado, 0 peticiones a /api/v1/workspace/*
+    let events = cdp.drain_events();
+    let ws_requests: Vec<String> = events
+        .iter()
+        .filter(|ev| ev.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent"))
+        .filter_map(|ev| {
+            ev.get("params")
+                .and_then(|p| p.get("request"))
+                .and_then(|r| r.get("url"))
+                .and_then(|u| u.as_str())
+                .map(|s| s.to_string())
+        })
+        .filter(|u| u.contains("/api/v1/workspace/"))
+        .collect();
+    assert!(
+        ws_requests.is_empty(),
+        "closed block must issue 0 /api/v1/workspace/* requests, saw: {ws_requests:?}"
+    );
+
+    // Abrir bloque -> abrir fila `notes.txt` -> comprobar redacción y ausencia del secreto crudo.
+    let opened = cdp
+        .eval(
+            r#"(async () => {
+                const blk = document.querySelector('details.ws-block.ws-current');
+                blk.querySelector('summary').click();
+                const deadline = Date.now() + 8000;
+                let row = null;
+                while (Date.now() < deadline) {
+                    row = blk.querySelector('details.ws-file[data-path="notes.txt"]');
+                    if (row) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                if (!row) return { stage: 'no_row' };
+                row.querySelector('summary').click();
+                while (Date.now() < deadline) {
+                    if (row.querySelector('.ws-diff')) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                const banner = row.querySelector('.ws-redacted-banner');
+                const redacted = row.querySelector('.ws-redacted');
+                const fullText = document.body.textContent || '';
+                const fullHtml = document.documentElement.outerHTML || '';
+                return {
+                    stage: 'diff_loaded',
+                    hasDiff: Boolean(row.querySelector('.ws-diff')),
+                    bannerText: banner ? banner.textContent : '',
+                    redactedAria: redacted ? redacted.getAttribute('aria-label') : '',
+                    rawSecretInText: fullText.includes('sk-abcdefghijklmnopqrstuvwxyz1234567890'),
+                    rawSecretInHtml: fullHtml.includes('sk-abcdefghijklmnopqrstuvwxyz1234567890'),
+                    csp: window.__onyxCspViolations || []
+                };
+            })()"#,
+        )
+        .expect("open block and file diff");
+
+    assert_eq!(
+        opened["stage"],
+        serde_json::json!("diff_loaded"),
+        "{opened}"
+    );
+    assert_eq!(opened["hasDiff"], serde_json::json!(true), "{opened}");
+    assert!(
+        opened["bannerText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Secrets redacted in this view"),
+        "missing redaction banner: {opened}"
+    );
+    assert_eq!(
+        opened["redactedAria"],
+        serde_json::json!("redacted"),
+        "{opened}"
+    );
+    assert_eq!(
+        opened["rawSecretInText"],
+        serde_json::json!(false),
+        "raw secret leaked in text!"
+    );
+    assert_eq!(
+        opened["rawSecretInHtml"],
+        serde_json::json!(false),
+        "raw secret leaked in HTML!"
+    );
+    assert_eq!(opened["csp"], serde_json::json!([]));
+
+    // Cerrar bloque -> destruye `.ws-body` y `.ws-diff` del DOM al dispararse `toggle`.
+    let closed_after = cdp
+        .eval(
+            r#"(async () => {
+                const blk = document.querySelector('details.ws-block.ws-current');
+                const toggled = new Promise((resolve) =>
+                    blk.addEventListener('toggle', () => resolve(), { once: true })
+                );
+                blk.querySelector('summary').click();
+                await toggled;
+                return {
+                    open: blk.open,
+                    hasBody: Boolean(blk.querySelector('.ws-body')),
+                    hasDiff: Boolean(blk.querySelector('.ws-diff')),
+                    csp: window.__onyxCspViolations || []
+                };
+            })()"#,
+        )
+        .expect("close block");
+    assert_eq!(closed_after["open"], serde_json::json!(false));
+    assert_eq!(closed_after["hasBody"], serde_json::json!(false));
+    assert_eq!(closed_after["hasDiff"], serde_json::json!(false));
+    assert_eq!(closed_after["csp"], serde_json::json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_chat_block_mobile_360x740_layout_and_targets() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+
+    let srv = common_web::ServeGuard::start_with(
+        "ws_chat_block_mobile",
+        common_web::ServeOpts {
+            prepare: Some(&init_dirty_secret_repo),
+            ..Default::default()
+        },
+    );
+    let url = format!("http://{}/", srv.addr);
+    let mut cdp = common_browser::Cdp::launch(&chrome).expect("launch Chrome CDP");
+    cdp.call_session(
+        "Emulation.setDeviceMetricsOverride",
+        serde_json::json!({
+            "width": 360,
+            "height": 740,
+            "deviceScaleFactor": 3,
+            "mobile": true
+        }),
+    )
+    .expect("set mobile 360x740 viewport");
+    login_and_reload_with_csp_probe(&mut cdp, &url, &srv.api_key);
+
+    let metrics = cdp
+        .eval(
+            r#"(async () => {
+                const deadline = Date.now() + 8000;
+                let blk = null;
+                while (Date.now() < deadline) {
+                    blk = document.querySelector('details.ws-block.ws-current');
+                    if (blk) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                if (!blk) return { ok: false, reason: 'no_block' };
+                blk.querySelector('summary').click();
+                let row = null;
+                while (Date.now() < deadline) {
+                    row = blk.querySelector('details.ws-file[data-path="notes.txt"]');
+                    if (row) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                if (!row) return { ok: false, reason: 'no_row' };
+                row.querySelector('summary').click();
+                let diff = null;
+                while (Date.now() < deadline) {
+                    diff = row.querySelector('.ws-diff');
+                    if (diff) break;
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                if (!diff) return { ok: false, reason: 'no_diff' };
+
+                const blkSum = blk.querySelector('summary').getBoundingClientRect();
+                const refreshBtn = blk.querySelector('.ws-refresh-btn').getBoundingClientRect();
+                const rowSum = row.querySelector('summary').getBoundingClientRect();
+                return {
+                    ok: true,
+                    docScrollW: document.documentElement.scrollWidth,
+                    winInnerW: window.innerWidth,
+                    blkSumW: blkSum.width,
+                    blkSumH: blkSum.height,
+                    refreshW: refreshBtn.width,
+                    refreshH: refreshBtn.height,
+                    rowSumW: rowSum.width,
+                    rowSumH: rowSum.height,
+                    diffScrollW: diff.scrollWidth,
+                    diffClientW: diff.clientWidth,
+                    csp: window.__onyxCspViolations || []
+                };
+            })()"#,
+        )
+        .expect("evaluate mobile layout metrics");
+
+    assert_eq!(metrics["ok"], serde_json::json!(true), "{metrics}");
+    let doc_w = metrics["docScrollW"].as_f64().unwrap();
+    let win_w = metrics["winInnerW"].as_f64().unwrap();
+    assert!(
+        doc_w <= win_w,
+        "page overflowed horizontally at 360px: scrollWidth={doc_w} > innerWidth={win_w}; {metrics}"
+    );
+    assert!(
+        metrics["blkSumH"].as_f64().unwrap() >= 44.0
+            && metrics["blkSumW"].as_f64().unwrap() >= 44.0,
+        "block <summary> below 44x44 target: {metrics}"
+    );
+    assert!(
+        metrics["refreshH"].as_f64().unwrap() >= 44.0
+            && metrics["refreshW"].as_f64().unwrap() >= 44.0,
+        "Refresh button below 44x44 target: {metrics}"
+    );
+    assert!(
+        metrics["rowSumH"].as_f64().unwrap() >= 44.0
+            && metrics["rowSumW"].as_f64().unwrap() >= 44.0,
+        "file row <summary> below 44x44 target: {metrics}"
+    );
+    assert!(
+        metrics["diffScrollW"].as_f64().unwrap() > metrics["diffClientW"].as_f64().unwrap(),
+        "wide diff line must scroll inside .ws-diff: {metrics}"
+    );
+    assert_eq!(metrics["csp"], serde_json::json!([]));
+}
