@@ -409,9 +409,11 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
                 const redacted = row.querySelector('.ws-redacted');
                 const fullText = document.body.textContent || '';
                 const fullHtml = document.documentElement.outerHTML || '';
+                const headlineAfterOpen = (blk.querySelector('.ws-headline') || {}).textContent || '';
                 return {
                     stage: 'diff_loaded',
                     hasDiff: Boolean(row.querySelector('.ws-diff')),
+                    headlineAfterOpen,
                     bannerText: banner ? banner.textContent : '',
                     redactedAria: redacted ? redacted.getAttribute('aria-label') : '',
                     rawSecretInText: fullText.includes('sk-abcdefghijklmnopqrstuvwxyz1234567890'),
@@ -428,6 +430,11 @@ fn workspace_chat_block_closed_fetches_nothing_and_open_close_destroys() {
         "{opened}"
     );
     assert_eq!(opened["hasDiff"], serde_json::json!(true), "{opened}");
+    let hl_open = opened["headlineAfterOpen"].as_str().unwrap_or("");
+    assert!(
+        !hl_open.contains("NaN") && hl_open.contains("1 file changed") && hl_open.contains("+2"),
+        "headline after opening status must show real counts without NaN: {hl_open:?}"
+    );
     assert!(
         opened["bannerText"]
             .as_str()

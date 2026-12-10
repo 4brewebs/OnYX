@@ -803,9 +803,10 @@ fn classify_tracked(
         SafePathState::RegularFile(_, meta) => {
             let size = Some(meta.len());
             let mtime_ns = file_mtime_ns(&meta);
-            let (kind, added, removed) = if meta.len() > MAX_WS_FILE_BYTES {
-                (WsKind::TooLarge, None, None)
-            } else if numstat.is_some_and(|n| n.binary) {
+            // Tracked files are diffed by git diff (bounded by MAX_WS_DIFF_BYTES / MAX_WS_DIFF_LINES)
+            // without Rust reading the whole file, so a >256 KiB tracked source file still yields
+            // real numstat counts and a bounded diff.
+            let (kind, added, removed) = if numstat.is_some_and(|n| n.binary) {
                 (WsKind::Binary, None, None)
             } else {
                 (
@@ -2450,6 +2451,40 @@ mod tests {
         assert_eq!(big.kind, WsKind::TooLarge);
         assert_eq!(big.added, None);
         assert_eq!(big.removed, None);
+    }
+
+    #[test]
+    fn tracked_file_over_256k_still_reports_text_and_diff() {
+        let tmp = TempDir::new("tracked_large");
+        init_repo(tmp.path());
+        let mut body = String::with_capacity(300 * 1024);
+        for i in 0..8000 {
+            body.push_str(&format!("line {i:05} padding text for size\n"));
+        }
+        assert!(body.len() as u64 > MAX_WS_FILE_BYTES);
+        fs::write(tmp.path().join("large.rs"), &body).unwrap();
+        git_in(tmp.path(), &["add", "large.rs"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "add large"]);
+
+        body.push_str("// appended single line\n");
+        fs::write(tmp.path().join("large.rs"), &body).unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+        assert!(status.available);
+        let entry = status.files.iter().find(|f| f.path == "large.rs").unwrap();
+        assert_eq!(entry.kind, WsKind::Text);
+        assert_eq!(entry.added, Some(1));
+        assert_eq!(entry.removed, Some(0));
+
+        let diff = compute_diff(&runner, None, &WsView::Live, &status, "large.rs").unwrap();
+        assert_eq!(diff.kind, WsKind::Text);
+        assert!(
+            diff.diff
+                .as_deref()
+                .unwrap_or("")
+                .contains("+// appended single line")
+        );
     }
 
     #[cfg(unix)]

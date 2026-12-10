@@ -106,6 +106,21 @@
     assert(P.sideBadgeText({ available: false, reason: 'not_git' }) === 'Unavailable', 'sideBadgeText unavailable');
     assert(P.sideBadgeText({ available: true, summary: { files: 0, added: 0, removed: 0, hidden: 0 } }) === 'Clean', 'sideBadgeText clean');
     assert(P.sideBadgeText({ available: true, summary: { files: 1, added: 4, removed: 2, hidden: 0 } }).includes('1 file (+4'), 'sideBadgeText dirty');
+    // LiveStatusResponse shape (files is an array of WsFile, not a count) must never produce NaN or +0 -0
+    const statusPayload = {
+      available: true,
+      total: 2,
+      hidden: 0,
+      truncated: false,
+      files: [
+        { path: 'a.rs', added: 7, removed: 2 },
+        { path: 'b.rs', added: 3, removed: 1 },
+      ],
+    };
+    const statusHl = P.headline(statusPayload);
+    const statusSide = P.sideBadgeText(statusPayload);
+    assert(statusHl === '2 files changed (+10 \u22123)', `headline handles LiveStatusResponse: ${statusHl}`);
+    assert(statusSide === '2 files (+10 \u22123)', `sideBadgeText handles LiveStatusResponse: ${statusSide}`);
     const uniqueDisp = P.splitDisplayName('open-onyx/web/app.js', ['open-onyx/web/app.js', 'open-onyx/src/web.rs']);
     assert(uniqueDisp.name === 'app.js' && uniqueDisp.dir === '', 'splitDisplayName unique basename has empty dir');
     const dupDisp = P.splitDisplayName('open-onyx/tests/common_web/mod.rs', ['open-onyx/tests/common_web/mod.rs', 'open-onyx/tests/common_browser/mod.rs']);

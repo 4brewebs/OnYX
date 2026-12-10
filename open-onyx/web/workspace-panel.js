@@ -159,6 +159,49 @@
     }
   }
 
+  function extractCounts(input) {
+    if (!input || typeof input !== 'object') {
+      return { files: 0, added: 0, removed: 0, hidden: 0, truncated: false };
+    }
+    if (input.summary && typeof input.summary === 'object') {
+      return {
+        files: Number(input.summary.files || 0),
+        added: Number(input.summary.added || 0),
+        removed: Number(input.summary.removed || 0),
+        hidden: Number(input.summary.hidden || 0),
+        truncated: Boolean(input.summary.truncated),
+      };
+    }
+    if (Array.isArray(input.files)) {
+      let added = 0;
+      let removed = 0;
+      for (let i = 0; i < input.files.length; i++) {
+        const f = input.files[i];
+        if (f && typeof f.added === 'number' && Number.isFinite(f.added)) added += f.added;
+        if (f && typeof f.removed === 'number' && Number.isFinite(f.removed)) removed += f.removed;
+      }
+      const files =
+        typeof input.total === 'number' && Number.isFinite(input.total)
+          ? input.total
+          : input.files.length;
+      return {
+        files,
+        added,
+        removed,
+        hidden: Number(input.hidden || 0),
+        truncated: Boolean(input.truncated),
+      };
+    }
+    const rawFiles = typeof input.files === 'number' ? input.files : input.total;
+    return {
+      files: Number.isFinite(Number(rawFiles)) ? Number(rawFiles) : 0,
+      added: Number.isFinite(Number(input.added)) ? Number(input.added) : 0,
+      removed: Number.isFinite(Number(input.removed)) ? Number(input.removed) : 0,
+      hidden: Number.isFinite(Number(input.hidden)) ? Number(input.hidden) : 0,
+      truncated: Boolean(input.truncated),
+    };
+  }
+
   function headline(input) {
     if (!input || typeof input !== 'object') {
       return 'No workspace data yet';
@@ -166,11 +209,7 @@
     if (input.available === false) {
       return `Unavailable — ${reasonText(input.reason)}`;
     }
-    const summary = input.summary && typeof input.summary === 'object' ? input.summary : input;
-    const files = Number(summary.files != null ? summary.files : input.total || 0);
-    const added = Number(summary.added || 0);
-    const removed = Number(summary.removed || 0);
-    const hidden = Number(summary.hidden || 0);
+    const { files, added, removed, hidden, truncated } = extractCounts(input);
     if (files === 0) {
       return hidden > 0
         ? `No visible changes (${hidden} hidden)`
@@ -178,8 +217,8 @@
     }
     const noun = files === 1 ? 'file' : 'files';
     const counts = `(+${added} \u2212${removed})`;
-    const trunc = summary.truncated ? ' · truncated' : '';
-    const hid = hidden > 0 ? ` · ${hidden} hidden` : '';
+    const trunc = truncated ? ' \u00b7 truncated' : '';
+    const hid = hidden > 0 ? ` \u00b7 ${hidden} hidden` : '';
     return `${files} ${noun} changed ${counts}${trunc}${hid}`;
   }
 
@@ -190,11 +229,7 @@
     if (input.available === false) {
       return 'Unavailable';
     }
-    const summary = input.summary && typeof input.summary === 'object' ? input.summary : input;
-    const files = Number(summary.files != null ? summary.files : input.total || 0);
-    const added = Number(summary.added || 0);
-    const removed = Number(summary.removed || 0);
-    const hidden = Number(summary.hidden || 0);
+    const { files, added, removed, hidden } = extractCounts(input);
     if (files === 0) {
       return hidden > 0 ? `0 (${hidden} hidden)` : 'Clean';
     }
