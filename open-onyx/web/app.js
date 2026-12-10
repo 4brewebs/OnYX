@@ -195,9 +195,23 @@
 
   const historyContainer = document.createElement('div');
   historyContainer.className = 'messages-history';
+  const wsCurrentSlot = document.createElement('div');
+  wsCurrentSlot.id = 'ws-current-slot';
+  wsCurrentSlot.className = 'ws-current-slot';
   const liveSlot = document.createElement('div');
   liveSlot.className = 'live-activity-slot';
-  dom.messages.append(historyContainer, liveSlot);
+  dom.messages.append(historyContainer, wsCurrentSlot, liveSlot);
+
+  const wsPanel =
+    window.OnyxWorkspacePanel && typeof window.OnyxWorkspacePanel.mount === 'function'
+      ? window.OnyxWorkspacePanel.mount({
+          historyContainer,
+          currentSlot: wsCurrentSlot,
+          getEntries: () => renderedEntries.items,
+          announce: (...args) => announce(...args),
+          onAuthExpired: () => openLoginModal(),
+        })
+      : null;
 
   // Reusable live activity nodes so the orbital logo never resets animation during stream ticks
   const liveCard = {
@@ -789,6 +803,19 @@
         if (wasNearBottom) {
           dom.messages.scrollTop = dom.messages.scrollHeight;
         }
+      } catch (_) {}
+    });
+
+    es.addEventListener('workspace', (evt) => {
+      armSseWatchdog();
+      if (!wsPanel) return;
+      try {
+        const payload = JSON.parse(evt.data);
+        const agents = (state && state.agents) || [];
+        const focused = state
+          ? agents.find((a) => a.id === state.focused_agent_id) || agents[0] || null
+          : null;
+        wsPanel.onWorkspaceEvent(payload, focused);
       } catch (_) {}
     });
 
@@ -2149,6 +2176,7 @@
     }
 
     // Conversation & transparent trace stream
+    if (wsPanel) wsPanel.onState(s, focused);
     const wasNearBottom = (dom.messages.scrollHeight - dom.messages.scrollTop - dom.messages.clientHeight) < 88;
     renderMessages(focused, liveStream || s.stream_preview, s.tick || 0);
     if (wasNearBottom) {
@@ -2350,7 +2378,11 @@
           for (let i = 0; i < memory.length; i++) {
             const node = buildEntryNode(focused, memory[i], i, canEditMem);
             historyContainer.append(node);
-            renderedEntries.items.push({ sig: entrySig(memory[i], i), node });
+            renderedEntries.items.push({
+              sig: entrySig(memory[i], i),
+              node,
+              tick: Number(memory[i].tick || 0),
+            });
           }
         }
       } else {
@@ -2374,12 +2406,17 @@
           for (let i = prefix; i < n; i++) {
             const node = buildEntryNode(focused, memory[i], i, canEditMem);
             historyContainer.append(node);
-            items.push({ sig: entrySig(memory[i], i), node });
+            items.push({
+              sig: entrySig(memory[i], i),
+              node,
+              tick: Number(memory[i].tick || 0),
+            });
           }
         }
       }
     }
 
+    if (wsPanel) wsPanel.placeWorkspaceBlocks(focused);
     renderLiveActivity(focused, streamPreview, currentTick);
   }
 
