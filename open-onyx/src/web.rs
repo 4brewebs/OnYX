@@ -559,6 +559,8 @@ struct HubState {
     snapshot_json: String,
     stream_version: u64,
     stream_json: String,
+    ws_version: u64,
+    ws_event_json: String,
     state_dirty: bool,
     incoming_events: VecDeque<OnyxEvent>,
     queued_prompts: VecDeque<String>,
@@ -658,8 +660,8 @@ struct WebHub {
     workspace_root: Option<PathBuf>,
     policy: Option<WorkspacePolicy>,
     file_index: Mutex<WorkspaceFileIndex>,
-    state: Mutex<HubState>,
-    state_cv: Condvar,
+    state: Arc<Mutex<HubState>>,
+    state_cv: Arc<Condvar>,
     input_cv: Condvar,
     quit: Arc<AtomicBool>,
     sse_clients: Arc<AtomicUsize>,
@@ -769,11 +771,37 @@ impl WebHub {
     ) -> Result<Arc<Self>, String> {
         let quit = Arc::new(AtomicBool::new(false));
         let sse_clients = Arc::new(AtomicUsize::new(0));
-        let workspace_watch = WorkspaceWatch::spawn_live(
+        let state = Arc::new(Mutex::new(HubState {
+            version: 0,
+            snapshot_json: "{}".to_string(),
+            stream_version: 0,
+            stream_json: "null".to_string(),
+            ws_version: 0,
+            ws_event_json: String::new(),
+            state_dirty: false,
+            incoming_events: VecDeque::new(),
+            queued_prompts: VecDeque::new(),
+            focused_agent_id: None,
+            last_known_root: None,
+            active_approval: None,
+            root_busy: false,
+            tick: 0,
+        }));
+        let state_cv = Arc::new(Condvar::new());
+        let ws_state = Arc::clone(&state);
+        let ws_cv = Arc::clone(&state_cv);
+        let workspace_watch = WorkspaceWatch::spawn_live_with_sink(
             workspace_root.clone(),
             policy.clone(),
             Arc::clone(&quit),
             Arc::clone(&sse_clients),
+            Some(Arc::new(move |event_json: String| {
+                if let Ok(mut g) = ws_state.lock() {
+                    g.ws_event_json = event_json;
+                    g.ws_version = g.ws_version.saturating_add(1);
+                }
+                ws_cv.notify_all();
+            })),
         )?;
         Ok(Arc::new(Self {
             api_key: config.api_key.clone(),
@@ -786,21 +814,8 @@ impl WebHub {
             workspace_root,
             policy,
             file_index: Mutex::new(WorkspaceFileIndex::default()),
-            state: Mutex::new(HubState {
-                version: 0,
-                snapshot_json: "{}".to_string(),
-                stream_version: 0,
-                stream_json: "null".to_string(),
-                state_dirty: false,
-                incoming_events: VecDeque::new(),
-                queued_prompts: VecDeque::new(),
-                focused_agent_id: None,
-                last_known_root: None,
-                active_approval: None,
-                root_busy: false,
-                tick: 0,
-            }),
-            state_cv: Condvar::new(),
+            state,
+            state_cv,
             input_cv: Condvar::new(),
             quit,
             sse_clients,
@@ -3215,6 +3230,7 @@ fn handle_sse_stream(
 
     let mut last_ver = 0u64;
     let mut last_stream_ver = 0u64;
+    let mut last_ws_ver = 0u64;
     let mut last_ping = Instant::now();
 
     // `SDD-04` 4C-audit: `Acquire` emparejado con el `Release` del watcher
@@ -3226,11 +3242,14 @@ fn handle_sse_stream(
         if !client_still_alive(&mut stream) {
             break;
         }
-        let (state_payload, stream_payload) = {
+        let (state_payload, stream_payload, ws_payload) = {
             let Ok(mut guard) = hub.state.lock() else {
                 break;
             };
-            if guard.version == last_ver && guard.stream_version == last_stream_ver {
+            if guard.version == last_ver
+                && guard.stream_version == last_stream_ver
+                && guard.ws_version == last_ws_ver
+            {
                 let (next_guard, _) = hub
                     .state_cv
                     .wait_timeout(guard, Duration::from_millis(500))
@@ -3252,22 +3271,40 @@ fn handle_sse_stream(
             } else {
                 None
             };
-            (st, sp)
+            let ws = if guard.ws_version != last_ws_ver && guard.ws_version > 0 {
+                last_ws_ver = guard.ws_version;
+                Some(guard.ws_event_json.clone())
+            } else {
+                None
+            };
+            (st, sp, ws)
         };
 
+        let mut sent_any = false;
         if let Some(json) = state_payload {
             let frame = format!("event: state\ndata: {json}\n\n");
             if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
+            sent_any = true;
             last_ping = Instant::now();
         } else if let Some(json) = stream_payload {
             let frame = format!("event: stream\ndata: {json}\n\n");
             if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
+            sent_any = true;
             last_ping = Instant::now();
-        } else if last_ping.elapsed() >= Duration::from_secs(5) {
+        }
+        if let Some(json) = ws_payload {
+            let frame = format!("event: workspace\ndata: {json}\n\n");
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            sent_any = true;
+            last_ping = Instant::now();
+        }
+        if !sent_any && last_ping.elapsed() >= Duration::from_secs(5) {
             // FIX-67: el keep-alive era un comentario SSE (`: ping`), invisible a
             // JavaScript: el cliente no podía distinguir «sigo vivo» de «el proxy
             // me tiene colgado». Ahora es un evento NOMBREADO (`event: ping`)
