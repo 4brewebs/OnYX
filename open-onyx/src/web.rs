@@ -6661,7 +6661,8 @@ mod tests {
             "script tag order must be graph-layout.js -> graph-classic.js -> graph.js"
         );
         assert!(graph.contains("id=\"back-chat\""), "{graph}");
-        assert!(graph.contains("id=\"gb-svg\""), "{graph}");
+        assert!(graph.contains("id=\"gb-grid\""), "{graph}");
+        assert!(graph.contains("id=\"gb-stage\""), "{graph}");
         assert!(graph.contains("<meta name=\"viewport\""), "{graph}");
 
         // Assets aislados con los content-types correctos (GET + HEAD).
@@ -6784,8 +6785,17 @@ mod tests {
         assert!(ASSET_GRAPH_JS.contains("'/rewind ' + n"));
         assert!(ASSET_GRAPH_JS.contains("'/fork onyx-graph-t' + n"));
         assert!(
-            ASSET_GRAPH_JS.contains("window.confirm"),
-            "actions must be confirmed"
+            ASSET_GRAPH_HTML.contains("id=\"gb-confirm\""),
+            "actions must use native #gb-confirm dialog"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("window.confirm"),
+            "graph.js must not use window.confirm"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("workspace/status")
+                && !ASSET_GRAPH_JS.contains("workspace/diff"),
+            "graph.js must never fetch workspace status or diff"
         );
         assert!(
             ASSET_GRAPH_JS.contains("res.status === 409"),

@@ -190,6 +190,65 @@
   assert(bad.warning === 'Unsupported server version', 'v2 warning text');
   assert(bad.tick === m1.tick && bad.events.length === m1.events.length, 'previous model preserved on v2');
 
+  // 10. Run grouping table (G-AC-03: 4 loose, 5 groups, 12 groups, 7+error+4, milestone cut, selected exclusion).
+  function mkCall(id, tick, tool, state) {
+    return {
+      id: id,
+      ids: [id],
+      type: 'call',
+      lane: 'calls',
+      agentId: 1,
+      tool: tool,
+      state: state || 'ok',
+      tick: tick,
+    };
+  }
+  var r4 = G.runs([mkCall(1, 1, 'fs_read'), mkCall(2, 2, 'fs_read'), mkCall(3, 3, 'fs_read'), mkCall(4, 4, 'fs_read')]);
+  assert(r4.length === 4 && r4.every(function (x) { return x.kind === 'event'; }), '4 stays loose');
+
+  var r5 = G.runs([1, 2, 3, 4, 5].map(function (n) { return mkCall(n, n, 'fs_read'); }));
+  assert(r5.length === 1 && r5[0].kind === 'run' && r5[0].label === '5 × fs_read', '5 groups into 5 × fs_read');
+
+  var r12 = G.runs(
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(function (n) { return mkCall(n, 300 + n, 'fs_read'); })
+  );
+  assert(
+    r12.length === 1 &&
+      r12[0].kind === 'run' &&
+      r12[0].label === '12 × fs_read' &&
+      r12[0].suffix === '×12' &&
+      r12[0].ariaLabel === '12 tool calls fs_read, ticks 301 to 312, collapsed',
+    '12 run meta: ' + JSON.stringify(r12[0])
+  );
+
+  var mixed = [];
+  for (var x = 1; x <= 7; x++) mixed.push(mkCall(x, x, 'fs_read', 'ok'));
+  mixed.push(mkCall(8, 8, 'fs_read', 'error'));
+  for (var y = 9; y <= 12; y++) mixed.push(mkCall(y, y, 'fs_read', 'ok'));
+  var rMixed = G.runs(mixed);
+  assert(
+    rMixed.length === 6 &&
+      rMixed[0].kind === 'run' && rMixed[0].count === 7 &&
+      rMixed[1].kind === 'event' && rMixed[1].event.state === 'error' &&
+      rMixed[2].kind === 'event' && rMixed[5].kind === 'event',
+    '7 + error + 4 grouping failed'
+  );
+
+  var rMs = G.runs(
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(function (n) { return mkCall(n, n, 'fs_read'); }),
+    { milestones: [6] }
+  );
+  assert(
+    rMs.length === 2 && rMs[0].kind === 'run' && rMs[0].count === 5 && rMs[1].kind === 'run' && rMs[1].count === 5,
+    'milestone cut must split 10 into 5 + 5'
+  );
+
+  var rSel = G.runs(
+    [1, 2, 3, 4, 5, 6].map(function (n) { return mkCall(n, n, 'fs_read'); }),
+    { selectedEventId: 3 }
+  );
+  assert(rSel.length === 1 && rSel[0].kind === 'run' && rSel[0].expanded === true, 'selected member expands run');
+
   var out = {
     ok: failures.length === 0 && csp.count() === 0,
     f2Concepts: f2.nodes.length,

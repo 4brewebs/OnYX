@@ -906,6 +906,21 @@ fn level_h_graph_layout_model_unit_tests() {
     assert_eq!(result["cspViolations"], serde_json::json!(0), "{result}");
 }
 
+#[test]
+fn level_h_graph_wave3_views_and_inspector() {
+    let Some(chrome) = require_chrome_or_skip() else {
+        return;
+    };
+    let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("tests")
+        .join("graph-wave3.html");
+    let url = file_url(&page, None).unwrap();
+    let result = run_level_h(&chrome, &url).expect("graph-wave3.html level H page must pass");
+    assert_eq!(result["ok"], serde_json::json!(true), "{result}");
+    assert_eq!(result["cspViolations"], serde_json::json!(0), "{result}");
+}
+
 #[cfg(unix)]
 #[test]
 fn ui_state_storage_persists_sidebar_and_panels_on_e_and_m() {

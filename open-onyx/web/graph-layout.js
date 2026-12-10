@@ -3,6 +3,14 @@
 
   var SCHEMA = 'onyx.graph.topology.v1';
   var UNSUPPORTED_WARNING = 'Unsupported server version';
+  var RUN_THRESHOLD = 5;
+  var BREAK_RUN_STATES = {
+    error: true,
+    denied: true,
+    waiting: true,
+    running: true,
+    orphan: true,
+  };
   var KNOWN_OUTGOING_RELS = [
     'agent.has_memory',
     'agent.has_tool',
@@ -717,14 +725,150 @@
     return groups;
   }
 
+  function runKey(ev) {
+    if (!ev || BREAK_RUN_STATES[ev.state]) return null;
+    if (ev.lane === 'calls' && ev.type === 'call') {
+      return 'call:' + (ev.tool || '');
+    }
+    if (ev.lane === 'llm' && ev.type === 'say') {
+      return 'llm:say';
+    }
+    return null;
+  }
+
+  function hasMilestoneCut(prevTick, curTick, milestoneTicks) {
+    if (typeof prevTick !== 'number' || typeof curTick !== 'number' || !milestoneTicks.length) {
+      return false;
+    }
+    for (var i = 0; i < milestoneTicks.length; i++) {
+      var mt = milestoneTicks[i];
+      if (mt > prevTick && mt <= curTick) return true;
+    }
+    return false;
+  }
+
+  function formatRunMeta(laneId, members, expanded) {
+    var first = members[0];
+    var last = members[members.length - 1];
+    var count = members.length;
+    var firstTick = typeof first.tick === 'number' ? first.tick : 0;
+    var lastTick = typeof last.tick === 'number' ? last.tick : firstTick;
+    var rangeLabel = 't' + firstTick + '–t' + lastTick;
+    var label;
+    var ariaBase;
+    if (first.lane === 'llm') {
+      label = count + ' messages';
+      ariaBase = count + ' messages, ticks ' + firstTick + ' to ' + lastTick;
+    } else if (first.tool) {
+      label = count + ' × ' + first.tool;
+      ariaBase = count + ' tool calls ' + first.tool + ', ticks ' + firstTick + ' to ' + lastTick;
+    } else {
+      label = count + ' tool calls';
+      ariaBase = count + ' tool calls, ticks ' + firstTick + ' to ' + lastTick;
+    }
+    return {
+      kind: 'run',
+      runId: (laneId || 'lane') + ':run:' + first.id,
+      key: runKey(first),
+      lane: first.lane,
+      agentId: first.agentId,
+      tool: first.tool || null,
+      count: count,
+      suffix: '×' + count,
+      label: label,
+      firstTick: firstTick,
+      lastTick: lastTick,
+      tick: firstTick,
+      rangeLabel: rangeLabel,
+      expanded: Boolean(expanded),
+      ariaLabel: ariaBase + ', ' + (expanded ? 'expanded' : 'collapsed'),
+      members: members.slice(),
+    };
+  }
+
+  // Group runs of >= K consecutive uniform events in a single lane/row.
+  function runs(rowEvents, options) {
+    var opts = options || {};
+    var k = typeof opts.threshold === 'number' && opts.threshold >= 2 ? opts.threshold : RUN_THRESHOLD;
+    var laneId = opts.laneId || 'lane';
+    var expandedSet = opts.expandedRuns || null;
+    var selectedEventId = opts.selectedEventId != null ? opts.selectedEventId : null;
+    var milestoneTicks = [];
+    var rawMs = Array.isArray(opts.milestones) ? opts.milestones : [];
+    for (var mi = 0; mi < rawMs.length; mi++) {
+      var mt =
+        typeof rawMs[mi] === 'number'
+          ? rawMs[mi]
+          : rawMs[mi] && typeof rawMs[mi].tick === 'number'
+          ? rawMs[mi].tick
+          : null;
+      if (mt != null) milestoneTicks.push(mt);
+    }
+    milestoneTicks.sort(function (a, b) { return a - b; });
+
+    var items = [];
+    var seg = [];
+    var segKey = null;
+
+    function flushSegment() {
+      if (!seg.length) return;
+      if (seg.length >= k) {
+        var runId = laneId + ':run:' + seg[0].id;
+        var isExpanded = Boolean(
+          expandedSet &&
+            (typeof expandedSet.has === 'function' ? expandedSet.has(runId) : expandedSet[runId])
+        );
+        if (!isExpanded && selectedEventId != null) {
+          for (var si = 0; si < seg.length; si++) {
+            if (seg[si].id === selectedEventId || (seg[si].ids && seg[si].ids.indexOf(selectedEventId) !== -1)) {
+              isExpanded = true;
+              break;
+            }
+          }
+        }
+        items.push(formatRunMeta(laneId, seg, isExpanded));
+      } else {
+        for (var i = 0; i < seg.length; i++) {
+          items.push({ kind: 'event', event: seg[i] });
+        }
+      }
+      seg = [];
+      segKey = null;
+    }
+
+    var list = Array.isArray(rowEvents) ? rowEvents : [];
+    for (var i = 0; i < list.length; i++) {
+      var ev = list[i];
+      var rk = runKey(ev);
+      if (rk === null) {
+        flushSegment();
+        items.push({ kind: 'event', event: ev });
+        continue;
+      }
+      if (
+        seg.length > 0 &&
+        (rk !== segKey || hasMilestoneCut(seg[seg.length - 1].tick, ev.tick, milestoneTicks))
+      ) {
+        flushSegment();
+      }
+      segKey = rk;
+      seg.push(ev);
+    }
+    flushSegment();
+    return items;
+  }
+
   root.OnyxGraphLayout = {
     SCHEMA: SCHEMA,
     UNSUPPORTED_WARNING: UNSUPPORTED_WARNING,
+    RUN_THRESHOLD: RUN_THRESHOLD,
     sanitizeText: sanitizeText,
     pairCalls: pairCalls,
     axis: axis,
     buildModel: buildModel,
     listModel: listModel,
     neighbors: neighbors,
+    runKey: runKey,
+    runs: runs,
   };
 })(globalThis);
