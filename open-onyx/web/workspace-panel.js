@@ -57,7 +57,12 @@
   function runAnnounceKey(lastRun) {
     if (!lastRun || typeof lastRun !== 'object') return '';
     const id = lastRun.run_id != null ? String(lastRun.run_id) : '';
-    const status = lastRun.status != null ? String(lastRun.status) : '';
+    const status =
+      lastRun.state != null
+        ? String(lastRun.state)
+        : lastRun.status != null
+          ? String(lastRun.status)
+          : '';
     const exit = lastRun.exit_code != null ? String(lastRun.exit_code) : '';
     const inTimeline = lastRun.in_timeline === false ? '0' : '1';
     if (!id && !status) return '';
@@ -67,9 +72,11 @@
   function runAnnounceText(lastRun) {
     if (!lastRun || typeof lastRun !== 'object') return '';
     if (lastRun.in_timeline === false) return '';
-    const status = String(lastRun.status || '').toLowerCase();
+    const status = String(lastRun.state || lastRun.status || '').toLowerCase();
     const isTest = lastRun.is_test !== false;
-    const label = safeLabel(lastRun.label || (isTest ? 'tests' : 'command')).slice(0, 64);
+    const label = safeLabel(
+      lastRun.command || lastRun.label || (isTest ? 'tests' : 'command')
+    ).slice(0, 64);
     const exitPart =
       typeof lastRun.exit_code === 'number' ? `, exit ${lastRun.exit_code}` : '';
     if (status === 'pass' || status === 'passed') {
@@ -95,7 +102,10 @@
         const o = opts || {};
         const frozen = Boolean(o.frozen || o.scrubbing);
         const key = runAnnounceKey(lastRun);
-        const status = lastRun && lastRun.status ? String(lastRun.status).toLowerCase() : '';
+        const status =
+          lastRun && (lastRun.state || lastRun.status)
+            ? String(lastRun.state || lastRun.status).toLowerCase()
+            : '';
         if (!seeded) {
           seeded = true;
           lastKey = key;
@@ -490,22 +500,23 @@
 
   function formatTestsBadge(lastRun) {
     if (!lastRun || typeof lastRun !== 'object') return null;
-    const st = String(lastRun.status || '').toLowerCase();
+    const st = String(lastRun.state || lastRun.status || '').toLowerCase();
     if (!st) return null;
+    const prefix = lastRun.is_test === false ? 'Last cmd' : 'Tests';
     if (lastRun.in_timeline === false) {
-      return { glyph: '\u25cc', text: 'Tests: other timeline', cls: 'ws-tests--muted' };
+      return { glyph: '\u25cc', text: `${prefix}: other timeline`, cls: 'ws-tests--muted' };
     }
     if (st === 'running') {
-      return { glyph: '\u25d4', text: 'Tests: RUNNING', cls: 'ws-tests--muted' };
+      return { glyph: '\u25d4', text: `${prefix}: RUNNING`, cls: 'ws-tests--muted' };
     }
     if (st === 'pass' || st === 'passed') {
-      return { glyph: '\u2713', text: 'Tests: PASS', cls: 'ws-tests--pass' };
+      return { glyph: '\u2713', text: `${prefix}: PASS`, cls: 'ws-tests--pass' };
     }
     if (st === 'fail' || st === 'failed') {
-      return { glyph: '\u2715', text: 'Tests: FAILED', cls: 'ws-tests--fail' };
+      return { glyph: '\u2715', text: `${prefix}: FAILED`, cls: 'ws-tests--fail' };
     }
     if (st === 'blocked') {
-      return { glyph: '\u2298', text: 'Tests: BLOCKED', cls: 'ws-tests--warn' };
+      return { glyph: '\u2298', text: `${prefix}: BLOCKED`, cls: 'ws-tests--warn' };
     }
     return null;
   }

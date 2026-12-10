@@ -2202,3 +2202,235 @@ fn tick_view_ids_are_stable() {
         assert_eq!(f["fp"].as_str().unwrap().len(), 16);
     }
 }
+
+// ---------------------------------------------------------------------------
+// `last_run` in `onyx.web.state.v1` (`add-last-run-state`)
+// ---------------------------------------------------------------------------
+
+fn post_scrub(srv: &ServeGuard, body: &serde_json::Value) -> serde_json::Value {
+    let raw = body.to_string();
+    let r = srv.post(
+        "/api/v1/time/scrub",
+        &[
+            ("Authorization", &srv.bearer()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        &raw,
+    );
+    assert_eq!(r.status, 200, "scrub failed: {}", r.text());
+    r.json()
+}
+
+#[test]
+fn last_run_after_rewind_before_the_run_is_null() {
+    use std::time::{Duration, Instant};
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "before_run.txt", "content": "init\n" }),
+        ),
+        step_text("turn1 ready"),
+        step_tool(
+            "shell_exec",
+            serde_json::json!({ "command": "echo run_before_rewind" }),
+        ),
+        step_text("turn2 ran shell"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_lastrun_rewind_before",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &[
+                "--auto-approve",
+                "--sandbox",
+                "off",
+                "--snapshot-dir",
+                ".snaps_lr_before",
+                "--snapshot-every",
+                "1",
+            ],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "turn1 write");
+    let _ = wait_agent_say(&srv, "turn1 ready");
+    let st1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    let tick_before_run = st1["tick"].as_u64().unwrap();
+    assert!(st1["last_run"].is_null(), "no run yet: {st1}");
+
+    post_cmd(&srv, "turn2 shell");
+    let _ = wait_agent_say(&srv, "turn2 ran shell");
+    let st2 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    assert_eq!(st2["last_run"]["source"], "shell", "{st2}");
+    assert_eq!(st2["last_run"]["state"], "pass", "{st2}");
+    assert_eq!(
+        st2["last_run"]["command"], "echo run_before_rewind",
+        "{st2}"
+    );
+
+    post_cmd(&srv, &format!("/rewind {tick_before_run}"));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = srv
+            .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+            .json();
+        let rewound = st["vault_label"]
+            .as_str()
+            .is_some_and(|l| l.contains(".fork-t"));
+        if rewound {
+            assert!(
+                st["last_run"].is_null(),
+                "expected last_run to become null after rewind before run; got: {st}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for rewind; got: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn last_run_after_rewind_after_the_run_is_kept() {
+    use std::time::{Duration, Instant};
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "shell_exec",
+            serde_json::json!({ "command": "echo keep_this_run" }),
+        ),
+        step_text("turn1 shell done"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "later.txt", "content": "later\n" }),
+        ),
+        step_text("turn2 later write"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_lastrun_rewind_after",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &[
+                "--auto-approve",
+                "--sandbox",
+                "off",
+                "--snapshot-dir",
+                ".snaps_lr_after",
+                "--snapshot-every",
+                "1",
+            ],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "turn1 shell");
+    let _ = wait_agent_say(&srv, "turn1 shell done");
+    let st1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    let tick_after_run = st1["tick"].as_u64().unwrap();
+    assert_eq!(st1["last_run"]["command"], "echo keep_this_run", "{st1}");
+
+    post_cmd(&srv, "turn2 write");
+    let _ = wait_agent_say(&srv, "turn2 later write");
+
+    post_cmd(&srv, &format!("/rewind {tick_after_run}"));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = srv
+            .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+            .json();
+        let rewound = st["vault_label"]
+            .as_str()
+            .is_some_and(|l| l.contains(".fork-t"));
+        if rewound {
+            assert_eq!(
+                st["last_run"]["command"], "echo keep_this_run",
+                "last_run must be kept after rewind to after the run: {st}"
+            );
+            assert_eq!(st["last_run"]["state"], "pass", "{st}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for rewind; last state: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn last_run_in_frozen_scrub_follows_cursor() {
+    use std::time::{Duration, Instant};
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "shell_exec",
+            serde_json::json!({ "command": "echo first_run" }),
+        ),
+        step_text("run1 done"),
+        step_tool(
+            "shell_exec",
+            serde_json::json!({ "command": "echo second_run" }),
+        ),
+        step_text("run2 done"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_lastrun_scrub",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "first run");
+    let _ = wait_agent_say(&srv, "run1 done");
+    let st1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    let tick_after_first = st1["tick"].as_u64().unwrap();
+    let first_run_tick = st1["last_run"]["tick"].as_u64().unwrap();
+    assert_eq!(st1["last_run"]["command"], "echo first_run", "{st1}");
+
+    post_cmd(&srv, "second run");
+    let _ = wait_agent_say(&srv, "run2 done");
+    let st2 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    assert_eq!(st2["last_run"]["command"], "echo second_run", "{st2}");
+
+    // Freeze & scrub cursor back to `tick_after_first` -> last_run must revert to `first_run`!
+    let _ = post_scrub(
+        &srv,
+        &serde_json::json!({ "action": "scrub_to", "tick": tick_after_first }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let st = srv
+            .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+            .json();
+        if st["time_debug"]["cursor_tick"].as_u64() == Some(tick_after_first)
+            && st["last_run"]["command"] == "echo first_run"
+        {
+            assert_eq!(st["last_run"]["tick"].as_u64(), Some(first_run_tick));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected last_run to follow frozen cursor to first_run; got: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
