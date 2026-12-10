@@ -1693,3 +1693,512 @@ fn graph_sse_does_not_carry_workspace_events() {
         "graph SSE must never carry `event: workspace`: {frames:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Past-tick workspace views (`add-workspace-tick-view`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tick_view_matches_state_before_first_later_edit() {
+    // Turn 1 writes a.txt = "v1\n"; Turn 2 overwrites a.txt = "v2\n" (recording checkpoint of v1!).
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "a.txt", "content": "v1\n" }),
+        ),
+        step_text("turn1 done"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "a.txt", "content": "v2\nsecond\n" }),
+        ),
+        step_text("turn2 done"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_tick_before_edit",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "write v1");
+    let _ = wait_agent_say(&srv, "turn1 done");
+    let st1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    let tick_after_turn1 = st1["tick"].as_u64().expect("tick after turn 1");
+
+    post_cmd(&srv, "write v2");
+    let _ = wait_agent_say(&srv, "turn2 done");
+
+    // Querying ?tick=<tick_after_turn1> resolves to Turn 2's checkpoint (state BEFORE v2 write -> v1!).
+    let r = srv.get(
+        &format!("/api/v1/workspace/status?tick={tick_after_turn1}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["available"], true, "{j}");
+    assert_eq!(j["view"]["kind"], "tick", "{j}");
+    assert_eq!(j["view"]["tick"], tick_after_turn1, "{j}");
+    assert_eq!(j["view"]["source"], "checkpoint", "{j}");
+    assert_eq!(j["view"]["approx"], false, "{j}");
+    let resolved_tick = j["view"]["resolved_tick"].as_u64().unwrap();
+    assert!(resolved_tick > tick_after_turn1, "{j}");
+
+    let files = j["files"].as_array().unwrap();
+    let a = files
+        .iter()
+        .find(|f| f["path"] == "a.txt")
+        .expect("a.txt must appear in tick view");
+    assert!(a["size"].is_null(), "tick view row size must be null: {a}");
+    assert_eq!(a["added"], 1, "before v2, a.txt had 1 line: {a}");
+
+    // Diff at that past tick must show +v1, NOT +v2.
+    let dr = srv.get(
+        &format!("/api/v1/workspace/diff?path=a.txt&tick={tick_after_turn1}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(dr.status, 200, "{}", dr.text());
+    let dj = dr.json();
+    assert_eq!(dj["view"]["kind"], "tick", "{dj}");
+    let diff = dj["diff"].as_str().unwrap_or("");
+    assert!(diff.contains("+v1"), "expected +v1 in tick diff: {diff}");
+    assert!(
+        !diff.contains("+v2"),
+        "tick diff must not contain later v2 edit: {diff}"
+    );
+}
+
+#[test]
+fn tick_view_without_checkpoint_is_unavailable_not_guessed() {
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "only.txt", "content": "one\n" }),
+        ),
+        step_text("written once"),
+        step_text("just chatting no write"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_tick_no_ckpt",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "first write");
+    let _ = wait_agent_say(&srv, "written once");
+    let st1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    let tick_after_write = st1["tick"].as_u64().unwrap();
+
+    // Advance present tick with a read-only turn (no checkpoint recorded after tick_after_write).
+    post_cmd(&srv, "say hello");
+    let _ = wait_agent_say(&srv, "just chatting no write");
+    let st2 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json();
+    let present = st2["tick"].as_u64().unwrap();
+    assert!(present > tick_after_write);
+
+    // Past tick with no later checkpoint -> available: false, reason: no_checkpoint.
+    let r = srv.get(
+        &format!("/api/v1/workspace/status?tick={tick_after_write}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["available"], false, "{j}");
+    assert_eq!(j["reason"], "no_checkpoint", "{j}");
+
+    // Present tick (>= present, no later checkpoint) -> serves live view!
+    let r_live = srv.get(
+        &format!("/api/v1/workspace/status?tick={present}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(r_live.status, 200, "{}", r_live.text());
+    let j_live = r_live.json();
+    assert_eq!(j_live["view"]["kind"], "live", "{j_live}");
+    assert_eq!(j_live["available"], true, "{j_live}");
+}
+
+#[test]
+fn tick_view_rejects_non_numeric_tick() {
+    let srv = ServeGuard::start_with(
+        "ws_tick_bad",
+        ServeOpts {
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    for bad in [
+        "abc",
+        "-1",
+        "",
+        "1.5",
+        "0123456789abcdef0123456789abcdef01234567",
+    ] {
+        let r = srv.get(
+            &format!("/api/v1/workspace/status?tick={bad}"),
+            &[("Authorization", &srv.bearer())],
+        );
+        assert_eq!(r.status, 400, "tick={bad}: {}", r.text());
+        assert_eq!(r.json()["error"], "bad_tick", "tick={bad}");
+
+        let rd = srv.get(
+            &format!("/api/v1/workspace/diff?path=a.txt&tick={bad}"),
+            &[("Authorization", &srv.bearer())],
+        );
+        assert_eq!(rd.status, 400, "diff tick={bad}: {}", rd.text());
+        assert_eq!(rd.json()["error"], "bad_tick", "diff tick={bad}");
+    }
+}
+
+#[test]
+fn tick_view_never_uses_client_supplied_sha() {
+    let client_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+    #[cfg(unix)]
+    let (log_path, path_env_override) = {
+        use std::os::unix::fs::PermissionsExt;
+        let real_git_out = Command::new("which")
+            .arg("git")
+            .output()
+            .expect("which git");
+        assert!(real_git_out.status.success());
+        let real_git = String::from_utf8_lossy(&real_git_out.stdout)
+            .trim()
+            .to_string();
+
+        let dir = std::env::temp_dir().join(format!("onyx_fake_git_log_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("git_args.log");
+        let wrapper = dir.join("git");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            log_file.display(),
+            real_git
+        );
+        fs::write(&wrapper, script).unwrap();
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let combined = format!("{}:{orig_path}", dir.display());
+        (Some((dir, log_file)), Some(combined))
+    };
+
+    #[cfg(not(unix))]
+    let (log_path, path_env_override): (
+        Option<(std::path::PathBuf, std::path::PathBuf)>,
+        Option<String>,
+    ) = (None, None);
+
+    let extra_env_owned: Vec<(&str, &str)> = match path_env_override.as_deref() {
+        Some(p) => vec![("PATH", p)],
+        None => vec![],
+    };
+
+    let srv = ServeGuard::start_with(
+        "ws_tick_no_client_sha",
+        ServeOpts {
+            extra_env: &extra_env_owned,
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    // 1. Passing 40-hex SHA as tick -> 400 bad_tick.
+    let r1 = srv.get(
+        &format!("/api/v1/workspace/status?tick={client_sha}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(r1.status, 400, "{}", r1.text());
+    assert_eq!(r1.json()["error"], "bad_tick");
+
+    // 2. Passing numeric tick with extra &tree=<sha>&base=<sha> -> extra params ignored, never reach git.
+    let r2 = srv.get(
+        &format!("/api/v1/workspace/status?tick=0&tree={client_sha}&base={client_sha}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(r2.status, 200, "{}", r2.text());
+
+    if let Some((dir, log_file)) = log_path {
+        let logged = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            !logged.contains(client_sha),
+            "client-supplied SHA reached git argv! log:\n{logged}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn tick_view_in_repo_subdirectory_does_not_report_outside_files_as_deleted() {
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "inside.txt", "content": "v1\n" }),
+        ),
+        step_text("sub turn1"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "inside.txt", "content": "v2\n" }),
+        ),
+        step_text("sub turn2"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_tick_subdir",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            workspace_subdir: Some("sub"),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&|root| {
+                git_in(root, &["init", "-q"]);
+                git_in(root, &["config", "user.name", "Test"]);
+                git_in(root, &["config", "user.email", "test@example.com"]);
+                fs::create_dir_all(root.join("sub")).unwrap();
+                fs::create_dir_all(root.join("other")).unwrap();
+                fs::write(root.join("other/outside.txt"), "keep me\n").unwrap();
+                fs::write(root.join("sub/base.txt"), "base\n").unwrap();
+                git_in(root, &["add", "other/outside.txt", "sub/base.txt"]);
+                git_in(root, &["commit", "-q", "-m", "init"]);
+            }),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "write inside v1");
+    let _ = wait_agent_say(&srv, "sub turn1");
+    let tick1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json()["tick"]
+        .as_u64()
+        .unwrap();
+
+    post_cmd(&srv, "write inside v2");
+    let _ = wait_agent_say(&srv, "sub turn2");
+
+    let r = srv.get(
+        &format!("/api/v1/workspace/status?tick={tick1}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["available"], true, "{j}");
+    assert_eq!(j["view"]["kind"], "tick", "{j}");
+    let paths: Vec<_> = j["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["inside.txt"],
+        "files outside workspace subdir must not appear as deleted: {j}"
+    );
+}
+
+#[test]
+fn tick_view_uses_checkpoint_head_not_current_head() {
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "hist.txt", "content": "before_commit\n" }),
+        ),
+        step_text("hist turn1"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "hist.txt", "content": "after_second_write\n" }),
+        ),
+        step_text("hist turn2"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_tick_ckpt_head",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "write hist 1");
+    let _ = wait_agent_say(&srv, "hist turn1");
+    let tick1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json()["tick"]
+        .as_u64()
+        .unwrap();
+
+    post_cmd(&srv, "write hist 2");
+    let _ = wait_agent_say(&srv, "hist turn2");
+
+    // Now commit everything so live HEAD matches hist.txt (live view becomes clean!).
+    git_in(&srv.ws.ws, &["add", "hist.txt"]);
+    git_in(&srv.ws.ws, &["commit", "-q", "-m", "commit hist"]);
+
+    let live = srv
+        .get(
+            "/api/v1/workspace/status?fresh=1",
+            &[("Authorization", &srv.bearer())],
+        )
+        .json();
+    assert_eq!(live["total"], 0, "live view should be clean after commit");
+
+    // Past-tick view STILL compares against the checkpoint's recorded HEAD -> hist.txt still shown!
+    let past = srv
+        .get(
+            &format!("/api/v1/workspace/status?tick={tick1}"),
+            &[("Authorization", &srv.bearer())],
+        )
+        .json();
+    assert_eq!(past["available"], true, "{past}");
+    assert_eq!(past["view"]["kind"], "tick", "{past}");
+    assert_eq!(past["base"], "HEAD", "{past}");
+    let paths: Vec<_> = past["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        paths.contains(&"hist.txt"),
+        "past tick view must use checkpoint HEAD, not current HEAD: {past}"
+    );
+}
+
+#[test]
+fn tick_diff_404_for_path_not_in_that_view() {
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "a.txt", "content": "a1\n" }),
+        ),
+        step_text("a written"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "b.txt", "content": "b1\n" }),
+        ),
+        step_text("b written"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_tick_diff_404",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "write a");
+    let _ = wait_agent_say(&srv, "a written");
+    let tick_after_a = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json()["tick"]
+        .as_u64()
+        .unwrap();
+
+    // Turn 2 checkpoints state BEFORE b.txt is written -> b.txt is NOT in tick_after_a view!
+    post_cmd(&srv, "write b");
+    let _ = wait_agent_say(&srv, "b written");
+
+    let r_a = srv.get(
+        &format!("/api/v1/workspace/diff?path=a.txt&tick={tick_after_a}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(
+        r_a.status,
+        200,
+        "a.txt must be in tick view: {}",
+        r_a.text()
+    );
+
+    let r_b = srv.get(
+        &format!("/api/v1/workspace/diff?path=b.txt&tick={tick_after_a}"),
+        &[("Authorization", &srv.bearer())],
+    );
+    assert_eq!(
+        r_b.status,
+        404,
+        "b.txt was created only after checkpoint: {}",
+        r_b.text()
+    );
+    assert_eq!(r_b.json()["error"], "not_changed");
+}
+
+#[test]
+fn tick_view_ids_are_stable() {
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "stable.txt", "content": "s1\n" }),
+        ),
+        step_text("s1 done"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "stable.txt", "content": "s2\n" }),
+        ),
+        step_text("s2 done"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_tick_stable_ids",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+
+    post_cmd(&srv, "write s1");
+    let _ = wait_agent_say(&srv, "s1 done");
+    let tick1 = srv
+        .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+        .json()["tick"]
+        .as_u64()
+        .unwrap();
+
+    post_cmd(&srv, "write s2");
+    let _ = wait_agent_say(&srv, "s2 done");
+
+    let r1 = srv
+        .get(
+            &format!("/api/v1/workspace/status?tick={tick1}"),
+            &[("Authorization", &srv.bearer())],
+        )
+        .json();
+    let r2 = srv
+        .get(
+            &format!("/api/v1/workspace/status?tick={tick1}"),
+            &[("Authorization", &srv.bearer())],
+        )
+        .json();
+
+    assert_eq!(r1["available"], true);
+    assert_eq!(r1["view_id"], r2["view_id"]);
+    let boot = r1["boot"].as_str().unwrap();
+    let view_id = r1["view_id"].as_str().unwrap();
+    assert!(
+        view_id.starts_with(&format!("tick:{boot}:"))
+            && view_id.len() == format!("tick:{boot}:").len() + 16,
+        "unexpected view_id format: {view_id}"
+    );
+    assert_eq!(r1["files"], r2["files"]);
+    for f in r1["files"].as_array().unwrap() {
+        assert!(f["size"].is_null(), "size must be null in tick view: {f}");
+        assert_eq!(f["fp"].as_str().unwrap().len(), 16);
+    }
+}

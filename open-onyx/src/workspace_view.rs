@@ -22,7 +22,9 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use onyx_workspace::{PermissionDecision, WorkspacePolicy, is_secret_like_rel_path, scrub_secrets};
+use onyx_workspace::{
+    PermissionDecision, RecordedEffect, WorkspacePolicy, is_secret_like_rel_path, scrub_secrets,
+};
 use serde::Serialize;
 
 pub const MAX_WS_FILES: usize = 2000;
@@ -418,6 +420,84 @@ struct NumstatEntry {
     removed: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TickResolution {
+    /// No later checkpoint exists and `requested_tick >= present_tick`: serve live view.
+    Live,
+    /// Resolved to the first recorded checkpoint strictly after `requested_tick`.
+    Resolved(WsView),
+    /// Unavailable (`"no_checkpoint"` or `"git_error"` on malformed recorded SHA).
+    Unavailable(&'static str),
+}
+
+/// Valida un identificador de objeto Git hexadecimal minúsculo (SHA-1 de 40 o SHA-256 de 64).
+pub fn is_valid_git_sha(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Resuelve de forma pura qué vista de workspace corresponde al `requested_tick`:
+/// escoge el primer efecto grabado con `tick > requested_tick` y `tree_sha` no vacío
+/// ordenado por `(tick, id)` — exactamente el árbol que restauraría `/rewind` al mismo tick.
+pub fn resolve_tick_view(
+    effects: &[RecordedEffect],
+    requested_tick: u64,
+    present_tick: u64,
+) -> TickResolution {
+    let mut later_with_tree: Vec<&RecordedEffect> = effects
+        .iter()
+        .filter(|e| {
+            e.tick > requested_tick
+                && e.tree_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+        })
+        .collect();
+    later_with_tree.sort_by_key(|e| (e.tick, e.id.0));
+
+    let Some(chosen) = later_with_tree.first().copied() else {
+        return if requested_tick >= present_tick {
+            TickResolution::Live
+        } else {
+            TickResolution::Unavailable("no_checkpoint")
+        };
+    };
+
+    let tree = chosen
+        .tree_sha
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    if !is_valid_git_sha(tree) {
+        return TickResolution::Unavailable("git_error");
+    }
+
+    let base = chosen
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    if !base.is_empty() && !is_valid_git_sha(base) {
+        return TickResolution::Unavailable("git_error");
+    }
+
+    let resolved_tick = chosen.tick;
+    let approx = effects.iter().any(|e| {
+        e.tick > requested_tick
+            && e.tick <= resolved_tick
+            && e.tool != "fs_write"
+            && e.tool != "fs_edit"
+    });
+
+    TickResolution::Resolved(WsView::Tick {
+        tick: requested_tick,
+        resolved_tick,
+        approx,
+        base: base.to_string(),
+        tree: tree.to_string(),
+    })
+}
+
 /// Calcula el estado de ficheros modificados/añadidos/borrados respecto a Git.
 pub fn compute_status(
     runner: &GitRunner,
@@ -426,8 +506,177 @@ pub fn compute_status(
 ) -> StatusResult {
     match view {
         WsView::Live => compute_live_status(runner, policy),
-        WsView::Tick { .. } => StatusResult::unavailable("git_error"),
+        WsView::Tick { base, tree, .. } => compute_tick_status(runner, policy, base, tree),
     }
+}
+
+fn compute_tick_file_fp(tree: &str, path: &str, status: WsStatus) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(tree.as_bytes());
+    h.update(b"\0");
+    h.update(path.as_bytes());
+    h.update(b"\0");
+    h.update(status.as_str().as_bytes());
+    let hex = h.finalize().to_hex();
+    hex.as_str()[..16].to_string()
+}
+
+pub fn tick_view_id(boot: &str, tree: &str) -> String {
+    let hex = blake3::hash(tree.as_bytes()).to_hex();
+    format!("tick:{boot}:{}", &hex.as_str()[..16])
+}
+
+fn compute_tick_status(
+    runner: &GitRunner,
+    policy: Option<&WorkspacePolicy>,
+    recorded_base: &str,
+    tree_sha: &str,
+) -> StatusResult {
+    if !is_valid_git_sha(tree_sha)
+        || (!recorded_base.is_empty() && !is_valid_git_sha(recorded_base))
+    {
+        return StatusResult::unavailable("git_error");
+    }
+
+    match runner.run(&["rev-parse", "--is-inside-work-tree"]) {
+        Ok(out) => {
+            if std::str::from_utf8(&out.stdout).map(str::trim) != Ok("true") {
+                return StatusResult::unavailable("not_git");
+            }
+        }
+        Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+        Err(GitFailure::Timeout | GitFailure::OutputCap) => {
+            return StatusResult::unavailable("git_error");
+        }
+        Err(GitFailure::Exit { .. }) => return StatusResult::unavailable("not_git"),
+    }
+
+    let (base_label, head_oid, base_oid) = if recorded_base.is_empty() {
+        match runner.run(&["hash-object", "-t", "tree", "--stdin"]) {
+            Ok(out) => {
+                let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if oid.is_empty() {
+                    return StatusResult::unavailable("git_error");
+                }
+                ("empty-tree", None, oid)
+            }
+            Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+            Err(_) => return StatusResult::unavailable("git_error"),
+        }
+    } else {
+        (
+            "HEAD",
+            Some(recorded_base.to_string()),
+            recorded_base.to_string(),
+        )
+    };
+
+    let name_status_out = match runner.run(&[
+        "diff",
+        "--name-status",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        &base_oid,
+        tree_sha,
+        "--",
+        ".",
+    ]) {
+        Ok(o) => o,
+        Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+        Err(_) => return StatusResult::unavailable("git_error"),
+    };
+
+    let numstat_out = match runner.run(&[
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        &base_oid,
+        tree_sha,
+        "--",
+        ".",
+    ]) {
+        Ok(o) => o,
+        Err(GitFailure::Missing) => return StatusResult::unavailable("git_missing"),
+        Err(_) => return StatusResult::unavailable("git_error"),
+    };
+
+    let tracked_statuses = parse_name_status_z(&name_status_out.stdout);
+    let numstats = parse_numstat_z(&numstat_out.stdout);
+
+    let mut hidden: u64 = 0;
+    let mut visible: Vec<WsFile> = Vec::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+
+    for (raw_path, status) in tracked_statuses {
+        let Ok(rel_str) = std::str::from_utf8(&raw_path) else {
+            hidden += 1;
+            continue;
+        };
+        let norm = normalize_rel_path(rel_str);
+        if norm.is_empty() {
+            continue;
+        }
+        if is_hidden_path(runner.root(), &norm, policy) {
+            hidden += 1;
+            continue;
+        }
+        if !seen_paths.insert(norm.clone()) {
+            continue;
+        }
+
+        let ns = numstats.get(&raw_path);
+        let is_bin = ns.is_some_and(|n| n.binary);
+        let (kind, added, removed) = if is_bin {
+            (WsKind::Binary, None, None)
+        } else {
+            (
+                WsKind::Text,
+                ns.and_then(|n| n.added),
+                ns.and_then(|n| n.removed),
+            )
+        };
+        let fp = compute_tick_file_fp(tree_sha, &norm, status);
+        visible.push(WsFile {
+            path: norm,
+            status,
+            kind,
+            size: None,
+            added,
+            removed,
+            fp,
+            untracked: false,
+            staged: false,
+            mtime_ns: None,
+        });
+    }
+
+    visible.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    let total = visible.len() as u64;
+    let truncated = visible.len() > MAX_WS_FILES;
+    if truncated {
+        visible.truncate(MAX_WS_FILES);
+    }
+
+    let mut res = StatusResult {
+        available: true,
+        reason: None,
+        base: base_label,
+        head_oid,
+        files: visible,
+        total,
+        truncated,
+        hidden,
+        digest: [0u8; 32],
+    };
+    res.digest = compute_digest(&res);
+    res
 }
 
 fn compute_live_status(runner: &GitRunner, policy: Option<&WorkspacePolicy>) -> StatusResult {
@@ -1297,6 +1546,108 @@ pub fn serialize_live_status(boot: &str, rev: u64, result: &StatusResult) -> Str
     serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1")
 }
 
+#[derive(Serialize)]
+struct TickViewTag {
+    kind: &'static str,
+    tick: u64,
+    resolved_tick: Option<u64>,
+    approx: bool,
+    source: &'static str,
+}
+
+#[derive(Serialize)]
+struct TickStatusResponse<'a> {
+    schema: &'static str,
+    boot: &'a str,
+    rev: u64,
+    view: TickViewTag,
+    view_id: String,
+    available: bool,
+    reason: Option<&'static str>,
+    base: &'static str,
+    files: &'a [WsFile],
+    total: u64,
+    truncated: bool,
+    hidden: u64,
+    limits: WorkspaceLimits,
+}
+
+pub fn serialize_tick_status(boot: &str, view: &WsView, result: &StatusResult) -> String {
+    let (tick, resolved_tick, approx, view_id) = match view {
+        WsView::Tick {
+            tick,
+            resolved_tick,
+            approx,
+            tree,
+            ..
+        } => (
+            *tick,
+            Some(*resolved_tick),
+            *approx,
+            tick_view_id(boot, tree),
+        ),
+        WsView::Live => (0, None, false, format!("live:{boot}:0")),
+    };
+    let payload = TickStatusResponse {
+        schema: "onyx.web.workspace.v1",
+        boot,
+        rev: 0,
+        view: TickViewTag {
+            kind: "tick",
+            tick,
+            resolved_tick,
+            approx,
+            source: "checkpoint",
+        },
+        view_id,
+        available: result.available,
+        reason: result.reason,
+        base: result.base,
+        files: &result.files,
+        total: result.total,
+        truncated: result.truncated,
+        hidden: result.hidden,
+        limits: WorkspaceLimits {
+            max_files: MAX_WS_FILES,
+            max_diff_bytes: MAX_WS_DIFF_BYTES,
+            max_diff_lines: MAX_WS_DIFF_LINES,
+            max_line_chars: MAX_WS_LINE_CHARS,
+        },
+    };
+    serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1 tick status")
+}
+
+pub fn serialize_tick_unavailable(boot: &str, tick: u64, reason: &'static str) -> String {
+    let unavailable = StatusResult::unavailable(reason);
+    let payload = TickStatusResponse {
+        schema: "onyx.web.workspace.v1",
+        boot,
+        rev: 0,
+        view: TickViewTag {
+            kind: "tick",
+            tick,
+            resolved_tick: None,
+            approx: false,
+            source: "checkpoint",
+        },
+        view_id: format!("tick:{boot}:unavailable:{tick}"),
+        available: false,
+        reason: unavailable.reason,
+        base: "",
+        files: &[],
+        total: 0,
+        truncated: false,
+        hidden: 0,
+        limits: WorkspaceLimits {
+            max_files: MAX_WS_FILES,
+            max_diff_bytes: MAX_WS_DIFF_BYTES,
+            max_diff_lines: MAX_WS_DIFF_LINES,
+            max_line_chars: MAX_WS_LINE_CHARS,
+        },
+    };
+    serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1 tick unavailable")
+}
+
 fn generate_boot_id() -> Result<String, String> {
     let mut bytes = [0u8; 8];
     crate::web::fill_os_random(&mut bytes)?;
@@ -1324,12 +1675,45 @@ struct WatchState {
     last_computed_at: Option<Instant>,
 }
 
+struct TickStatusCache {
+    cap: usize,
+    entries: VecDeque<(String, Arc<StatusResult>)>,
+}
+
+impl TickStatusCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<StatusResult>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let val = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: String, val: Arc<StatusResult>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_back((key, val));
+        while self.entries.len() > self.cap {
+            self.entries.pop_front();
+        }
+    }
+}
+
 /// Watcher de workspace en hilo dedicado (`onyx-ws-watch`).
 pub struct WorkspaceWatch {
     boot: String,
     state: Arc<Mutex<WatchState>>,
     cv: Arc<Condvar>,
     git_lock: Arc<Mutex<()>>,
+    tick_cache: Mutex<TickStatusCache>,
     sse_clients: Arc<AtomicUsize>,
     quit: Arc<AtomicBool>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
@@ -1584,10 +1968,27 @@ impl WorkspaceWatch {
             state,
             cv,
             git_lock,
+            tick_cache: Mutex::new(TickStatusCache::new(WS_TICK_CACHE)),
             sse_clients,
             quit,
             worker: Mutex::new(Some(handle)),
         }))
+    }
+
+    pub fn get_cached_tick_status(&self, key: &str) -> Option<Arc<StatusResult>> {
+        let mut cache = match self.tick_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cache.get(key)
+    }
+
+    pub fn put_cached_tick_status(&self, key: String, status: Arc<StatusResult>) {
+        let mut cache = match self.tick_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cache.insert(key, status);
     }
 
     pub fn last_event_json(&self) -> Option<String> {
@@ -1825,6 +2226,59 @@ pub fn serialize_live_diff(boot: &str, rev: u64, result: &DiffResult) -> String 
     serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1 diff")
 }
 
+#[derive(Serialize)]
+struct TickDiffResponse<'a> {
+    schema: &'static str,
+    boot: &'a str,
+    rev: u64,
+    view: TickViewTag,
+    view_id: String,
+    path: &'a str,
+    status: WsStatus,
+    kind: WsKind,
+    truncated: bool,
+    redacted: bool,
+    diff: Option<&'a str>,
+}
+
+pub fn serialize_tick_diff(boot: &str, view: &WsView, result: &DiffResult) -> String {
+    let (tick, resolved_tick, approx, view_id) = match view {
+        WsView::Tick {
+            tick,
+            resolved_tick,
+            approx,
+            tree,
+            ..
+        } => (
+            *tick,
+            Some(*resolved_tick),
+            *approx,
+            tick_view_id(boot, tree),
+        ),
+        WsView::Live => (0, None, false, format!("live:{boot}:0")),
+    };
+    let payload = TickDiffResponse {
+        schema: "onyx.web.workspace.v1",
+        boot,
+        rev: 0,
+        view: TickViewTag {
+            kind: "tick",
+            tick,
+            resolved_tick,
+            approx,
+            source: "checkpoint",
+        },
+        view_id,
+        path: &result.path,
+        status: result.status,
+        kind: result.kind,
+        truncated: result.truncated,
+        redacted: result.redacted,
+        diff: result.diff.as_deref(),
+    };
+    serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1 tick diff")
+}
+
 fn is_clean_rel_path(p: &str) -> bool {
     if p.is_empty()
         || p.len() > MAX_REL_PATH_BYTES
@@ -1886,9 +2340,6 @@ pub fn compute_diff(
     path: &str,
 ) -> Result<DiffResult, DiffError> {
     validate_rel_path(path)?;
-    if !matches!(view, WsView::Live) {
-        return Err(DiffError::NotChanged);
-    }
     if !members.available {
         return Err(DiffError::NotChanged);
     }
@@ -1913,48 +2364,82 @@ pub fn compute_diff(
         });
     }
 
-    let raw_diff = if member.untracked {
-        match synthesize_untracked_diff(runner.root(), path)? {
-            SynthesizedUntracked::Text(diff) => diff,
-            SynthesizedUntracked::NonText(kind) => {
-                return Ok(DiffResult {
-                    path: member.path.clone(),
-                    status: member.status,
-                    kind,
-                    truncated: false,
-                    redacted: false,
-                    diff: None,
-                });
+    let raw_diff = match view {
+        WsView::Tick { base, tree, .. } => {
+            if !is_valid_git_sha(tree) || (!base.is_empty() && !is_valid_git_sha(base)) {
+                return Err(DiffError::NotChanged);
+            }
+            let base_oid = if base.is_empty() {
+                let out = runner
+                    .run(&["hash-object", "-t", "tree", "--stdin"])
+                    .map_err(DiffError::Git)?;
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                base.clone()
+            };
+            let out = runner
+                .run(&[
+                    "diff",
+                    "-U3",
+                    "--no-color",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--relative",
+                    &base_oid,
+                    tree,
+                    "--",
+                    path,
+                ])
+                .map_err(DiffError::Git)?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            strip_diff_headers(&text)
+        }
+        WsView::Live => {
+            if member.untracked {
+                match synthesize_untracked_diff(runner.root(), path)? {
+                    SynthesizedUntracked::Text(diff) => diff,
+                    SynthesizedUntracked::NonText(kind) => {
+                        return Ok(DiffResult {
+                            path: member.path.clone(),
+                            status: member.status,
+                            kind,
+                            truncated: false,
+                            redacted: false,
+                            diff: None,
+                        });
+                    }
+                }
+            } else {
+                let base_oid = if members.base == "HEAD" {
+                    members
+                        .head_oid
+                        .clone()
+                        .unwrap_or_else(|| "HEAD".to_string())
+                } else {
+                    let out = runner
+                        .run(&["hash-object", "-t", "tree", "--stdin"])
+                        .map_err(DiffError::Git)?;
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                };
+                let out = runner
+                    .run(&[
+                        "diff",
+                        "-U3",
+                        "--no-color",
+                        "--no-renames",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--relative",
+                        &base_oid,
+                        "--",
+                        path,
+                    ])
+                    .map_err(DiffError::Git)?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                strip_diff_headers(&text)
             }
         }
-    } else {
-        let base_oid = if members.base == "HEAD" {
-            members
-                .head_oid
-                .clone()
-                .unwrap_or_else(|| "HEAD".to_string())
-        } else {
-            let out = runner
-                .run(&["hash-object", "-t", "tree", "--stdin"])
-                .map_err(DiffError::Git)?;
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        let out = runner
-            .run(&[
-                "diff",
-                "-U3",
-                "--no-color",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--relative",
-                &base_oid,
-                "--",
-                path,
-            ])
-            .map_err(DiffError::Git)?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        strip_diff_headers(&text)
     };
 
     let (bounded, redacted, truncated) = redact_and_bound_diff(&raw_diff);
@@ -3438,5 +3923,155 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(keys, expected);
+    }
+
+    fn make_effect(
+        id: u64,
+        tick: u64,
+        tool: &str,
+        head_sha: Option<&str>,
+        tree_sha: Option<&str>,
+    ) -> RecordedEffect {
+        RecordedEffect {
+            id: onyx_soul_agents::ConceptId(id),
+            tick,
+            agent: 1,
+            tool: tool.to_string(),
+            target: "a.txt".to_string(),
+            reversibility: "reversible".to_string(),
+            summary: String::new(),
+            head_sha: head_sha.map(str::to_string),
+            tree_sha: tree_sha.map(str::to_string),
+            symbols: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tick_resolution_picks_first_later_effect_with_tree() {
+        let sha_h1 = "1111111111111111111111111111111111111111";
+        let sha_t1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_t2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let sha_t3 = "cccccccccccccccccccccccccccccccccccccccc";
+        let effects = vec![
+            // Earlier effect at tick 5 (<= requested tick 6): ignored
+            make_effect(1, 5, "fs_write", Some(sha_h1), Some(sha_t1)),
+            // Effect at tick 7 without tree_sha: skipped for tree selection
+            make_effect(2, 7, "fs_edit", Some(sha_h1), None),
+            // Two effects at tick 9: lower ConceptId (10 < 12) MUST win even if given out of order
+            make_effect(12, 9, "fs_write", Some(sha_h1), Some(sha_t3)),
+            make_effect(10, 9, "fs_write", Some(sha_h1), Some(sha_t2)),
+        ];
+
+        let res = resolve_tick_view(&effects, 6, 15);
+        assert_eq!(
+            res,
+            TickResolution::Resolved(WsView::Tick {
+                tick: 6,
+                resolved_tick: 9,
+                approx: false,
+                base: sha_h1.to_string(),
+                tree: sha_t2.to_string(),
+            })
+        );
+
+        // No later checkpoint and requested < present -> no_checkpoint
+        assert_eq!(
+            resolve_tick_view(&effects, 9, 15),
+            TickResolution::Unavailable("no_checkpoint")
+        );
+        // No later checkpoint and requested >= present -> Live
+        assert_eq!(resolve_tick_view(&effects, 15, 15), TickResolution::Live);
+        assert_eq!(resolve_tick_view(&effects, 20, 15), TickResolution::Live);
+    }
+
+    #[test]
+    fn tick_resolution_marks_approx_when_non_fs_effect_in_between() {
+        let sha_h = "2222222222222222222222222222222222222222";
+        let sha_t = "dddddddddddddddddddddddddddddddddddddddd";
+        let effects = vec![
+            make_effect(1, 7, "shell_exec", Some(sha_h), None),
+            make_effect(2, 9, "fs_write", Some(sha_h), Some(sha_t)),
+        ];
+
+        assert_eq!(
+            resolve_tick_view(&effects, 6, 12),
+            TickResolution::Resolved(WsView::Tick {
+                tick: 6,
+                resolved_tick: 9,
+                approx: true,
+                base: sha_h.to_string(),
+                tree: sha_t.to_string(),
+            })
+        );
+
+        // Asking at tick 7 excludes tick 7 (strictly > N), so no non-fs effect in (7, 9].
+        assert_eq!(
+            resolve_tick_view(&effects, 7, 12),
+            TickResolution::Resolved(WsView::Tick {
+                tick: 7,
+                resolved_tick: 9,
+                approx: false,
+                base: sha_h.to_string(),
+                tree: sha_t.to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn tick_resolution_rejects_malformed_shas() {
+        let good_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let good_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // Option-like tree_sha rejected
+        let bad_tree = vec![make_effect(
+            1,
+            5,
+            "fs_write",
+            Some(good_sha),
+            Some("--upload-pack=evil"),
+        )];
+        assert_eq!(
+            resolve_tick_view(&bad_tree, 2, 10),
+            TickResolution::Unavailable("git_error")
+        );
+
+        // Uppercase hex or wrong length rejected
+        let upper_tree = vec![make_effect(
+            1,
+            5,
+            "fs_write",
+            Some(good_sha),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        )];
+        assert_eq!(
+            resolve_tick_view(&upper_tree, 2, 10),
+            TickResolution::Unavailable("git_error")
+        );
+
+        // Malformed head_sha rejected
+        let bad_head = vec![make_effect(
+            1,
+            5,
+            "fs_write",
+            Some("HEAD~1"),
+            Some(good_sha),
+        )];
+        assert_eq!(
+            resolve_tick_view(&bad_head, 2, 10),
+            TickResolution::Unavailable("git_error")
+        );
+
+        // Valid 64-hex SHA-256 + empty head_sha (empty-tree) accepted
+        let sha256_ok = vec![make_effect(1, 5, "fs_write", Some(""), Some(good_sha256))];
+        assert_eq!(
+            resolve_tick_view(&sha256_ok, 2, 10),
+            TickResolution::Resolved(WsView::Tick {
+                tick: 2,
+                resolved_tick: 5,
+                approx: false,
+                base: String::new(),
+                tree: good_sha256.to_string(),
+            })
+        );
     }
 }
