@@ -119,6 +119,7 @@ pub fn find_chrome_in(
 }
 
 fn default_fallback_paths() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut out = vec![PathBuf::from(
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     )];
