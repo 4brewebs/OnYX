@@ -52,3 +52,13 @@ The system SHALL NOT send an SSE `retry:` field or any `milestones` event on the
 
 - **WHEN** a milestone is saved during a session
 - **THEN** the graph stream carries no milestone event and the list is visible only through `GET /api/v1/graph/milestones`
+
+### Requirement: Graph stream never carries workspace events
+
+The system SHALL NOT send `event: workspace` on the graph stream.
+
+#### Scenario: Write during a graph subscription
+
+- **GIVEN** a client subscribed to `GET /api/v1/graph/events`
+- **WHEN** the agent runs `fs_write`
+- **THEN** the graph stream carries no `event: workspace` frame
