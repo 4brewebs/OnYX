@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Event-driven graph stream lifecycle with backoff and no polling
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §14; G-U9

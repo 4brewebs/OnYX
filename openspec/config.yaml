@@ -1,0 +1,73 @@
+schema: spec-driven
+
+context: |
+  Project: OnYX (https://github.com/4brewebs/OnYX). Rust workspace: onyx-core, onyx-soul,
+  onyx-soul-agents, onyx-scent, onyx-workspace, open-onyx (binary `openonyx`), examples.
+  Baseline for release 0.2.1: `main` at add4345 (= v0.2.0). Work branch: `develop`.
+  Toolchain: Rust 1.85.1 (rust-toolchain.toml), edition 2024, resolver 3.
+  Hard constraints:
+  - No new crates in any Cargo.toml (not even dev-dependencies). onyx-core and souls stay
+    at zero external dependencies.
+  - No new `unsafe` in production code.
+  - The brain is synchronous and deterministic (Tick { n }, no wall clock in systems);
+    concurrency, git, HTTP and models live in adapters (open-onyx, onyx-workspace).
+  - PWA: vanilla HTML/CSS/JS, no build step, no npm, embedded with include_str!, strict CSP
+    with Trusted Types (`require-trusted-types-for 'script'`, no policy).
+  - Never colour alone (the product owner has protanomaly): every state has a word and a shape.
+  - Docs are honest: only implemented behaviour is documented as a current capability.
+  Front work follows the modern-web-guidance skill. Front changes are owned by Vitral,
+  server/sandbox/workspace changes by Lince. External coding agents implement; Adolfo
+  reviews every commit; Esclavo owns CI. No push, merge, tag or publish without Lucas's
+  explicit OK. Commit author email: lmserrano@minsait.com.
+  Verify commands (identical to CI .github/workflows/ci.yml):
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --locked
+  File:line citations refer to add4345; if a line drifted, find the cited symbol by name.
+  If a spec and the code disagree, stop and report; do not improvise.
+  Front stack rules (changes owned by Vitral; never relaxed by a change):
+  - Vanilla JS/CSS/HTML. No framework, no build step, no npm. Assets are embedded with
+    include_str! and served by `openonyx serve` (SSE, no tokio).
+  - CSP `script-src 'self'` and `require-trusted-types-for 'script'`. DOM only via createElement,
+    textContent, setAttribute and CSSOM. Forbidden: innerHTML, insertAdjacentHTML, outerHTML,
+    document.write, eval, new Function, setAttribute('style', ...). No trustedTypes policy in 0.2.1.
+  - Session cookie is `__Host-`.
+  - Refresh is SSE only: zero polling, no new setInterval. One-shot setTimeout re-armed by events
+    is allowed.
+  - Accessibility: nothing may depend on colour alone (the owner has severe protanomaly). Every
+    state needs shape + text. Give WCAG contrast ratios (>= 4.5:1 text, >= 3:1 borders and focus).
+    Honour prefers-reduced-motion and forced-colors.
+  - Front tests run ONLY in Google Chrome headless, driven from the Rust test
+    open-onyx/tests/web_browser.rs. Level H = static pages with a CSP <meta> + --dump-dom.
+    Level C = CDP over --remote-debugging-pipe. No Node, no npm, no Puppeteer.
+    Profiles: E = 1440x900 DPR 1; M = 360x740 DPR 3 mobile+touch (CDP Emulation); FC = forced-colors;
+    RM = prefers-reduced-motion; protanopia/achromatopsia via Emulation.setEmulatedVisionDeficiency.
+  - Front changes reference server work by contract name (R-G1..R-G10, WS_REDACTION_MARK, route
+    /graph-classic.js); the server changes specify it.
+  - Implementation guidance follows Google Chrome's modern-web-guidance. Cite the guide id in design.md
+    or in a scenario when it applies. Volatile guides (2d-panning, expose-canvas-content-to-browser-features)
+    are NOT unlocked and their APIs are NOT used.
+  Spec language: English. Requirement headers are unique identifiers: never reword them in a
+  MODIFIED delta.
+
+rules:
+  proposal:
+    - State the owner (Lince or Vitral), the release (0.2.1) and the source SDD section.
+    - List dependencies on other changes by change id under Impact.
+    - State what is out of scope.
+    - Front changes list dependencies as `Depends on:` and `Blocks:` under Impact and link their
+      design mocks (design/<id>/ at the repo root).
+  specs:
+    - Requirements describe observable behaviour (HTTP, SSE, JSON, CLI output, files on disk).
+    - JSON field names and types are normative; field order is not.
+    - Every requirement has at least one scenario, including the error and hostile cases.
+    - Front requirements use SHALL or MUST, and state the non-colour cue (shape, glyph, text)
+      wherever a state is shown; their scenarios can run in Chrome headless (E 1440x900, M 360x740).
+  design:
+    - Put Rust signatures, module names and file:line (add4345) here, not in specs.
+    - Front design.md also carries the modern-web-guidance ids.
+  tasks:
+    - One commit per task group; each group lands its own tests.
+    - Name every required test; end with the three verify commands.
+    - Front tasks name the files under open-onyx/web/ that change; the last tasks are the Chrome
+      headless tests.

@@ -1,0 +1,84 @@
+## Purpose
+
+The "On disk" block in the chat: what the agent changed in the workspace, per tick, safe to read and cheap when closed.
+
+## ADDED Requirements
+
+### Requirement: Current and history blocks in the chat
+When the focused agent is the root agent, the chat SHALL show exactly one `<details class="ws-block ws-current">` inside the fixed slot `#ws-current-slot` and one `<details class="ws-block tick-disk">` for each history entry other than the current revision, placed after the last transcript entry whose tick is at or before the entry's `anchor_tick`. Subagent views MUST show no workspace blocks.
+
+#### Scenario: Blocks after a run with edits
+- **GIVEN** a session with two checkpointed ticks and a server that reports `history[]` with two entries
+- **WHEN** the chat renders on E (1440x900)
+- **THEN** `#messages` children are `[historyContainer, #ws-current-slot, liveSlot]` and `#ws-current-slot` holds one `.ws-current`
+- **AND** `.tick-disk` blocks sit inside `historyContainer` after their anchor entries
+- _Reference mock: [03-chat-on-disk.png](../../../../../design/add-workspace-chat-block/03-chat-on-disk.png)_
+
+#### Scenario: Slot survives a re-render
+- **WHEN** `renderMessages` replaces the history children
+- **THEN** the same `#ws-current-slot` node is still attached and its open state is unchanged
+
+### Requirement: Summary is text, never colour alone
+Each block summary SHALL read "On disk · " followed by a text headline (for example "3 files changed (+12 −4)"), with decorative glyphs `aria-hidden`, nothing interactive inside the summary, and `--ink-primary` text at >= 4.5:1 in both themes.
+
+#### Scenario: Protanopia
+- **WHEN** a capture is taken in protanopia with a block that has failed tests
+- **THEN** the headline still states the counts and the "Tests: FAILED" word
+
+### Requirement: Closed means no work
+A closed block MUST contain only its `<summary>`, MUST NOT issue any network request, and on close MUST destroy its body, including open diffs. The first request SHALL happen on the `toggle` to open.
+
+#### Scenario: Load with blocks closed
+- **GIVEN** CDP `Network.enable`
+- **WHEN** the chat loads and 10 `workspace` events arrive
+- **THEN** no request to `/api/v1/workspace/*` is made
+
+#### Scenario: Open then close
+- **WHEN** the user opens a block, opens a file, then closes the block
+- **THEN** the body and the diff nodes are gone from the DOM
+
+### Requirement: Never forced, never announced on arrival
+The block MUST NOT open by itself, MUST NOT change the Panels alert counter, and MUST NOT be announced when it appears. Test outcomes (`last_run`) SHALL be announced as pinned messages only on a live transition, never while scrubbing the time debugger and never after a page reload.
+
+#### Scenario: Scrub and reload
+- **GIVEN** a failed run in `last_run`
+- **WHEN** the debugger is frozen and the cursor crosses the run and back 30 times, and then the page is reloaded
+- **THEN** the allowlisted live regions receive no text
+
+#### Scenario: Live failure
+- **WHEN** a live `last_run` changes from passed to failed
+- **THEN** one short message like "Tests failed: …, exit 1." is announced, without paths or excerpt
+
+### Requirement: Safe diff rendering with a visible redaction mark
+Diff and excerpt lines SHALL be built with element creation and text nodes (sign included), never with markup strings. When the response has `redacted: true` the block SHALL show the plain-text banner "Secrets redacted in this view", and every exact occurrence of the server token `██ redacted` SHALL be wrapped in `<span class="ws-redacted" aria-label="redacted">` whose text is that token. The client MUST NOT try to detect secrets itself.
+
+#### Scenario: Redacted line
+- **GIVEN** a diff payload with `redacted: true` and a line `+██ redacted`
+- **WHEN** the file is opened
+- **THEN** the banner text is present and the line contains one `.ws-redacted` span
+- **AND** the accessibility tree name for the span is "redacted" and the raw secret is nowhere in the DOM
+
+#### Scenario: Hostile content
+- **GIVEN** a path containing `<img onerror=...>` and U+202E
+- **WHEN** the file row is rendered
+- **THEN** the path appears as literal text with the control character replaced by a visible `⟦U+202E⟧` marker, and no CSP or Trusted Types violation is logged
+
+#### Scenario: Forced colors
+- **WHEN** forced-colors is active
+- **THEN** `.ws-redacted` has a visible `CanvasText` border
+
+### Requirement: Focus and state survive updates
+Re-placing blocks SHALL be idempotent, SHALL move a block only when it is misplaced, and MUST keep focus on the previously focused element (or the nearest `<summary>` if it disappeared). Open blocks and open file rows that still exist keep their nodes.
+
+#### Scenario: Event while a file row has focus
+- **GIVEN** a block open with focus on a file `<summary>`
+- **WHEN** a `workspace` event with a new `rev` arrives
+- **THEN** `document.activeElement` is still that row (or its neighbour if the row is gone), and rows whose `rowSig` is unchanged are not replaced
+
+### Requirement: Mobile layout
+At 360x740 the summary text SHALL wrap without truncating the headline, `.ws-diff` SHALL scroll horizontally in its own box, `<summary>` and "Refresh" targets SHALL be at least 44x44 px, and the page MUST NOT scroll horizontally.
+
+#### Scenario: Phone
+- **GIVEN** M (360x740) with an open block and a wide diff line
+- **WHEN** the page is measured
+- **THEN** `document.documentElement.scrollWidth <= innerWidth`, targets are >= 44x44, and `.ws-diff` has `scrollWidth > clientWidth`

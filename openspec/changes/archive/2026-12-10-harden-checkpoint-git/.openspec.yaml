@@ -1,0 +1,9 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Checkpoint and restore never run repository-controlled programs (fsmonitor, filter drivers, external diff)
+affected_areas:
+  - onyx-workspace/state
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-fixes.md FIX-102 (R-3); SDD-workspace-panel.md v3 D-8 and §5.6
+x-blocks: release tag 0.2.1

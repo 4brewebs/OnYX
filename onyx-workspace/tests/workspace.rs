@@ -4011,3 +4011,300 @@ fn bridge_drop_removes_unapplied_isolated_worktrees() {
     // `root` sigue intacto (nada se aplicó).
     assert_eq!(fs::read_to_string(dir.0.join("a.rs")).unwrap(), "A1\n");
 }
+
+#[test]
+fn tool_completion_hook_fires_for_executed_root_tools_only() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = TempDir::new("hook_root_only");
+    let wt_base = TempDir::new("hook_root_only_wt");
+    init_git_repo(&dir.0);
+    fs::write(dir.0.join("a.rs"), "A1\n").unwrap();
+    git_commit_all(&dir.0, "init");
+
+    let mut policy = WorkspacePolicy::new(&dir.0).unwrap();
+    policy.permissions.deny.push("fs_write(.env)".into());
+    let tools = WorkspaceTools::new(policy);
+
+    let fired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fired_cl = Arc::clone(&fired);
+
+    let config = AgentConfig::default();
+    let mut host = AgentHost::builder(11)
+        .config(config.clone())
+        .system(Box::new(SubagentSystem::new(config)))
+        .build()
+        .unwrap();
+    let spec = AgentSpec::new("parent", "exercise hook")
+        .with_tools([SPAWN_AGENT_TOOL, "fs_write", "fs_read"])
+        .with_timeout_ticks(64);
+    host.spawn(&spec);
+
+    let ws_bridge = WorkspaceToolBridge::new(host.vocab(), tools)
+        .with_worktree_base_dir(Some(wt_base.0.clone()))
+        .with_tool_completion_hook(Arc::new(move |tool: &str| {
+            fired_cl.lock().unwrap().push(tool.to_string());
+        }));
+
+    let mut driver = IsolatedTestDriver::new(host.vocab(), ws_bridge, |req: &AgentView| {
+        if req.name == "worker-iso" {
+            if req.memory.iter().any(|(k, _)| k == "observe") {
+                Some(Reply::done(req.agent, req.request, "iso done"))
+            } else {
+                // Herramienta en worktree aislado: NO debe disparar el hook del root.
+                Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "fs_write",
+                    r#"{"path":"a.rs","content":"isolated\n"}"#,
+                ))
+            }
+        } else {
+            let calls = req.memory.iter().filter(|(k, _)| k == "call").count();
+            match calls {
+                // 1. Llamada en root permitida → SÍ dispara el hook.
+                0 => Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "fs_write",
+                    r#"{"path":"notes.txt","content":"hello\n"}"#,
+                )),
+                // 2. Llamada denegada por política → NO dispara el hook.
+                1 => Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "fs_write",
+                    r#"{"path":".env","content":"SECRET=1\n"}"#,
+                )),
+                // 3. Subagente en worktree aislado → sus `fs_write` NO disparan el hook.
+                2 => Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    SPAWN_AGENT_TOOL,
+                    r#"{"name":"worker-iso","goal":"edit a.rs","isolated":true}"#,
+                )),
+                _ => Some(Reply::done(req.agent, req.request, "all done")),
+            }
+        }
+    });
+
+    assert!(host.run_until_settled(&mut driver, 48));
+    assert!(dir.0.join("notes.txt").exists());
+    assert!(!dir.0.join(".env").exists());
+
+    let recorded = fired.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec!["fs_write".to_string()],
+        "hook must fire exactly once for the executed root fs_write, not for denied or isolated calls"
+    );
+}
+
+#[test]
+fn fs_delete_removes_regular_file_and_blocks_unsafe_targets() {
+    let dir = TempDir::new("fs_delete_safety");
+    fs::create_dir_all(dir.0.join("notes")).unwrap();
+    fs::create_dir_all(dir.0.join(".git")).unwrap();
+    fs::create_dir_all(dir.0.join(".onyx/vault/sess")).unwrap();
+    fs::write(dir.0.join("notes/tmp.md"), "line one\nline two\n").unwrap();
+    fs::write(dir.0.join("notes/bin.dat"), [0u8, 159, 146, 150]).unwrap();
+    fs::write(dir.0.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(dir.0.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(dir.0.join(".onyx/config.toml"), "[permissions]\n").unwrap();
+    fs::write(dir.0.join(".onyx/vault/sess/a.tr"), "x").unwrap();
+
+    assert!(WorkspaceTools::all_tool_names().contains(&"fs_delete"));
+    assert!(WorkspaceTools::all_tool_names_with_subagents().contains(&"fs_delete"));
+    assert!(WorkspaceTools::approval_required_names().contains(&"fs_delete"));
+    assert!(onyx_workspace::is_mutating_tool("fs_delete"));
+
+    // Plan mode blocks fs_delete; path rule matches `fs_delete(notes/*)`.
+    let policy = WorkspacePolicy::new(&dir.0)
+        .unwrap()
+        .with_permissions(PermissionRules {
+            deny: vec![],
+            allow: vec!["fs_delete(notes/*)".into()],
+            ask: vec![],
+        });
+    assert_eq!(
+        policy.evaluate_permission_in_mode(
+            WorkspaceMode::Plan,
+            "fs_delete",
+            r#"{"path":"notes/tmp.md"}"#
+        ),
+        PermissionDecision::Deny
+    );
+    assert_eq!(
+        policy.evaluate_permission_in_mode(
+            WorkspaceMode::Build,
+            "fs_delete",
+            r#"{"path":"notes/tmp.md"}"#
+        ),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        policy.evaluate_permission_in_mode(
+            WorkspaceMode::Build,
+            "fs_delete",
+            r#"{"path":".git/HEAD"}"#
+        ),
+        PermissionDecision::Deny
+    );
+    assert_eq!(
+        policy.evaluate_permission_in_mode(WorkspaceMode::Build, "fs_delete", r#"{"path":".env"}"#),
+        PermissionDecision::Deny
+    );
+
+    // Unified deletion diff previews for text and binary files.
+    let text_diff =
+        onyx_workspace::preview_tool_diff(&dir.0, "fs_delete", r#"{"path":"notes/tmp.md"}"#, 20)
+            .expect("text delete preview");
+    assert!(text_diff.contains("--- a/notes/tmp.md"), "{text_diff}");
+    assert!(text_diff.contains("+++ /dev/null"), "{text_diff}");
+    assert!(text_diff.contains("-line one"), "{text_diff}");
+
+    let bin_diff =
+        onyx_workspace::preview_tool_diff(&dir.0, "fs_delete", r#"{"path":"notes/bin.dat"}"#, 20)
+            .expect("binary delete preview");
+    assert!(bin_diff.contains("delete binary file"), "{bin_diff}");
+
+    let tools = WorkspaceTools::new(policy);
+
+    // Unsafe targets are rejected and remain untouched on disk.
+    for bad in [
+        "notes",
+        ".git/HEAD",
+        ".env",
+        ".onyx/config.toml",
+        ".onyx/vault/sess/a.tr",
+        "../outside.txt",
+        "notes/missing.md",
+        ".",
+    ] {
+        let err = tools
+            .execute("fs_delete", &format!(r#"{{"path":"{bad}"}}"#))
+            .expect_err(&format!("expected fs_delete({bad}) to fail"));
+        assert!(!err.is_empty());
+    }
+    assert!(dir.0.join(".git/HEAD").is_file());
+    assert!(dir.0.join(".env").is_file());
+    assert!(dir.0.join(".onyx/config.toml").is_file());
+
+    #[cfg(unix)]
+    {
+        fs::write(dir.0.join("notes/target.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("notes/target.txt"), dir.0.join("notes/link.txt"))
+            .unwrap();
+        let err = tools
+            .execute("fs_delete", r#"{"path":"notes/link.txt"}"#)
+            .expect_err("symlink delete must be rejected");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(dir.0.join("notes/target.txt").is_file());
+        assert!(fs::symlink_metadata(dir.0.join("notes/link.txt")).is_ok());
+    }
+
+    // Happy path: read, delete, and verify file + seen cache invalidated.
+    let _ = tools
+        .execute("fs_read", r#"{"path":"notes/tmp.md"}"#)
+        .unwrap();
+    let obs = tools
+        .execute("fs_delete", r#"{"path":"notes/tmp.md"}"#)
+        .unwrap();
+    assert!(obs.contains("deleted notes/tmp.md"), "{obs}");
+    assert!(!dir.0.join("notes/tmp.md").exists());
+    assert!(
+        tools
+            .execute("fs_read", r#"{"path":"notes/tmp.md"}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn fs_delete_captures_git_checkpoint_and_records_auto_reversible_effect() {
+    let dir = TempDir::new("fs_delete_checkpoint");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir.0)
+            .output()
+            .expect("git available");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@onyx.local"]);
+    run_git(&["config", "user.name", "Onyx Test"]);
+    fs::write(dir.0.join("keep.txt"), "precious\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let checkpoints = PendingCheckpoints::default();
+    let policy = WorkspacePolicy::new(&dir.0).unwrap();
+    let tools = WorkspaceTools::new(policy);
+
+    let mut host = AgentHost::builder(1)
+        .config(AgentConfig::default())
+        .system(Box::new(
+            WorkspaceLedgerSystem::new().with_checkpoints(checkpoints.clone()),
+        ))
+        .build()
+        .unwrap();
+    let ws_vocab = WorkspaceVocab::resolve_with(|n| host.attr(n));
+    let vocab = host.vocab();
+    host.spawn(
+        &AgentSpec::new("root", "delete keep.txt")
+            .with_tools(WorkspaceTools::all_tool_names().iter().copied()),
+    );
+
+    let responder = |req: &AgentView| {
+        if let Some((_, obs)) = req.memory.iter().find(|(k, _)| k == "observe") {
+            Some(Reply::done(req.agent, req.request, obs.clone()))
+        } else if req.memory.iter().any(|(k, _)| k == "call") {
+            None
+        } else {
+            Some(Reply::call_structured(
+                req.agent,
+                req.request,
+                "fs_delete",
+                r#"{"path":"keep.txt"}"#,
+            ))
+        }
+    };
+    let ws_bridge = WorkspaceToolBridge::new(vocab, tools)
+        .with_mode(WorkspaceMode::Build)
+        .with_workspace_vocab(ws_vocab)
+        .with_checkpoints(checkpoints)
+        .wrapping(HeadlessDriver::new());
+    let mut driver = RecordingBridge::new(vocab, responder).wrapping(ws_bridge);
+
+    assert!(host.run_until_settled(&mut driver, 32));
+    assert!(!dir.0.join("keep.txt").exists(), "keep.txt must be deleted");
+
+    let aid = host.agents()[0];
+    let obs_text = host.result(aid).expect("observe recorded in done result");
+    assert!(
+        obs_text.contains("[checkpoint:"),
+        "expected pre-mutation checkpoint tag in observation: {obs_text}"
+    );
+
+    let eff = onyx_workspace::latest_undoable_effect(host.graph(), &ws_vocab)
+        .expect("auto-reversible fs_delete effect");
+    assert_eq!(eff.tool, "fs_delete");
+    assert_eq!(eff.target, "keep.txt");
+    assert_eq!(
+        eff.reversibility,
+        onyx_workspace::EffectReversibility::AutoReversible.as_str()
+    );
+    let tree_sha = eff.tree_sha.expect("checkpoint tree_sha recorded");
+
+    // Restoring the captured checkpoint brings `keep.txt` back identically.
+    onyx_workspace::restore_git_tree_checkpoint(&dir.0, &tree_sha).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.0.join("keep.txt")).unwrap(),
+        "precious\n"
+    );
+}

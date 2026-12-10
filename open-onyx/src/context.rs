@@ -13,6 +13,9 @@ use serde_json::Value as JsonValue;
 
 pub const DEFAULT_MODEL_CONTEXT_TOKENS: usize = 200_000;
 pub const DEFAULT_KEEP_RECENT_TOOL_OUTPUTS: usize = 10;
+/// Tamaño mínimo en bytes para que una observación antigua se resuma a Tier 1 por
+/// antigüedad fuera de presión de `soft_char_budget` (`improve-agent-context-ergonomics`).
+pub const DEFAULT_MIN_TIER1_SUMMARY_BYTES: usize = 4096;
 pub const DEFAULT_SOFT_CHAR_BUDGET: usize = 120_000;
 pub const DEFAULT_AUTO_COMPACT_RATIO: f32 = 0.80;
 pub const DEFAULT_CONTEXT_BUDGET_BYTES: usize = DEFAULT_SOFT_CHAR_BUDGET;
@@ -87,6 +90,9 @@ pub struct TieredContextConfig {
     pub model_context_tokens: usize,
     /// Salidas de herramientas recientes preservadas íntegramente.
     pub keep_recent_tool_outputs: usize,
+    /// Tamaño mínimo (en bytes) para degradar a Tier 1 por antigüedad mientras no
+    /// se supere `soft_char_budget`: las lecturas pequeñas acotadas se conservan íntegras.
+    pub min_summary_bytes: usize,
     /// Presupuesto blando en bytes antes de degradar salidas antiguas a Tier 1.
     pub soft_char_budget: usize,
     /// Umbral de llenado (`0.0..=1.0`) para auto-compactación Tier 2.
@@ -98,6 +104,7 @@ impl Default for TieredContextConfig {
         Self {
             model_context_tokens: DEFAULT_MODEL_CONTEXT_TOKENS,
             keep_recent_tool_outputs: DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
+            min_summary_bytes: DEFAULT_MIN_TIER1_SUMMARY_BYTES,
             soft_char_budget: DEFAULT_SOFT_CHAR_BUDGET,
             auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
         }
@@ -742,7 +749,7 @@ pub fn project_memory(
     memory: &[(String, String)],
     cfg: &TieredContextConfig,
 ) -> ProjectedMemory {
-    project_memory_with_offset(goal, memory, cfg, 0)
+    project_memory_with_offset(goal, memory, cfg, 0, true)
 }
 
 fn project_memory_with_offset(
@@ -750,6 +757,7 @@ fn project_memory_with_offset(
     memory: &[(String, String)],
     cfg: &TieredContextConfig,
     base_call_offset: usize,
+    include_goal: bool,
 ) -> ProjectedMemory {
     let compact_pos = memory
         .iter()
@@ -769,12 +777,14 @@ fn project_memory_with_offset(
                 base_call_offset + memory[..=idx].iter().filter(|(k, _)| k == "call").count();
             (&memory[idx + 1..], initial, true, prior_calls)
         }
-        None => (
-            memory,
-            vec![ProjectedTurn::User(format!("Goal: {goal}"))],
-            false,
-            base_call_offset,
-        ),
+        None => {
+            let initial = if include_goal {
+                vec![ProjectedTurn::User(format!("Goal: {goal}"))]
+            } else {
+                Vec::new()
+            };
+            (memory, initial, false, base_call_offset)
+        }
     };
 
     let superseded = find_superseded_reads(active_slice);
@@ -783,7 +793,19 @@ fn project_memory_with_offset(
 
     for (mem_idx, (kind, text)) in active_slice.iter().enumerate() {
         match kind.as_str() {
-            "user" | "system" => turns.push(ProjectedTurn::User(text.clone())),
+            "user" => turns.push(ProjectedTurn::User(text.clone())),
+            "system" => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let prefix = match turns.last() {
+                        Some(ProjectedTurn::User(prev)) if !prev.ends_with('\n') => "\n\n",
+                        _ => "",
+                    };
+                    turns.push(ProjectedTurn::User(format!(
+                        "{prefix}[system-event]\n{trimmed}\n[/system-event]\n\n"
+                    )));
+                }
+            }
             "say" => turns.push(ProjectedTurn::AssistantText(text.clone())),
             "call" => {
                 let (tool, args) = match text.split_once(' ') {
@@ -866,10 +888,15 @@ fn project_memory_with_offset(
         }
     }
 
-    // 1. Degradar a Tier 1 las observaciones fuera de las últimas `keep_recent_tool_outputs`.
+    // 1. Degradar a Tier 1 las observaciones grandes (>= min_summary_bytes) fuera de las
+    //    últimas `keep_recent_tool_outputs`. Las observaciones pequeñas acotadas se preservan
+    //    íntegras en Tier 0 salvo que se supere `soft_char_budget` en la pasada 2.
     let keep_recent = cfg.keep_recent_tool_outputs;
     let tier1_cutoff = observe_meta.len().saturating_sub(keep_recent);
     for (turn_idx, tool_name, call_args, raw_text) in observe_meta.iter().take(tier1_cutoff) {
+        if raw_text.len() < cfg.min_summary_bytes {
+            continue;
+        }
         let summary = summarize_tool_output_tier1(tool_name, call_args, raw_text);
         if summary.len() < raw_text.len() {
             if let Some(ProjectedTurn::ToolObserve { content, tier, .. }) = turns.get_mut(*turn_idx)
@@ -930,7 +957,7 @@ fn project_memory_with_offset(
         let tail_slice = &active_slice[keep_slice..];
         let tail_calls = tail_slice.iter().filter(|(k, _)| k == "call").count();
         let tail_call_offset = call_index.saturating_sub(tail_calls);
-        let mut tail_turns = project_memory_with_offset(
+        let tail_turns = project_memory_with_offset(
             goal,
             tail_slice,
             &TieredContextConfig {
@@ -938,12 +965,9 @@ fn project_memory_with_offset(
                 ..*cfg
             },
             tail_call_offset,
+            false,
         )
         .turns;
-        if !tail_turns.is_empty() {
-            // Saltar `Goal:` redundante del tail.
-            tail_turns.remove(0);
-        }
         compacted_turns.extend(tail_turns);
         turns = compacted_turns;
         total_bytes = turns.iter().map(ProjectedTurn::byte_len).sum();
@@ -1299,7 +1323,7 @@ mod tests {
         // TEST-01.1: 12 consecutive tool calls -> last 10 remain intact (Tier 0),
         // oldest 2 become deterministic Tier 1 summaries retaining path/lines/symbols/hits/exit code.
         let mut memory: Vec<(String, String)> = Vec::new();
-        // Call 1 (oldest -> Tier 1): fs_read
+        // Call 1 (oldest, >4 KiB -> Tier 1): fs_read
         memory.push((
             "call".to_string(),
             r#"fs_read {"path":"src/auth.rs","start_line":10,"end_line":40}"#.to_string(),
@@ -1308,10 +1332,10 @@ mod tests {
             "observe".to_string(),
             format!(
                 "10: fn authenticate() {{}}\n{}",
-                "11: // padding line\n".repeat(20)
+                "11: // padding line for large file output\n".repeat(120)
             ),
         ));
-        // Call 2 (2nd oldest -> Tier 1): code_search
+        // Call 2 (2nd oldest, >4 KiB -> Tier 1): code_search
         memory.push((
             "call".to_string(),
             r#"code_search {"pattern":"TokenUsage"}"#.to_string(),
@@ -1320,7 +1344,7 @@ mod tests {
             "observe".to_string(),
             format!(
                 "src/context.rs:10: pub struct TokenUsage\nsrc/tui.rs:42: telemetry: TokenUsage\n{}",
-                "src/other.rs:99: TokenUsage ref\n".repeat(12)
+                "src/other.rs:99: TokenUsage reference line\n".repeat(120)
             ),
         ));
         // Calls 3..=12 (10 recent -> Tier 0 intact)
@@ -1378,7 +1402,7 @@ mod tests {
         assert!(
             observes[1]
                 .1
-                .contains("[summary code_search 'TokenUsage': 14 hits in 3 files]"),
+                .contains("[summary code_search 'TokenUsage': 122 hits in 3 files]"),
             "{}",
             observes[1].1
         );
@@ -1667,5 +1691,131 @@ mod tests {
             })
             .collect();
         assert_eq!(retained_indices, vec![3, 4]);
+    }
+
+    #[test]
+    fn tiered_context_keeps_small_observations_full_under_threshold() {
+        let mut memory: Vec<(String, String)> = Vec::new();
+        // Small bounded fs_read (~1.7 KB, like Cargo.toml 1..150)
+        let small_cargo = format!(
+            "[workspace]\nmembers = [\"onyx-core\", \"open-onyx\"]\n{}",
+            "# metadata line\n".repeat(100)
+        );
+        assert!(small_cargo.len() < DEFAULT_MIN_TIER1_SUMMARY_BYTES);
+        memory.push((
+            "call".to_string(),
+            r#"fs_read {"path":"Cargo.toml","start_line":1,"end_line":150}"#.to_string(),
+        ));
+        memory.push(("observe".to_string(), small_cargo.clone()));
+
+        // Small glob_files (9 files)
+        let small_glob = (0..9)
+            .map(|i| format!("crate_{i}/Cargo.toml"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        memory.push((
+            "call".to_string(),
+            r#"glob_files {"pattern":"**/Cargo.toml"}"#.to_string(),
+        ));
+        memory.push(("observe".to_string(), small_glob.clone()));
+
+        // 12 newer calls push the first two past `keep_recent_tool_outputs = 10`
+        for i in 0..12 {
+            memory.push((
+                "call".to_string(),
+                format!(r#"fs_read {{"path":"src/m{i}.rs"}}"#),
+            ));
+            memory.push(("observe".to_string(), format!("1: pub fn m{i}() {{}}")));
+        }
+
+        let projected = project_memory(
+            "inspect workspace",
+            &memory,
+            &TieredContextConfig::default(),
+        );
+        let observes: Vec<(&String, ToolOutputTier)> = projected
+            .turns
+            .iter()
+            .filter_map(|t| match t {
+                ProjectedTurn::ToolObserve { content, tier, .. } => Some((content, *tier)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(observes[0].1, ToolOutputTier::Tier0Full);
+        assert_eq!(observes[0].0, &small_cargo);
+        assert_eq!(observes[1].1, ToolOutputTier::Tier0Full);
+        assert_eq!(observes[1].0, &small_glob);
+    }
+
+    #[test]
+    fn tiered_context_summarizes_small_observations_under_budget_pressure() {
+        let mut memory: Vec<(String, String)> = Vec::new();
+        for i in 0..6 {
+            memory.push((
+                "call".to_string(),
+                format!(r#"fs_read {{"path":"src/small_{i}.rs","start_line":1,"end_line":30}}"#),
+            ));
+            memory.push((
+                "observe".to_string(),
+                format!("1: fn small_{i}() {{}}\n{}", "// pad line\n".repeat(40)),
+            ));
+        }
+        let cfg = TieredContextConfig {
+            soft_char_budget: 1_200,
+            ..TieredContextConfig::default()
+        };
+        let projected = project_memory("tight budget", &memory, &cfg);
+        let summarized_count = projected
+            .turns
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t,
+                    ProjectedTurn::ToolObserve {
+                        tier: ToolOutputTier::Tier1Summary,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            summarized_count >= 1,
+            "budget pressure must still degrade small observations to Tier 1"
+        );
+    }
+
+    #[test]
+    fn system_events_are_framed_and_separated_from_user_messages() {
+        let memory = vec![
+            ("say".to_string(), "initial reply".to_string()),
+            (
+                "system".to_string(),
+                "[/fork] Branched snapshots into `.onyx/vault/s.fork-t5` (preserved).".to_string(),
+            ),
+            ("user".to_string(), "how many crates have?".to_string()),
+        ];
+        let projected = project_memory("test fork", &memory, &TieredContextConfig::default());
+        let user_texts: Vec<&str> = projected
+            .turns
+            .iter()
+            .skip(2) // skip Goal and AssistantText
+            .filter_map(|t| match t {
+                ProjectedTurn::User(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts.len(), 2, "expected system-event + user turns");
+        // Even when a provider concatenates adjacent text parts directly (Gemini),
+        // the double-newline boundary prevents fusing onto the user prompt.
+        let concatenated = user_texts.concat();
+        assert_eq!(
+            concatenated,
+            "[system-event]\n[/fork] Branched snapshots into `.onyx/vault/s.fork-t5` (preserved).\n[/system-event]\n\nhow many crates have?"
+        );
+        assert!(
+            !concatenated.contains("preserved).how many"),
+            "system notice must never fuse onto user text: {concatenated:?}"
+        );
     }
 }

@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 use crate::context::{ReasoningEffort, SessionTelemetryHandle};
 use crate::gemini::StreamPreviewHandle;
 use crate::graph_proj::{CachedGraphProjection, project_graph};
-use crate::llm_profile::{LlmProfileHandle, LlmProvider};
+use crate::llm_profile::{
+    LlmProfileHandle, LlmProvider, SessionLlmSetup, delete_profile_metadata_from_path,
+    save_profile_metadata_to_path, user_global_config_path, validate_api_base,
+};
 use crate::pack::SharedPackStore;
 use crate::session::UiIdlePump;
 use crate::subagent::{
@@ -44,6 +47,12 @@ use crate::subagent::{
 use crate::time_debug::TimeDebugState;
 use crate::tui_input::WorkspaceFileIndex;
 use crate::vault::session_display_label;
+use crate::workspace_view::{
+    DiffError, GitRunner, StatusResult, TickResolution, WS_FRESH_WAIT_MS, WS_REDACTION_MARK,
+    WorkspaceWatch, WsCause, WsView, compute_diff, compute_status, resolve_tick_view,
+    serialize_live_diff, serialize_live_status, serialize_tick_diff, serialize_tick_status,
+    serialize_tick_unavailable, validate_rel_path,
+};
 
 pub const DEFAULT_WEB_BIND: &str = "127.0.0.1:8787";
 pub const MIN_EXPLICIT_API_KEY_LEN: usize = 16;
@@ -78,7 +87,10 @@ const HSTS_VALUE: &str = "max-age=31536000; includeSubDomains";
 const ASSET_INDEX_HTML: &str = include_str!("../web/index.html");
 const ASSET_STYLES_CSS: &str = include_str!("../web/styles.css");
 const ASSET_APP_JS: &str = include_str!("../web/app.js");
+const ASSET_WORKSPACE_PANEL_JS: &str = include_str!("../web/workspace-panel.js");
 const ASSET_GRAPH_HTML: &str = include_str!("../web/graph.html");
+const ASSET_GRAPH_LAYOUT_JS: &str = include_str!("../web/graph-layout.js");
+const ASSET_GRAPH_CLASSIC_JS: &str = include_str!("../web/graph-classic.js");
 const ASSET_GRAPH_JS: &str = include_str!("../web/graph.js");
 const ASSET_GRAPH_CSS: &str = include_str!("../web/graph.css");
 const ASSET_MANIFEST: &str = include_str!("../web/manifest.webmanifest");
@@ -363,7 +375,7 @@ pub fn generate_ephemeral_api_key() -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     #[link(name = "bcrypt")]
     unsafe extern "system" {
@@ -390,7 +402,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     let mut f = std::fs::File::open("/dev/urandom")
         .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
     f.read_exact(buf)
@@ -479,6 +491,7 @@ pub struct WebLlmProfileSnapshot {
     pub provider: String,
     pub model: String,
     pub effort: String,
+    pub api_base: Option<String>,
     pub available: bool,
     pub unavailable_reason: Option<String>,
 }
@@ -529,6 +542,11 @@ pub struct WebStateSnapshot {
     /// arranque estático y listas vacías.
     pub profile_id: String,
     pub provider: String,
+    /// `add-llm-setup-manager`: `false` cuando `serve` arrancó sin credenciales/perfil
+    /// (sin proveedor por defecto). Solo metadatos; **jamás** incluye `api_key`.
+    pub llm_configured: bool,
+    pub llm_api_base: Option<String>,
+    pub llm_has_key: bool,
     pub profiles: Vec<WebLlmProfileSnapshot>,
     pub available_providers: Vec<String>,
     pub vault_label: Option<String>,
@@ -544,6 +562,331 @@ pub struct WebStateSnapshot {
     /// `SDD-07` Fase 4A: paridad TimeFreeze (TUI F1): `None` si la sesión no
     /// tiene depurador temporal (p. ej. `run`/`replay` headless).
     pub time_debug: Option<WebTimeDebugSnapshot>,
+    /// `add-last-run-state` (D-4/D-11/D-13): último test o comando del agente raíz
+    /// derivado de la memoria del grafo proyectado (`null` si aún no hay ninguno).
+    pub last_run: Option<WebLastRun>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebLastRun {
+    pub run_id: i64,
+    pub source: &'static str,
+    pub is_test: bool,
+    pub state: &'static str,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub tick: i64,
+    pub excerpt: Vec<String>,
+}
+
+const LAST_RUN_EXCERPT_MAX_LINES: usize = 12;
+const LAST_RUN_EXCERPT_MAX_CHARS: usize = 200;
+
+/// Elimina secuencias de escape ANSI (CSI / OSC / ESC sueltos) y controles C0/C1 salvo `\t`.
+fn strip_ansi_and_controls(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                // CSI: ESC [ params intermediates final(0x40..=0x7e)
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                // OSC: ESC ] ... (BEL | ESC \)
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        cleaned.push(b);
+        i += 1;
+    }
+    let s = String::from_utf8_lossy(&cleaned);
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        let is_ctrl = (cp <= 0x1f && ch != '\t') || (0x7f..=0x9f).contains(&cp);
+        if !is_ctrl {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_excerpt_lines<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in lines {
+        let stripped = strip_ansi_and_controls(raw);
+        let trimmed_end = stripped.trim_end_matches('\r');
+        if trimmed_end.trim().is_empty() {
+            continue;
+        }
+        let scrubbed = onyx_workspace::scrub_secrets(trimmed_end);
+        let marked = scrubbed.replace("[REDACTED]", WS_REDACTION_MARK);
+        let bounded: String = marked.chars().take(LAST_RUN_EXCERPT_MAX_CHARS).collect();
+        out.push(bounded);
+        if out.len() >= LAST_RUN_EXCERPT_MAX_LINES {
+            break;
+        }
+    }
+    out
+}
+
+fn build_shell_excerpt(obs: &str) -> Vec<String> {
+    let mut content_lines: Vec<&str> = Vec::new();
+    let mut saw_structured = false;
+    for line in obs.lines() {
+        let t = line.trim();
+        if t.starts_with("exit_code:") || t == "stdout:" || t == "stderr:" {
+            saw_structured = true;
+            continue;
+        }
+        content_lines.push(line);
+    }
+    if saw_structured && !content_lines.is_empty() {
+        sanitize_excerpt_lines(content_lines)
+    } else {
+        sanitize_excerpt_lines(obs.lines())
+    }
+}
+
+fn parse_call_tool_and_args(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(pos) => Some((&trimmed[..pos], trimmed[pos..].trim())),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn extract_shell_command(args: &str) -> String {
+    let trimmed = args.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
+                return cmd.trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_shell_exit_code(obs: &str) -> Option<i32> {
+    for line in obs.lines() {
+        let t = line.trim();
+        if let Some(rest) = t
+            .strip_prefix("exit_code:")
+            .or_else(|| t.strip_prefix("exit code:"))
+        {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(n) = token
+                .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '-')
+                .parse::<i32>()
+            {
+                return Some(n);
+            }
+        }
+        if let Some(pos) = t.find("(exit ") {
+            let after = &t[pos + 6..];
+            if let Some(end) = after.find(')') {
+                if let Ok(n) = after[..end].trim().parse::<i32>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_verify_marker(obs: &str) -> Option<(&'static str, String, Option<i32>, Vec<String>)> {
+    let lines: Vec<&str> = obs.lines().collect();
+    let mut last_idx: Option<(usize, &'static str, &str)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("[verify: PASS]") {
+            last_idx = Some((idx, "pass", rest.trim()));
+        } else if let Some(rest) = t.strip_prefix("[verify: FAIL]") {
+            last_idx = Some((idx, "fail", rest.trim()));
+        } else if let Some(rest) = t.strip_prefix("[verify: BLOCKED]") {
+            last_idx = Some((idx, "blocked", rest.trim()));
+        }
+    }
+    let (idx, state, rest) = last_idx?;
+
+    let exit_code = if state == "pass" {
+        Some(0)
+    } else if let Some(pos) = rest.find("(exit ") {
+        let after = &rest[pos + 6..];
+        after
+            .find(')')
+            .and_then(|end| after[..end].trim().parse::<i32>().ok())
+    } else {
+        None
+    };
+
+    let command = if state == "pass" {
+        // Format: `<N> rule(s) succeeded (<cmds>)` or `<cmd>`
+        if let (Some(open), Some(close)) = (rest.rfind('('), rest.rfind(')')) {
+            if close > open + 1 && rest[..open].contains("succeeded") {
+                rest[open + 1..close].trim().to_string()
+            } else {
+                rest.to_string()
+            }
+        } else {
+            rest.to_string()
+        }
+    } else if let Some(pos) = rest.find(" (") {
+        rest[..pos].trim().to_string()
+    } else {
+        rest.to_string()
+    };
+
+    let diag_lines: Vec<&str> = lines[idx + 1..]
+        .iter()
+        .copied()
+        .take_while(|l| {
+            let t = l.trim();
+            !t.starts_with("[verify:") && t != "(Fix the error before finishing the turn.)"
+        })
+        .collect();
+    let excerpt = if diag_lines.iter().any(|l| !l.trim().is_empty()) {
+        sanitize_excerpt_lines(diag_lines)
+    } else {
+        sanitize_excerpt_lines([lines[idx]])
+    };
+
+    Some((state, command, exit_code, excerpt))
+}
+
+/// Deriva `last_run` únicamente de la memoria del agente raíz (puro, 0 I/O, determinista).
+pub fn compute_last_run(
+    memory: &[WebMemoryEntry],
+    verify_cmds: &[String],
+    trusted: bool,
+) -> Option<WebLastRun> {
+    let declared: std::collections::HashSet<&str> = if trusted {
+        verify_cmds
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let has_declared = !declared.is_empty();
+
+    let mut latest: Option<WebLastRun> = None;
+    let mut consumed_observe: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for (i, entry) in memory.iter().enumerate() {
+        if entry.kind == "call" {
+            let Some((tool, args)) = parse_call_tool_and_args(&entry.text) else {
+                continue;
+            };
+            // Terminal entry for this call: first observe/tool_error/denied before the next call.
+            let mut term: Option<(usize, &WebMemoryEntry)> = None;
+            for (j, next) in memory.iter().enumerate().skip(i + 1) {
+                if next.kind == "call" {
+                    break;
+                }
+                if matches!(next.kind.as_str(), "observe" | "tool_error" | "denied") {
+                    term = Some((j, next));
+                    break;
+                }
+            }
+
+            if tool == "shell_exec" {
+                let cmd = extract_shell_command(args);
+                if cmd.is_empty() {
+                    continue;
+                }
+                let is_declared = declared.contains(cmd.as_str());
+                if has_declared && !is_declared {
+                    continue;
+                }
+                let (state, exit_code, tick, excerpt) = match term {
+                    Some((_, t)) if t.kind == "observe" => {
+                        let code = parse_shell_exit_code(&t.text);
+                        let st = if code == Some(0) { "pass" } else { "fail" };
+                        (st, code, t.tick, build_shell_excerpt(&t.text))
+                    }
+                    Some((_, t)) => (
+                        "blocked",
+                        None,
+                        t.tick,
+                        sanitize_excerpt_lines(t.text.lines()),
+                    ),
+                    None => ("running", None, entry.tick, Vec::new()),
+                };
+                latest = Some(WebLastRun {
+                    run_id: entry.seq,
+                    source: "shell",
+                    is_test: is_declared,
+                    state,
+                    command: cmd,
+                    exit_code,
+                    tick,
+                    excerpt,
+                });
+            } else if matches!(tool, "fs_write" | "fs_edit") {
+                if let Some((j, t)) = term {
+                    if t.kind == "observe" {
+                        if let Some((state, command, exit_code, excerpt)) =
+                            parse_verify_marker(&t.text)
+                        {
+                            consumed_observe.insert(j);
+                            latest = Some(WebLastRun {
+                                run_id: entry.seq,
+                                source: "verify",
+                                is_test: true,
+                                state,
+                                command,
+                                exit_code,
+                                tick: t.tick,
+                                excerpt,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if entry.kind == "observe" && !consumed_observe.contains(&i) {
+            if let Some((state, command, exit_code, excerpt)) = parse_verify_marker(&entry.text) {
+                latest = Some(WebLastRun {
+                    run_id: entry.seq,
+                    source: "verify",
+                    is_test: true,
+                    state,
+                    command,
+                    exit_code,
+                    tick: entry.tick,
+                    excerpt,
+                });
+            }
+        }
+    }
+
+    latest
 }
 
 // ---------------------------------------------------------------------------
@@ -555,6 +898,8 @@ struct HubState {
     snapshot_json: String,
     stream_version: u64,
     stream_json: String,
+    ws_version: u64,
+    ws_event_json: String,
     state_dirty: bool,
     incoming_events: VecDeque<OnyxEvent>,
     queued_prompts: VecDeque<String>,
@@ -654,11 +999,11 @@ struct WebHub {
     workspace_root: Option<PathBuf>,
     policy: Option<WorkspacePolicy>,
     file_index: Mutex<WorkspaceFileIndex>,
-    state: Mutex<HubState>,
-    state_cv: Condvar,
+    state: Arc<Mutex<HubState>>,
+    state_cv: Arc<Condvar>,
     input_cv: Condvar,
     quit: Arc<AtomicBool>,
-    sse_clients: AtomicUsize,
+    sse_clients: Arc<AtomicUsize>,
     /// `SDD-07` Fase 4A: depurador temporal (mismo estado del bucle de
     /// sesión): `POST /api/v1/time/scrub` y el 409 de `POST /api/v1/command`
     /// bajo freeze lo leen directamente del hub. `Mutex` porque el
@@ -690,6 +1035,12 @@ struct WebHub {
     /// caliente vía `with_session_storage`; `Mutex` porque el `WebDriver`
     /// se construye antes del vault).
     graph_snapshot_store: Mutex<Option<SharedPackStore>>,
+    /// `add-llm-setup-manager`: handle vivo del objetivo LLM y telemetría para
+    /// `POST /api/v1/llm/config` (fuera de `/api/v1/command` y del grafo).
+    llm_profile: Mutex<Option<LlmProfileHandle>>,
+    telemetry: Mutex<Option<SessionTelemetryHandle>>,
+    /// Watcher de solo lectura de cambios del workspace (`onyx.web.workspace.v1`).
+    workspace_watch: Arc<WorkspaceWatch>,
 }
 
 /// `SDD-12` Fase 2: proyección cacheada del Glass-Box. `live` es la última
@@ -761,6 +1112,40 @@ impl WebHub {
         workspace_root: Option<PathBuf>,
         policy: Option<WorkspacePolicy>,
     ) -> Result<Arc<Self>, String> {
+        let quit = Arc::new(AtomicBool::new(false));
+        let sse_clients = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(HubState {
+            version: 0,
+            snapshot_json: "{}".to_string(),
+            stream_version: 0,
+            stream_json: "null".to_string(),
+            ws_version: 0,
+            ws_event_json: String::new(),
+            state_dirty: false,
+            incoming_events: VecDeque::new(),
+            queued_prompts: VecDeque::new(),
+            focused_agent_id: None,
+            last_known_root: None,
+            active_approval: None,
+            root_busy: false,
+            tick: 0,
+        }));
+        let state_cv = Arc::new(Condvar::new());
+        let ws_state = Arc::clone(&state);
+        let ws_cv = Arc::clone(&state_cv);
+        let workspace_watch = WorkspaceWatch::spawn_live_with_sink(
+            workspace_root.clone(),
+            policy.clone(),
+            Arc::clone(&quit),
+            Arc::clone(&sse_clients),
+            Some(Arc::new(move |event_json: String| {
+                if let Ok(mut g) = ws_state.lock() {
+                    g.ws_event_json = event_json;
+                    g.ws_version = g.ws_version.saturating_add(1);
+                }
+                ws_cv.notify_all();
+            })),
+        )?;
         Ok(Arc::new(Self {
             api_key: config.api_key.clone(),
             sessions: Mutex::new(Vec::new()),
@@ -772,24 +1157,11 @@ impl WebHub {
             workspace_root,
             policy,
             file_index: Mutex::new(WorkspaceFileIndex::default()),
-            state: Mutex::new(HubState {
-                version: 0,
-                snapshot_json: "{}".to_string(),
-                stream_version: 0,
-                stream_json: "null".to_string(),
-                state_dirty: false,
-                incoming_events: VecDeque::new(),
-                queued_prompts: VecDeque::new(),
-                focused_agent_id: None,
-                last_known_root: None,
-                active_approval: None,
-                root_busy: false,
-                tick: 0,
-            }),
-            state_cv: Condvar::new(),
+            state,
+            state_cv,
             input_cv: Condvar::new(),
-            quit: Arc::new(AtomicBool::new(false)),
-            sse_clients: AtomicUsize::new(0),
+            quit,
+            sse_clients,
             time_debug: Mutex::new(None),
             time_scrub_dirty: AtomicBool::new(false),
             graph_subscribers: AtomicUsize::new(0),
@@ -802,20 +1174,37 @@ impl WebHub {
             graph_cv: Condvar::new(),
             session_tick: Arc::new(AtomicU64::new(0)),
             graph_snapshot_store: Mutex::new(None),
+            llm_profile: Mutex::new(None),
+            telemetry: Mutex::new(None),
+            workspace_watch,
         }))
     }
 
-    /// `SDD-12` Fase 2: proyecta el grafo **fuera** del `Mutex` (coste
-    /// acotado por `project_graph`) e intercambia el `Arc` bajo lock breve.
-    /// `version` avanza con cada foto para que el stream SSE sepa emitir.
+    /// `SDD-12` Fase 2 + `harden-graph-sse-stream` (R-G6): proyecta el grafo **fuera**
+    /// del `Mutex` (coste acotado por `project_graph`) e intercambia el `Arc` bajo lock
+    /// breve. Si el JSON proyectado es byte-a-byte idéntico al marco vivo actual (solo
+    /// puede ocurrir en repeticiones del mismo tick; L-13), no incrementa `version` ni
+    /// despierta a los suscriptores SSE.
     fn publish_live_graph(&self, graph: &dyn GraphView) {
         let tick = self.session_tick.load(Ordering::Acquire);
         let projection = project_graph(graph, tick, "live");
-        if let Ok(mut g) = self.graph_state.lock() {
-            g.version = g.version.saturating_add(1);
-            g.live = Some(Arc::new(projection));
+        let changed = if let Ok(mut g) = self.graph_state.lock() {
+            let same = g.live.as_ref().is_some_and(|prev| {
+                prev.topology_json.as_ref() == projection.topology_json.as_ref()
+            });
+            if same {
+                false
+            } else {
+                g.version = g.version.saturating_add(1);
+                g.live = Some(Arc::new(projection));
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.graph_cv.notify_all();
         }
-        self.graph_cv.notify_all();
     }
 
     fn take_state_dirty(&self) -> bool {
@@ -1139,6 +1528,9 @@ struct WebRuntimeInner {
     /// `WebStateSnapshot.time_debug`, proyección del `preview_graph(cursor)`
     /// + `pending_revert_files` desde `live_effects`).
     time_debug: Option<TimeDebugState>,
+    restore_epoch: Option<Arc<AtomicU64>>,
+    last_restore_epoch: u64,
+    last_ws_session_tick: Option<u64>,
     native_driver: SandboxDriverKind,
     hub: Arc<WebHub>,
     cached_approval_diff: Option<String>,
@@ -1324,6 +1716,9 @@ impl WebDriver {
             session_label: None,
             snapshot_store: None,
             time_debug: None,
+            restore_epoch: None,
+            last_restore_epoch: 0,
+            last_ws_session_tick: None,
             native_driver,
             hub: Arc::clone(&hub),
             cached_approval_diff: None,
@@ -1393,7 +1788,10 @@ impl WebDriver {
 
     pub fn with_telemetry(self, telemetry: SessionTelemetryHandle) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.telemetry = telemetry;
+            inner.telemetry = telemetry.clone();
+        }
+        if let Ok(mut guard) = self.hub.telemetry.lock() {
+            *guard = Some(telemetry);
         }
         self
     }
@@ -1416,7 +1814,10 @@ impl WebDriver {
     /// arranque estático de [`WebDriver::with_model_info`].
     pub fn with_llm_profile(self, profile: LlmProfileHandle) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.llm_profile = Some(profile);
+            inner.llm_profile = Some(profile.clone());
+        }
+        if let Ok(mut guard) = self.hub.llm_profile.lock() {
+            *guard = Some(profile);
         }
         self
     }
@@ -1441,6 +1842,21 @@ impl WebDriver {
     /// `SDD-12` Fase 2: handle del tick real del motor. `main.rs` lo siembra
     /// tras un `--resume` (el host arranca en el tick objetivo antes de la
     /// primera `step_with` del bucle de sesión).
+    /// Conecta la época de restauración del host (`FIX-01`) para disparar
+    /// `WsCause::Rewind` al restaurar el workspace con `/rewind`.
+    pub fn with_restore_epoch(self, restore_epoch: Arc<AtomicU64>) -> Self {
+        let initial = restore_epoch.load(Ordering::Acquire);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.restore_epoch = Some(restore_epoch);
+            inner.last_restore_epoch = initial;
+        }
+        self
+    }
+
+    pub fn workspace_watch(&self) -> Arc<WorkspaceWatch> {
+        Arc::clone(&self.hub.workspace_watch)
+    }
+
     pub fn session_tick(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.hub.session_tick)
     }
@@ -1487,6 +1903,8 @@ impl WebDriver {
                     hub.quit.store(true, Ordering::Release);
                     hub.state_cv.notify_all();
                     hub.input_cv.notify_all();
+                    hub.graph_cv.notify_all();
+                    hub.workspace_watch.notify_shutdown();
                 }
             })
             .expect("failed to spawn serve shutdown watcher")
@@ -1501,6 +1919,7 @@ impl Drop for WebDriver {
         // `SDD-12` Fase 2: despierta los hilos SSE del Glass-Box para que
         // vean `quit` y cierren sin esperar al keepalive.
         self.hub.graph_cv.notify_all();
+        self.hub.workspace_watch.notify_shutdown();
     }
 }
 
@@ -1607,6 +2026,30 @@ impl WebRuntimeInner {
     }
 
     fn publish_snapshot(&mut self, graph: &dyn GraphView, force_notify: bool) {
+        let cur_session_tick = self.hub.session_tick.load(Ordering::Acquire);
+        if let Some(ref ep) = self.restore_epoch {
+            let epoch = ep.load(Ordering::Acquire);
+            if epoch != self.last_restore_epoch {
+                self.last_restore_epoch = epoch;
+                self.last_ws_session_tick = Some(cur_session_tick);
+                self.hub
+                    .workspace_watch
+                    .trigger(WsCause::Rewind, cur_session_tick);
+            }
+        }
+        match self.last_ws_session_tick {
+            None => {
+                self.last_ws_session_tick = Some(cur_session_tick);
+            }
+            Some(prev) if prev != cur_session_tick => {
+                self.last_ws_session_tick = Some(cur_session_tick);
+                self.hub
+                    .workspace_watch
+                    .trigger(WsCause::Tick, cur_session_tick);
+            }
+            Some(_) => {}
+        }
+
         let agents = collect_agents(graph, &self.vocab);
         let root_busy = is_root_agent_busy(graph, &self.vocab);
 
@@ -1752,9 +2195,14 @@ impl WebRuntimeInner {
         let sandbox_badge = self
             .policy
             .as_ref()
-            .map(|p| p.sandbox.mode.effective_badge(self.native_driver))
-            .unwrap_or("workspace")
-            .to_string();
+            .map(|p| {
+                let mech =
+                    onyx_workspace::detect_process_limit_mechanism(&p.sandbox, self.native_driver);
+                p.sandbox
+                    .mode
+                    .effective_badge_with_process_limit(self.native_driver, mech)
+            })
+            .unwrap_or_else(|| "workspace".to_string());
         let untrusted = self
             .policy
             .as_ref()
@@ -1828,38 +2276,54 @@ impl WebRuntimeInner {
             .llm_profile
             .as_ref()
             .map(|handle| handle.public_snapshot());
-        let (profile_id, provider, model, effort, profiles, available_providers) =
-            match llm.as_ref() {
-                Some(s) => (
-                    s.active_profile_id.clone(),
-                    s.provider.clone(),
-                    s.model.clone(),
-                    s.effort.clone(),
-                    s.profiles
-                        .iter()
-                        .map(|e| WebLlmProfileSnapshot {
-                            id: e.id.clone(),
-                            provider: e.provider.clone(),
-                            model: e.model.clone(),
-                            effort: e.effort.clone(),
-                            available: e.available,
-                            unavailable_reason: e.unavailable_reason.clone(),
-                        })
-                        .collect(),
-                    s.available_providers.clone(),
-                ),
-                None => (
-                    String::from("default"),
-                    String::new(),
-                    self.model_name.clone(),
-                    self.reasoning_effort
-                        .map(ReasoningEffort::as_str)
-                        .unwrap_or("auto")
-                        .to_string(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-            };
+        let (
+            llm_configured,
+            profile_id,
+            provider,
+            model,
+            effort,
+            llm_api_base,
+            llm_has_key,
+            profiles,
+            available_providers,
+        ) = match llm.as_ref() {
+            Some(s) => (
+                s.configured,
+                s.active_profile_id.clone(),
+                s.provider.clone(),
+                s.model.clone(),
+                s.effort.clone(),
+                s.api_base.clone(),
+                s.has_api_key,
+                s.profiles
+                    .iter()
+                    .map(|e| WebLlmProfileSnapshot {
+                        id: e.id.clone(),
+                        provider: e.provider.clone(),
+                        model: e.model.clone(),
+                        effort: e.effort.clone(),
+                        api_base: e.api_base.clone(),
+                        available: e.available,
+                        unavailable_reason: e.unavailable_reason.clone(),
+                    })
+                    .collect(),
+                s.available_providers.clone(),
+            ),
+            None => (
+                true,
+                String::from("default"),
+                String::new(),
+                self.model_name.clone(),
+                self.reasoning_effort
+                    .map(ReasoningEffort::as_str)
+                    .unwrap_or("auto")
+                    .to_string(),
+                None,
+                false,
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
         // `SDD-07` Fase 4A: paridad TimeFreeze. `agents` ya proyecta el
         // `preview_graph(cursor)` (0 reconstrucción en JS); `pending_revert_files`
         // sale de `live_effects` (grafo vivo) y `bench_hint` es la sinergia
@@ -1868,6 +2332,15 @@ impl WebRuntimeInner {
             .time_debug
             .as_ref()
             .map(|td| web_time_debug_snapshot(td, time_debug_bench_hint(td, &provider, &model)));
+        let verify_cmds: Vec<String> = self
+            .policy
+            .as_ref()
+            .map(|p| p.verify.rules.iter().map(|r| r.command.clone()).collect())
+            .unwrap_or_default();
+        let last_run = agents
+            .iter()
+            .rfind(|a| a.is_root)
+            .and_then(|root| compute_last_run(&root.memory, &verify_cmds, !untrusted));
         let snap = WebStateSnapshot {
             schema: "onyx.web.state.v1",
             version: next_version,
@@ -1880,6 +2353,9 @@ impl WebRuntimeInner {
             effort,
             profile_id,
             provider,
+            llm_configured,
+            llm_api_base,
+            llm_has_key,
             profiles,
             available_providers,
             vault_label: self.active_session_label(),
@@ -1900,6 +2376,7 @@ impl WebRuntimeInner {
             },
             queued_prompts: guard.queued_prompts.iter().cloned().collect(),
             time_debug: time_debug_snap,
+            last_run,
         };
 
         if let Ok(json) = serde_json::to_string(&snap) {
@@ -2397,6 +2874,18 @@ fn dispatch_http_request<W: Write>(
                 )?;
                 return Ok(None);
             }
+            "/workspace-panel.js" => {
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ASSET_WORKSPACE_PANEL_JS.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
             // SDD-12 Fase 3: visor Glass-Box aislado (misma CSP estricta de `/`).
             "/graph" | "/graph.html" => {
                 write_public_asset_response(
@@ -2406,6 +2895,30 @@ fn dispatch_http_request<W: Write>(
                     "OK",
                     "text/html; charset=utf-8",
                     ASSET_GRAPH_HTML.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+            "/graph-layout.js" => {
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ASSET_GRAPH_LAYOUT_JS.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+            "/graph-classic.js" => {
+                write_public_asset_response(
+                    out,
+                    is_head,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ASSET_GRAPH_CLASSIC_JS.as_bytes(),
                     &base_extra,
                 )?;
                 return Ok(None);
@@ -2546,40 +3059,18 @@ fn dispatch_http_request<W: Write>(
             None => false,
         };
         let cookie_auth = extract_session_cookie(req).is_some();
-        if let Some(site) = req.headers.get("sec-fetch-site") {
-            let s = site.trim().to_ascii_lowercase();
-            // Cross-site / same-site POST: solo se permite con Bearer VÁLIDO cuyo
-            // `Origin` sea el `--cors-origin` configurado (`cors_header` solo lleva
-            // valor cuando el Origin de la petición lo empareja) o Fetch Metadata
-            // same-origin/none.
-            let allowed = matches!(s.as_str(), "same-origin" | "none")
-                || (bearer_valid && cors_header.is_some());
-            if !allowed {
-                write_json_error(
-                    out,
-                    403,
-                    "Forbidden",
-                    "cross-site POST blocked by Sec-Fetch-Site policy",
-                    &base_extra,
-                )?;
-                return Ok(None);
-            }
+        if !enforce_fetch_metadata_and_origin(
+            req,
+            hub,
+            bearer_valid,
+            cookie_auth,
+            cors_header.as_ref(),
+            &base_extra,
+            out,
+        )? {
+            return Ok(None);
         }
         if cookie_auth {
-            if let Some(origin) = req.headers.get("origin") {
-                // FIX-94: sin Fetch Metadata, la guarda mira `Origin`: debe ser el
-                // propio host o el `--cors-origin` configurado.
-                if !origin_matches_own_host(origin, req, hub.secure_mode) && cors_header.is_none() {
-                    write_json_error(
-                        out,
-                        403,
-                        "Forbidden",
-                        "POST blocked: foreign Origin",
-                        &base_extra,
-                    )?;
-                    return Ok(None);
-                }
-            }
             // FIX-42: un POST autenticado por cookie exige
             // `Content-Type: application/json` (un formulario HTML cross-site
             // `enctype="text/plain"` sin Fetch Metadata no puede ejecutar
@@ -2736,7 +3227,399 @@ fn dispatch_http_request<W: Write>(
         }
     }
 
+    // D-6: Fetch Metadata + Origin guard únicamente en `GET /api/v1/workspace/*`
+    // (tras validar autenticación; los GET existentes como `/api/v1/state` no cambian).
+    if req.method == "GET" && req.path.starts_with("/api/v1/workspace/") {
+        let bearer_valid = extract_bearer_token(req).is_some();
+        let cookie_auth = !bearer_valid && extract_session_cookie(req).is_some();
+        if !enforce_fetch_metadata_and_origin(
+            req,
+            hub,
+            bearer_valid,
+            cookie_auth,
+            cors_header.as_ref(),
+            &base_extra,
+            out,
+        )? {
+            return Ok(None);
+        }
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/v1/workspace/status") => {
+            if let Some(raw_tick) = parse_query_param(&req.query, "tick") {
+                let Ok(requested_tick) = raw_tick.parse::<u64>() else {
+                    write_json_error(out, 400, "Bad Request", "bad_tick", &base_extra)?;
+                    return Ok(None);
+                };
+                let td = hub.time_debug.lock().ok().and_then(|g| g.as_ref().cloned());
+                let Some(td) = td else {
+                    let body = serialize_tick_unavailable(
+                        hub.workspace_watch.boot(),
+                        requested_tick,
+                        "tick_unavailable",
+                    );
+                    write_http_response(
+                        out,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        &base_extra,
+                    )?;
+                    return Ok(None);
+                };
+                match resolve_tick_view(&td.live_effects_snapshot(), requested_tick, td.present()) {
+                    TickResolution::Live => {
+                        // Fall through to live view when N >= present and no later checkpoint exists.
+                    }
+                    TickResolution::Unavailable(reason) => {
+                        let body = serialize_tick_unavailable(
+                            hub.workspace_watch.boot(),
+                            requested_tick,
+                            reason,
+                        );
+                        write_http_response(
+                            out,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            body.as_bytes(),
+                            &base_extra,
+                        )?;
+                        return Ok(None);
+                    }
+                    TickResolution::Resolved(ws_view) => {
+                        let status_res = match resolve_or_compute_tick_status(hub, &ws_view) {
+                            Ok(s) => s,
+                            Err(()) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                        };
+                        let body = serialize_tick_status(
+                            hub.workspace_watch.boot(),
+                            &ws_view,
+                            &status_res,
+                        );
+                        write_http_response(
+                            out,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            body.as_bytes(),
+                            &base_extra,
+                        )?;
+                        return Ok(None);
+                    }
+                }
+            }
+
+            let want_fresh = parse_query_param(&req.query, "fresh").as_deref() == Some("1");
+            let wait = Duration::from_millis(WS_FRESH_WAIT_MS);
+            let snap = if want_fresh {
+                hub.workspace_watch.fresh(wait)
+            } else {
+                hub.workspace_watch.initial_or_current(wait)
+            };
+            let body = match snap {
+                Some(s) => s.json.clone(),
+                None => {
+                    let reason = if hub.workspace_root.is_none() {
+                        "no_workspace"
+                    } else {
+                        "git_error"
+                    };
+                    serialize_live_status(
+                        hub.workspace_watch.boot(),
+                        0,
+                        &StatusResult::unavailable(reason),
+                    )
+                }
+            };
+            write_http_response(
+                out,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                &base_extra,
+            )?;
+            Ok(None)
+        }
+        ("GET", "/api/v1/workspace/diff") => {
+            let Some(path) = parse_query_param(&req.query, "path") else {
+                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                return Ok(None);
+            };
+            if validate_rel_path(&path).is_err() {
+                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                return Ok(None);
+            }
+
+            // Past-tick diff (`?tick=N`): ignores `rev` and uses the tick view's own members.
+            if let Some(raw_tick) = parse_query_param(&req.query, "tick") {
+                let Ok(requested_tick) = raw_tick.parse::<u64>() else {
+                    write_json_error(out, 400, "Bad Request", "bad_tick", &base_extra)?;
+                    return Ok(None);
+                };
+                let td = hub.time_debug.lock().ok().and_then(|g| g.as_ref().cloned());
+                let Some(td) = td else {
+                    write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                    return Ok(None);
+                };
+                match resolve_tick_view(&td.live_effects_snapshot(), requested_tick, td.present()) {
+                    TickResolution::Unavailable(_) => {
+                        write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                        return Ok(None);
+                    }
+                    TickResolution::Live => {
+                        let wait = Duration::from_millis(WS_FRESH_WAIT_MS);
+                        let Some(snap) = hub.workspace_watch.initial_or_current(wait) else {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        };
+                        if !snap.result.available
+                            || !snap.result.files.iter().any(|f| f.path == path)
+                        {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        }
+                        let Some(ref root) = hub.workspace_root else {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        };
+                        let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+                            Ok(g) => g,
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                        };
+                        let runner = GitRunner::new(root.clone());
+                        match compute_diff(
+                            &runner,
+                            hub.policy.as_ref(),
+                            &WsView::Live,
+                            &snap.result,
+                            &path,
+                        ) {
+                            Ok(diff_res) => {
+                                let body = serialize_live_diff(&snap.boot, snap.rev, &diff_res);
+                                write_http_response(
+                                    out,
+                                    200,
+                                    "OK",
+                                    "application/json; charset=utf-8",
+                                    body.as_bytes(),
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::BadPath) => {
+                                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                            }
+                            Err(DiffError::NotChanged) => {
+                                write_json_error(
+                                    out,
+                                    404,
+                                    "Not Found",
+                                    "not_changed",
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::Git(_)) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(
+                                    out,
+                                    503,
+                                    "Service Unavailable",
+                                    "git_error",
+                                    &extra,
+                                )?;
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    TickResolution::Resolved(ws_view) => {
+                        let members = match resolve_or_compute_tick_status(hub, &ws_view) {
+                            Ok(s) => s,
+                            Err(()) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                        };
+                        if !members.available || !members.files.iter().any(|f| f.path == path) {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        }
+                        let Some(ref root) = hub.workspace_root else {
+                            write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                            return Ok(None);
+                        };
+                        let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+                            Ok(g) => g,
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                                return Ok(None);
+                            }
+                            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                        };
+                        let runner = GitRunner::new(root.clone());
+                        match compute_diff(&runner, hub.policy.as_ref(), &ws_view, &members, &path)
+                        {
+                            Ok(diff_res) => {
+                                let body = serialize_tick_diff(
+                                    hub.workspace_watch.boot(),
+                                    &ws_view,
+                                    &diff_res,
+                                );
+                                write_http_response(
+                                    out,
+                                    200,
+                                    "OK",
+                                    "application/json; charset=utf-8",
+                                    body.as_bytes(),
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::BadPath) => {
+                                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                            }
+                            Err(DiffError::NotChanged) => {
+                                write_json_error(
+                                    out,
+                                    404,
+                                    "Not Found",
+                                    "not_changed",
+                                    &base_extra,
+                                )?;
+                            }
+                            Err(DiffError::Git(_)) => {
+                                let mut extra = vec![("Retry-After", "1".to_string())];
+                                extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                                write_json_error(
+                                    out,
+                                    503,
+                                    "Service Unavailable",
+                                    "git_error",
+                                    &extra,
+                                )?;
+                            }
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+
+            let Some(req_rev) =
+                parse_query_param(&req.query, "rev").and_then(|v| v.parse::<u64>().ok())
+            else {
+                write_json_error(out, 400, "Bad Request", "bad_rev", &base_extra)?;
+                return Ok(None);
+            };
+
+            let snap = hub.workspace_watch.current();
+            let Some(snap) = snap else {
+                let body = serde_json::json!({
+                    "schema": "onyx.web.workspace.v1",
+                    "error": "stale",
+                    "boot": hub.workspace_watch.boot(),
+                    "rev": 0,
+                })
+                .to_string();
+                write_http_response(
+                    out,
+                    409,
+                    "Conflict",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            };
+            if snap.rev != req_rev {
+                let body = serde_json::json!({
+                    "schema": "onyx.web.workspace.v1",
+                    "error": "stale",
+                    "boot": snap.boot,
+                    "rev": snap.rev,
+                })
+                .to_string();
+                write_http_response(
+                    out,
+                    409,
+                    "Conflict",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+
+            if !snap.result.available || !snap.result.files.iter().any(|f| f.path == path) {
+                write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                return Ok(None);
+            }
+
+            let Some(ref root) = hub.workspace_root else {
+                write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                return Ok(None);
+            };
+
+            let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let mut extra = vec![("Retry-After", "1".to_string())];
+                    extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                    write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                    return Ok(None);
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            };
+
+            let runner = GitRunner::new(root.clone());
+            match compute_diff(
+                &runner,
+                hub.policy.as_ref(),
+                &WsView::Live,
+                &snap.result,
+                &path,
+            ) {
+                Ok(diff_res) => {
+                    let body = serialize_live_diff(&snap.boot, snap.rev, &diff_res);
+                    write_http_response(
+                        out,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        &base_extra,
+                    )?;
+                }
+                Err(DiffError::BadPath) => {
+                    write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                }
+                Err(DiffError::NotChanged) => {
+                    write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                }
+                Err(DiffError::Git(_)) => {
+                    let mut extra = vec![("Retry-After", "1".to_string())];
+                    extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                    write_json_error(out, 503, "Service Unavailable", "git_error", &extra)?;
+                }
+            }
+            Ok(None)
+        }
         ("GET", "/api/v1/state") => {
             let body = hub
                 .state
@@ -2922,6 +3805,267 @@ fn dispatch_http_request<W: Write>(
             )?;
             Ok(None)
         }
+        ("POST", "/api/v1/llm/config") => {
+            #[derive(Deserialize)]
+            struct LlmConfigRequest {
+                action: String,
+                #[serde(default)]
+                profile_id: Option<String>,
+                #[serde(default)]
+                provider: Option<String>,
+                #[serde(default)]
+                model: Option<String>,
+                #[serde(default)]
+                effort: Option<String>,
+                #[serde(default)]
+                api_base: Option<String>,
+                /// RAM-only session credential; NEVER written to disk, logs,
+                /// ticks, snapshots, or returned in any HTTP response.
+                #[serde(default)]
+                api_key: Option<String>,
+                /// Optional environment variable NAME for saved profiles.
+                #[serde(default)]
+                api_key_env: Option<String>,
+                #[serde(default)]
+                allow_custom_auth_host: bool,
+            }
+            let parsed: LlmConfigRequest = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => {
+                    write_json_error(
+                        out,
+                        400,
+                        "Bad Request",
+                        "invalid JSON body for /api/v1/llm/config",
+                        &base_extra,
+                    )?;
+                    return Ok(None);
+                }
+            };
+            let handle = hub.llm_profile.lock().ok().and_then(|g| g.clone());
+            let Some(handle) = handle else {
+                write_json_error(
+                    out,
+                    503,
+                    "Service Unavailable",
+                    "LLM profile manager is not attached to this session",
+                    &base_extra,
+                )?;
+                return Ok(None);
+            };
+            let update_telemetry = |target: &crate::llm_profile::ResolvedLlmTarget| {
+                if let Ok(g) = hub.telemetry.lock() {
+                    if let Some(tel) = g.as_ref() {
+                        tel.set_active_model(&target.model, target.is_local_endpoint);
+                    }
+                }
+            };
+
+            let result: Result<serde_json::Value, String> = match parsed.action.trim() {
+                "select_profile" => {
+                    let id = parsed.profile_id.as_deref().unwrap_or("").trim();
+                    if id.is_empty() {
+                        Err("`profile_id` is required".to_string())
+                    } else {
+                        handle.switch_profile(id).map(|t| {
+                            update_telemetry(&t);
+                            serde_json::json!({
+                                "ok": true,
+                                "configured": true,
+                                "profile_id": t.profile_id,
+                                "provider": t.provider.as_str(),
+                                "model": t.model,
+                            })
+                        })
+                    }
+                }
+                "configure" => {
+                    let raw_prov = parsed.provider.as_deref().unwrap_or("");
+                    let provider = LlmProvider::parse(raw_prov);
+                    let effort = match parsed
+                        .effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    {
+                        Some(raw) => ReasoningEffort::parse(raw).map(Some),
+                        None => Ok(None),
+                    };
+                    match (provider, effort) {
+                        (Ok(provider), Ok(effort)) => {
+                            let model = parsed
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| provider.default_model().to_string());
+                            handle
+                                .configure_session_target(SessionLlmSetup {
+                                    provider,
+                                    model,
+                                    effort,
+                                    thinking_budget: None,
+                                    api_base: parsed.api_base.clone(),
+                                    api_key: parsed.api_key.clone(),
+                                    api_key_env: parsed.api_key_env.clone(),
+                                    allow_custom_auth_host: parsed.allow_custom_auth_host,
+                                    profile_id: parsed.profile_id.clone(),
+                                })
+                                .map(|t| {
+                                    update_telemetry(&t);
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "configured": true,
+                                        "profile_id": t.profile_id,
+                                        "provider": t.provider.as_str(),
+                                        "model": t.model,
+                                    })
+                                })
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
+                }
+                "save_profile" => {
+                    let id = parsed
+                        .profile_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let raw_prov = parsed.provider.as_deref().unwrap_or("");
+                    let provider = LlmProvider::parse(raw_prov);
+                    let effort_opt = parsed
+                        .effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                        .map(str::to_ascii_lowercase);
+                    match provider {
+                        Err(e) => Err(e),
+                        Ok(provider) => {
+                            let model = parsed
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| provider.default_model().to_string());
+                            let raw_base = parsed
+                                .api_base
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let validated_base = match &raw_base {
+                                Some(b) => validate_api_base(
+                                    provider,
+                                    b,
+                                    true,
+                                    parsed.allow_custom_auth_host,
+                                )
+                                .map(Some),
+                                None => Ok(None),
+                            };
+                            match validated_base {
+                                Err(e) => Err(e),
+                                Ok(api_base) => {
+                                    let api_key_env = parsed
+                                        .api_key_env
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    let prof = onyx_workspace::LlmProfileConfig {
+                                        id: id.clone(),
+                                        provider: provider.as_str().to_string(),
+                                        model: model.clone(),
+                                        effort: effort_opt.clone(),
+                                        api_base: api_base.clone(),
+                                        api_key_env: api_key_env.clone(),
+                                    };
+                                    match user_global_config_path() {
+                                        None => Err(
+                                            "cannot determine home directory for `~/.onyx/config.toml`"
+                                                .to_string(),
+                                        ),
+                                        Some(path) => {
+                                            save_profile_metadata_to_path(&path, &prof).map(|()| {
+                                                handle.upsert_profile_metadata(
+                                                    &prof,
+                                                    parsed.allow_custom_auth_host,
+                                                );
+                                                // If a RAM session key or env var is available, also activate it now.
+                                                let effort_enum = effort_opt
+                                                    .as_deref()
+                                                    .and_then(|e| ReasoningEffort::parse(e).ok());
+                                                if let Ok(t) = handle.configure_session_target(
+                                                    SessionLlmSetup {
+                                                        provider,
+                                                        model,
+                                                        effort: effort_enum,
+                                                        thinking_budget: None,
+                                                        api_base,
+                                                        api_key: parsed.api_key.clone(),
+                                                        api_key_env,
+                                                        allow_custom_auth_host: parsed
+                                                            .allow_custom_auth_host,
+                                                        profile_id: Some(id.clone()),
+                                                    },
+                                                ) {
+                                                    update_telemetry(&t);
+                                                }
+                                                serde_json::json!({
+                                                    "ok": true,
+                                                    "saved": true,
+                                                    "profile_id": id,
+                                                    "configured": handle.is_configured(),
+                                                })
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "delete_profile" => {
+                    let id = parsed.profile_id.as_deref().unwrap_or("").trim();
+                    match user_global_config_path() {
+                        None => {
+                            Err("cannot determine home directory for `~/.onyx/config.toml`"
+                                .to_string())
+                        }
+                        Some(path) => delete_profile_metadata_from_path(&path, id).map(|deleted| {
+                            handle.remove_profile_metadata(id);
+                            serde_json::json!({ "ok": true, "deleted": deleted })
+                        }),
+                    }
+                }
+                other => Err(format!(
+                    "unknown action `{other}` (expected `configure`, `select_profile`, `save_profile`, or `delete_profile`)"
+                )),
+            };
+
+            hub.input_cv.notify_all();
+            match result {
+                Ok(val) => {
+                    let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                    write_http_response(
+                        out,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        &base_extra,
+                    )?;
+                }
+                Err(msg) => {
+                    write_json_error(out, 400, "Bad Request", &msg, &base_extra)?;
+                }
+            }
+            Ok(None)
+        }
         _ => {
             write_json_error(out, 404, "Not Found", "route not found", &base_extra)?;
             Ok(None)
@@ -2984,6 +4128,7 @@ fn handle_sse_stream(
         }
     }
     let _guard = SseGuard(Arc::clone(&hub));
+    hub.workspace_watch.on_subscriber_connected();
 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     // FIX-66: `X-Accel-Buffering: no` solo en el stream (no en `write_http_response`
@@ -3009,6 +4154,7 @@ fn handle_sse_stream(
 
     let mut last_ver = 0u64;
     let mut last_stream_ver = 0u64;
+    let mut last_ws_ver = 0u64;
     let mut last_ping = Instant::now();
 
     // `SDD-04` 4C-audit: `Acquire` emparejado con el `Release` del watcher
@@ -3020,11 +4166,14 @@ fn handle_sse_stream(
         if !client_still_alive(&mut stream) {
             break;
         }
-        let (state_payload, stream_payload) = {
+        let (state_payload, stream_payload, ws_payload) = {
             let Ok(mut guard) = hub.state.lock() else {
                 break;
             };
-            if guard.version == last_ver && guard.stream_version == last_stream_ver {
+            if guard.version == last_ver
+                && guard.stream_version == last_stream_ver
+                && guard.ws_version == last_ws_ver
+            {
                 let (next_guard, _) = hub
                     .state_cv
                     .wait_timeout(guard, Duration::from_millis(500))
@@ -3046,22 +4195,40 @@ fn handle_sse_stream(
             } else {
                 None
             };
-            (st, sp)
+            let ws = if guard.ws_version != last_ws_ver && guard.ws_version > 0 {
+                last_ws_ver = guard.ws_version;
+                Some(guard.ws_event_json.clone())
+            } else {
+                None
+            };
+            (st, sp, ws)
         };
 
+        let mut sent_any = false;
         if let Some(json) = state_payload {
             let frame = format!("event: state\ndata: {json}\n\n");
             if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
+            sent_any = true;
             last_ping = Instant::now();
         } else if let Some(json) = stream_payload {
             let frame = format!("event: stream\ndata: {json}\n\n");
             if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
+            sent_any = true;
             last_ping = Instant::now();
-        } else if last_ping.elapsed() >= Duration::from_secs(5) {
+        }
+        if let Some(json) = ws_payload {
+            let frame = format!("event: workspace\ndata: {json}\n\n");
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            sent_any = true;
+            last_ping = Instant::now();
+        }
+        if !sent_any && last_ping.elapsed() >= Duration::from_secs(5) {
             // FIX-67: el keep-alive era un comentario SSE (`: ping`), invisible a
             // JavaScript: el cliente no podía distinguir «sigo vivo» de «el proxy
             // me tiene colgado». Ahora es un evento NOMBREADO (`event: ping`)
@@ -3104,14 +4271,21 @@ fn handle_graph_sse(
     let guard = match GraphSubscriberGuard::try_acquire(&hub) {
         Some(g) => g,
         None => {
-            // `FIX-15`: misma señal de reintento usable que el 503 del chat SSE.
+            // `harden-graph-sse-stream` (R-G7): 429 con `Retry-After: 3` y cuerpo JSON estructurado.
             let mut extra = extra.to_vec();
-            extra.push(("Retry-After", "5".to_string()));
-            return write_json_error(
+            extra.push(("Retry-After", "3".to_string()));
+            let body = serde_json::json!({
+                "error": "too_many_subscribers",
+                "message": "graph viewer limit reached (4 concurrent subscribers)",
+                "retry_after": 3,
+            })
+            .to_string();
+            return write_http_response(
                 &mut stream,
                 429,
                 "Too Many Requests",
-                "graph viewer limit reached (4 concurrent subscribers)",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
                 &extra,
             );
         }
@@ -3133,6 +4307,12 @@ fn handle_graph_sse(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
+    // `harden-graph-sse-stream` (R-G7): `retry: 3000` exactamente una vez al inicio del stream.
+    stream.write_all(b"retry: 3000\n\n")?;
+    // `harden-graph-sse-stream` (R-G8): `event: milestones` inicial al conectar.
+    let (init_ms_body, mut last_ms_digest) = graph_milestones_payload(&hub);
+    let init_ms_frame = format!("event: milestones\ndata: {init_ms_body}\n\n");
+    stream.write_all(init_ms_frame.as_bytes())?;
     stream.flush()?;
 
     let mut last_ver = 0u64;
@@ -3157,13 +4337,28 @@ fn handle_graph_sse(
                 None
             }
         };
+        let mut emitted = false;
         if let Some(json) = frame {
             let frame = format!("event: topology\ndata: {json}\n\n");
             if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
+            emitted = true;
             last_emit = Instant::now();
-        } else if last_emit.elapsed() >= Duration::from_secs(GRAPH_SSE_KEEPALIVE_SECS) {
+        }
+        // `harden-graph-sse-stream` (R-G8): re-emitir `event: milestones` cuando cambie
+        // la lista de hitos (evaluado en cada despertar del bucle, ≤ 15 s).
+        let (ms_body, ms_digest) = graph_milestones_payload(&hub);
+        if ms_digest != last_ms_digest {
+            let ms_frame = format!("event: milestones\ndata: {ms_body}\n\n");
+            if stream.write_all(ms_frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            last_ms_digest = ms_digest;
+            emitted = true;
+            last_emit = Instant::now();
+        }
+        if !emitted && last_emit.elapsed() >= Duration::from_secs(GRAPH_SSE_KEEPALIVE_SECS) {
             // FIX-67: keepalive con evento `ping` visible + comentario.
             if stream.write_all(sse_keepalive_frame().as_bytes()).is_err()
                 || stream.flush().is_err()
@@ -3204,12 +4399,9 @@ fn load_historical_projection(
     Ok(Arc::new(projection))
 }
 
-/// `GET /api/v1/graph/milestones`: hitos del vault + tick live actual.
-fn graph_milestones_response<W: Write>(
-    hub: &Arc<WebHub>,
-    out: &mut W,
-    base_extra: &[(&str, String)],
-) -> DispatchResult {
+/// Construye el cuerpo JSON canónico de hitos (compartido entre `GET /api/v1/graph/milestones`
+/// y `event: milestones` del stream SSE) junto con el digest `blake3` de la lista de hitos.
+fn graph_milestones_payload(hub: &Arc<WebHub>) -> (String, blake3::Hash) {
     let live_tick = hub.session_tick.load(Ordering::Acquire);
     let store = hub
         .graph_snapshot_store
@@ -3231,7 +4423,19 @@ fn graph_milestones_response<W: Write>(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let list_json = serde_json::to_string(&milestones).unwrap_or_default();
+    let digest = blake3::hash(list_json.as_bytes());
     let body = serde_json::json!({ "live_tick": live_tick, "milestones": milestones }).to_string();
+    (body, digest)
+}
+
+/// `GET /api/v1/graph/milestones`: hitos del vault + tick live actual.
+fn graph_milestones_response<W: Write>(
+    hub: &Arc<WebHub>,
+    out: &mut W,
+    base_extra: &[(&str, String)],
+) -> DispatchResult {
+    let (body, _) = graph_milestones_payload(hub);
     write_http_response(
         out,
         200,
@@ -3832,6 +5036,83 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Resuelve o calcula el estado histórico de un `WsView::Tick` usando la caché LRU
+/// del `WorkspaceWatch` (claveada por `(base, tree)`) y `try_lock` sobre `git_lock`.
+/// Devuelve `Err(())` cuando el candado git del panel está ocupado (`503 Retry-After: 1`).
+fn resolve_or_compute_tick_status(hub: &WebHub, view: &WsView) -> Result<Arc<StatusResult>, ()> {
+    let WsView::Tick { base, tree, .. } = view else {
+        return Ok(Arc::new(StatusResult::unavailable("git_error")));
+    };
+    let cache_key = format!("{base}:{tree}");
+    if let Some(cached) = hub.workspace_watch.get_cached_tick_status(&cache_key) {
+        return Ok(cached);
+    }
+    let Some(ref root) = hub.workspace_root else {
+        return Ok(Arc::new(StatusResult::unavailable("no_workspace")));
+    };
+    let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
+    // Double-check after acquiring lock.
+    if let Some(cached) = hub.workspace_watch.get_cached_tick_status(&cache_key) {
+        return Ok(cached);
+    }
+    let runner = GitRunner::new(root.clone());
+    let computed = Arc::new(compute_status(&runner, hub.policy.as_ref(), view));
+    if computed.available {
+        hub.workspace_watch
+            .put_cached_tick_status(cache_key, Arc::clone(&computed));
+    }
+    Ok(computed)
+}
+
+/// Guardas Fetch Metadata (`Sec-Fetch-Site`) + `Origin` (`FIX-37/94`, `D-6`)
+/// compartidas entre los `POST` mutantes y los `GET /api/v1/workspace/*`.
+/// Devuelve `Ok(true)` si la petición pasa, `Ok(false)` si ya respondió 403.
+fn enforce_fetch_metadata_and_origin<W: Write>(
+    req: &HttpRequest,
+    hub: &WebHub,
+    bearer_valid: bool,
+    cookie_auth: bool,
+    cors_header: Option<&String>,
+    base_extra: &[(&str, String)],
+    out: &mut W,
+) -> io::Result<bool> {
+    let method = req.method.as_str();
+    if let Some(site) = req.headers.get("sec-fetch-site") {
+        let s = site.trim().to_ascii_lowercase();
+        let allowed =
+            matches!(s.as_str(), "same-origin" | "none") || (bearer_valid && cors_header.is_some());
+        if !allowed {
+            write_json_error(
+                out,
+                403,
+                "Forbidden",
+                &format!("cross-site {method} blocked by Sec-Fetch-Site policy"),
+                base_extra,
+            )?;
+            return Ok(false);
+        }
+    }
+    if cookie_auth {
+        if let Some(origin) = req.headers.get("origin") {
+            if !origin_matches_own_host(origin, req, hub.secure_mode) && cors_header.is_none() {
+                write_json_error(
+                    out,
+                    403,
+                    "Forbidden",
+                    &format!("{method} blocked: foreign Origin"),
+                    base_extra,
+                )?;
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn write_json_error<W: Write>(
     stream: &mut W,
     status: u16,
@@ -3945,8 +5226,11 @@ fn is_public_route(path: &str) -> bool {
         "/" | "/index.html"
             | "/styles.css"
             | "/app.js"
+            | "/workspace-panel.js"
             | "/graph"
             | "/graph.html"
+            | "/graph-layout.js"
+            | "/graph-classic.js"
             | "/graph.js"
             | "/graph.css"
             | "/manifest.webmanifest"
@@ -5615,7 +6899,17 @@ mod tests {
         );
         let text = String::from_utf8_lossy(&buf).to_string();
         assert!(text.starts_with("HTTP/1.1 429 Too Many Requests"), "{text}");
-        assert!(text.contains("graph viewer limit"), "{text}");
+        assert!(text.contains("Retry-After: 3\r\n"), "{text}");
+        let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("429 JSON body");
+        assert_eq!(parsed["error"], "too_many_subscribers");
+        assert_eq!(parsed["retry_after"], 3);
+        assert!(
+            parsed["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("graph viewer limit")),
+            "{text}"
+        );
         drop(g4);
         drop(g3);
         drop(g2);
@@ -5651,18 +6945,54 @@ mod tests {
 
         // Contrato embebido: assets aislados, botón de vuelta, viewport PWA.
         assert!(graph.contains("href=\"/graph.css\""), "{graph}");
+        assert!(
+            graph.contains("<script src=\"/graph-layout.js\" defer></script>"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("<script src=\"/graph-classic.js\" defer></script>"),
+            "{graph}"
+        );
         assert!(graph.contains("src=\"/graph.js\""), "{graph}");
+        let idx_layout = graph.find("src=\"/graph-layout.js\"").unwrap();
+        let idx_classic = graph.find("src=\"/graph-classic.js\"").unwrap();
+        let idx_graph = graph.find("src=\"/graph.js\"").unwrap();
+        assert!(
+            idx_layout < idx_classic && idx_classic < idx_graph,
+            "script tag order must be graph-layout.js -> graph-classic.js -> graph.js"
+        );
         assert!(graph.contains("id=\"back-chat\""), "{graph}");
-        assert!(graph.contains("id=\"gb-svg\""), "{graph}");
+        assert!(graph.contains("id=\"gb-grid\""), "{graph}");
+        assert!(graph.contains("id=\"gb-stage\""), "{graph}");
         assert!(graph.contains("<meta name=\"viewport\""), "{graph}");
 
-        // Assets aislados con los content-types correctos.
-        let (js, _) = in_memory_exchange(&hub, "GET /graph.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        assert!(js.starts_with("HTTP/1.1 200 OK"), "{js}");
-        assert!(
-            js.contains("Content-Type: application/javascript; charset=utf-8"),
-            "{js}"
-        );
+        // Assets aislados con los content-types correctos (GET + HEAD).
+        for asset_path in ["/graph-layout.js", "/graph-classic.js", "/graph.js"] {
+            let (js, _) = in_memory_exchange(
+                &hub,
+                &format!("GET {asset_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            );
+            assert!(js.starts_with("HTTP/1.1 200 OK"), "{asset_path}: {js}");
+            assert!(
+                js.contains("Content-Type: application/javascript; charset=utf-8"),
+                "{asset_path}: {js}"
+            );
+            assert!(
+                js.contains("require-trusted-types-for 'script'"),
+                "{asset_path}: {js}"
+            );
+            let (head, _) = in_memory_exchange(
+                &hub,
+                &format!("HEAD {asset_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            );
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "HEAD {asset_path}");
+            assert!(
+                head.contains("Content-Type: application/javascript; charset=utf-8"),
+                "HEAD {asset_path}"
+            );
+            let head_body = head.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            assert!(head_body.is_empty(), "HEAD {asset_path} must have no body");
+        }
         let (css, _) =
             in_memory_exchange(&hub, "GET /graph.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(css.starts_with("HTTP/1.1 200 OK"), "{css}");
@@ -5671,25 +7001,30 @@ mod tests {
             "{css}"
         );
 
-        // DOM-safe bajo CSP estricta: sin innerHTML/eval/new Function/
-        // document.write en el cliente, y sin JS ni estilos inline en la
-        // página (todo vía archivos 'self').
-        assert!(
-            !ASSET_GRAPH_JS.contains("innerHTML"),
-            "graph.js must never use innerHTML"
-        );
-        assert!(
-            !ASSET_GRAPH_JS.contains("document.write"),
-            "graph.js must not use document.write"
-        );
-        assert!(
-            !ASSET_GRAPH_JS.contains("new Function"),
-            "graph.js must not evaluate code"
-        );
-        assert!(
-            !ASSET_GRAPH_JS.contains("eval("),
-            "graph.js must not evaluate code"
-        );
+        // DOM-safe bajo CSP estricta: sin innerHTML/outerHTML/insertAdjacentHTML/
+        // eval/new Function/document.write/setAttribute('style' en los módulos JS,
+        // y sin JS ni estilos inline en la página (todo vía archivos 'self').
+        let forbidden = [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "setAttribute('style'",
+        ];
+        for (name, body) in [
+            ("graph-layout.js", ASSET_GRAPH_LAYOUT_JS),
+            ("graph-classic.js", ASSET_GRAPH_CLASSIC_JS),
+            ("graph.js", ASSET_GRAPH_JS),
+        ] {
+            for sink in forbidden {
+                assert!(
+                    !body.contains(sink),
+                    "{name} must never use forbidden sink `{sink}`"
+                );
+            }
+        }
         assert!(
             !ASSET_GRAPH_HTML.contains("<script>") && !ASSET_GRAPH_HTML.contains("style="),
             "graph.html must not carry inline JS or styles"
@@ -5751,8 +7086,17 @@ mod tests {
         assert!(ASSET_GRAPH_JS.contains("'/rewind ' + n"));
         assert!(ASSET_GRAPH_JS.contains("'/fork onyx-graph-t' + n"));
         assert!(
-            ASSET_GRAPH_JS.contains("window.confirm"),
-            "actions must be confirmed"
+            ASSET_GRAPH_HTML.contains("id=\"gb-confirm\""),
+            "actions must use native #gb-confirm dialog"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("window.confirm"),
+            "graph.js must not use window.confirm"
+        );
+        assert!(
+            !ASSET_GRAPH_JS.contains("workspace/status")
+                && !ASSET_GRAPH_JS.contains("workspace/diff"),
+            "graph.js must never fetch workspace status or diff"
         );
         assert!(
             ASSET_GRAPH_JS.contains("res.status === 409"),
@@ -5935,5 +7279,478 @@ mod tests {
         let known = post(7);
         assert!(known.starts_with("HTTP/1.1 200 OK"), "{known}");
         assert!(known.contains(r#"{"ok":true}"#), "{known}");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // `add-last-run-state` unit tests (D-4, D-11, D-13)
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    fn mem(seq: i64, tick: i64, kind: &str, text: &str) -> WebMemoryEntry {
+        WebMemoryEntry {
+            seq,
+            tick,
+            kind: kind.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn last_run_none_without_shell_or_verify() {
+        let m = vec![
+            mem(1, 1, "call", r#"fs_read {"path":"a.rs"}"#),
+            mem(2, 2, "observe", "fn main() {}"),
+            mem(3, 3, "say", "all good"),
+        ];
+        assert_eq!(compute_last_run(&m, &[], true), None);
+        assert_eq!(
+            compute_last_run(&m, &[String::from("cargo test")], true),
+            None
+        );
+    }
+
+    #[test]
+    fn last_run_from_declared_command_maps_exit_codes() {
+        let rules = vec![String::from("python -m unittest")];
+
+        // Exit 0 -> pass
+        let m_pass = vec![
+            mem(
+                10,
+                4,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(
+                11,
+                5,
+                "observe",
+                "exit_code: 0\nstdout:\nRan 3 tests\nOK\nstderr:\n",
+            ),
+        ];
+        let r_pass = compute_last_run(&m_pass, &rules, true).unwrap();
+        assert_eq!(r_pass.source, "shell");
+        assert!(r_pass.is_test);
+        assert_eq!(r_pass.state, "pass");
+        assert_eq!(r_pass.exit_code, Some(0));
+        assert_eq!(r_pass.command, "python -m unittest");
+
+        // Exit 1 -> fail
+        let m_fail = vec![
+            mem(
+                20,
+                8,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(
+                21,
+                9,
+                "observe",
+                "exit_code: 1\nstdout:\nFAIL: test_a\nstderr:\n",
+            ),
+        ];
+        let r_fail = compute_last_run(&m_fail, &rules, true).unwrap();
+        assert_eq!(r_fail.state, "fail");
+        assert_eq!(r_fail.exit_code, Some(1));
+        assert!(r_fail.is_test);
+
+        // tool_error / denied -> blocked
+        let m_blocked = vec![
+            mem(
+                30,
+                12,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(31, 13, "denied", "shell_exec: denied by policy"),
+        ];
+        let r_blocked = compute_last_run(&m_blocked, &rules, true).unwrap();
+        assert_eq!(r_blocked.state, "blocked");
+        assert_eq!(r_blocked.exit_code, None);
+        assert!(r_blocked.is_test);
+    }
+
+    #[test]
+    fn last_run_ignores_non_test_shell_when_a_test_command_is_declared() {
+        let rules = vec![String::from("python -m unittest")];
+        let m = vec![
+            mem(
+                1,
+                2,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(2, 3, "observe", "exit_code: 1\nstdout:\nFAIL\nstderr:\n"),
+            mem(3, 5, "call", r#"shell_exec {"command":"ls -la"}"#),
+            mem(
+                4,
+                6,
+                "observe",
+                "exit_code: 0\nstdout:\nREADME.md\nstderr:\n",
+            ),
+        ];
+        let run = compute_last_run(&m, &rules, true).unwrap();
+        assert_eq!(run.command, "python -m unittest");
+        assert_eq!(run.run_id, 1);
+        assert_eq!(run.state, "fail");
+        assert!(run.is_test);
+    }
+
+    #[test]
+    fn last_run_without_declared_command_is_generic_not_test() {
+        let m = vec![
+            mem(4, 2, "call", r#"shell_exec {"command":"ls"}"#),
+            mem(
+                5,
+                3,
+                "observe",
+                "exit_code: 0\nstdout:\nCargo.toml\nstderr:\n",
+            ),
+        ];
+        let run = compute_last_run(&m, &[], true).unwrap();
+        assert_eq!(run.source, "shell");
+        assert!(!run.is_test);
+        assert_eq!(run.state, "pass");
+        assert_eq!(run.command, "ls");
+    }
+
+    #[test]
+    fn last_run_ignores_rules_from_untrusted_config() {
+        let rules = vec![String::from("python -m unittest")];
+        let m = vec![
+            mem(
+                1,
+                2,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(2, 3, "observe", "exit_code: 0\nstdout:\nOK\nstderr:\n"),
+        ];
+        // Untrusted -> rules ignored -> falls back to generic non-test command (`is_test: false`)
+        let run = compute_last_run(&m, &rules, false).unwrap();
+        assert!(!run.is_test);
+        assert_eq!(run.source, "shell");
+    }
+
+    #[test]
+    fn last_run_from_verify_markers_pass_fail_blocked() {
+        let m_pass = vec![
+            mem(10, 4, "call", r#"fs_write {"path":"a.rs","content":"ok"}"#),
+            mem(
+                11,
+                5,
+                "observe",
+                "wrote a.rs\n[verify: PASS] 1 rule(s) succeeded (cargo test)",
+            ),
+        ];
+        let r_pass = compute_last_run(&m_pass, &[], true).unwrap();
+        assert_eq!(r_pass.run_id, 10);
+        assert_eq!(r_pass.source, "verify");
+        assert!(r_pass.is_test);
+        assert_eq!(r_pass.state, "pass");
+        assert_eq!(r_pass.command, "cargo test");
+        assert_eq!(r_pass.exit_code, Some(0));
+
+        let m_fail = vec![
+            mem(20, 8, "call", r#"fs_edit {"path":"a.rs"}"#),
+            mem(
+                21,
+                9,
+                "observe",
+                "edited a.rs\n[verify: FAIL] cargo test (exit 101)\ntest_foo ... FAILED\n(Fix the error before finishing the turn.)",
+            ),
+        ];
+        let r_fail = compute_last_run(&m_fail, &[], true).unwrap();
+        assert_eq!(r_fail.run_id, 20);
+        assert_eq!(r_fail.source, "verify");
+        assert!(r_fail.is_test);
+        assert_eq!(r_fail.state, "fail");
+        assert_eq!(r_fail.command, "cargo test");
+        assert_eq!(r_fail.exit_code, Some(101));
+        assert_eq!(r_fail.excerpt, vec!["test_foo ... FAILED"]);
+
+        let m_blocked = vec![
+            mem(30, 12, "call", r#"fs_write {"path":"b.rs","content":"x"}"#),
+            mem(
+                31,
+                13,
+                "observe",
+                "wrote b.rs\n[verify: BLOCKED] cargo test (denied by [permissions])",
+            ),
+        ];
+        let r_blocked = compute_last_run(&m_blocked, &[], true).unwrap();
+        assert_eq!(r_blocked.run_id, 30);
+        assert_eq!(r_blocked.state, "blocked");
+        assert_eq!(r_blocked.command, "cargo test");
+        assert_eq!(r_blocked.exit_code, None);
+    }
+
+    #[test]
+    fn last_run_running_until_terminal_entry() {
+        let rules = vec![String::from("cargo test")];
+        let m_running = vec![mem(42, 7, "call", r#"shell_exec {"command":"cargo test"}"#)];
+        let running = compute_last_run(&m_running, &rules, true).unwrap();
+        assert_eq!(running.run_id, 42);
+        assert_eq!(running.state, "running");
+        assert_eq!(running.exit_code, None);
+        assert!(running.excerpt.is_empty());
+
+        let m_done = vec![
+            mem(42, 7, "call", r#"shell_exec {"command":"cargo test"}"#),
+            mem(43, 9, "observe", "exit_code: 1\nstdout:\nfailed\nstderr:\n"),
+        ];
+        let done = compute_last_run(&m_done, &rules, true).unwrap();
+        assert_eq!(done.run_id, 42);
+        assert_eq!(done.state, "fail");
+        assert_eq!(done.exit_code, Some(1));
+    }
+
+    #[test]
+    fn last_run_excerpt_bounded_ansi_stripped_and_scrubbed() {
+        let mut noisy = String::from("exit_code: 1\nstdout:\n");
+        let long_tail = "z".repeat(260);
+        noisy.push_str(&format!(
+            "\x1b[31mFAIL\x1b[0m key=sk-abcdefghijklmnopqrstuvwxyz123456 {long_tail}\n"
+        ));
+        for i in 0..50 {
+            noisy.push_str(&format!("\x1b[33mline {i}\x1b[0m\x07\n"));
+        }
+        let m = vec![
+            mem(1, 2, "call", r#"shell_exec {"command":"cargo test"}"#),
+            mem(2, 3, "observe", &noisy),
+        ];
+        let run = compute_last_run(&m, &[String::from("cargo test")], true).unwrap();
+        assert!(run.excerpt.len() <= 12, "excerpt len={}", run.excerpt.len());
+        assert_eq!(run.excerpt.len(), 12);
+        for line in &run.excerpt {
+            assert!(line.chars().count() <= 200, "line too long: {line}");
+            assert!(!line.contains('\x1b'), "ANSI ESC remained: {line:?}");
+            assert!(!line.contains('\x07'), "BEL control remained: {line:?}");
+            assert!(
+                !line.contains("sk-abcdefghijklmnopqrstuvwxyz123456"),
+                "raw secret leaked: {line}"
+            );
+            assert!(
+                !line.contains("[REDACTED]"),
+                "raw [REDACTED] leaked instead of presentation mark: {line}"
+            );
+        }
+        assert!(
+            run.excerpt[0].contains(WS_REDACTION_MARK),
+            "expected presentation mark in line 0: {}",
+            run.excerpt[0]
+        );
+    }
+
+    #[test]
+    fn excerpt_uses_the_same_mark() {
+        let m = vec![
+            mem(1, 1, "call", r#"shell_exec {"command":"check"}"#),
+            mem(
+                2,
+                2,
+                "observe",
+                "exit_code: 1\nstdout:\ntoken = sk-abcdefghijklmnopqrstuvwxyz123456\nstderr:\n",
+            ),
+        ];
+        let run = compute_last_run(&m, &[], true).unwrap();
+        assert!(
+            run.excerpt
+                .iter()
+                .any(|l| l.contains(WS_REDACTION_MARK) && !l.contains("[REDACTED]")),
+            "excerpt must use WS_REDACTION_MARK (`{WS_REDACTION_MARK}`): {:?}",
+            run.excerpt
+        );
+    }
+
+    #[test]
+    fn last_run_ignores_subagents() {
+        let agents = vec![
+            WebAgentSnapshot {
+                id: 1,
+                name: "root".to_string(),
+                is_root: true,
+                state: "idle".to_string(),
+                goal: "root goal".to_string(),
+                steps: 1,
+                max_steps: 16,
+                memory: vec![mem(1, 1, "say", "delegating")],
+            },
+            WebAgentSnapshot {
+                id: 2,
+                name: "sub-1".to_string(),
+                is_root: false,
+                state: "done".to_string(),
+                goal: "run tests".to_string(),
+                steps: 2,
+                max_steps: 16,
+                memory: vec![
+                    mem(1, 2, "call", r#"shell_exec {"command":"cargo test"}"#),
+                    mem(2, 3, "observe", "exit_code: 1\nstdout:\nFAIL\nstderr:\n"),
+                ],
+            },
+        ];
+        let rules = vec![String::from("cargo test")];
+        let last_run = agents
+            .iter()
+            .rfind(|a| a.is_root)
+            .and_then(|root| compute_last_run(&root.memory, &rules, true));
+        assert_eq!(last_run, None);
+    }
+
+    #[test]
+    fn last_run_run_id_is_the_seq_of_the_call_and_stable() {
+        let rules = vec![String::from("cargo test")];
+        let m1 = vec![
+            mem(10, 1, "say", "starting"),
+            mem(57, 2, "call", r#"shell_exec {"command":"cargo test"}"#),
+        ];
+        let r1 = compute_last_run(&m1, &rules, true).unwrap();
+        assert_eq!(r1.run_id, 57);
+        assert_eq!(r1.state, "running");
+
+        let mut m2 = m1.clone();
+        m2.push(mem(
+            58,
+            4,
+            "observe",
+            "exit_code: 0\nstdout:\nok\nstderr:\n",
+        ));
+        let r2 = compute_last_run(&m2, &rules, true).unwrap();
+        assert_eq!(r2.run_id, 57);
+        assert_eq!(r2.state, "pass");
+        assert_eq!(r2.tick, 4);
+    }
+
+    #[test]
+    fn publish_live_graph_skips_identical_frame() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let (_driver, hub) = gb_driver(&host);
+        let _guard = GraphSubscriberGuard::try_acquire(&hub).expect("subscriber 1");
+
+        hub.session_tick.store(5, Ordering::Release);
+        hub.publish_live_graph(host.graph());
+        let (v1, first_json) = {
+            let g = hub.graph_state.lock().unwrap();
+            (
+                g.version,
+                g.live
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.topology_json))
+                    .expect("first projection"),
+            )
+        };
+        assert_eq!(v1, 1);
+
+        // Re-publishing the exact same graph at the exact same tick must NOT bump version.
+        hub.publish_live_graph(host.graph());
+        let (v2, second_json) = {
+            let g = hub.graph_state.lock().unwrap();
+            (
+                g.version,
+                g.live
+                    .as_ref()
+                    .map(|p| Arc::clone(&p.topology_json))
+                    .expect("still present for new subscribers"),
+            )
+        };
+        assert_eq!(v2, v1, "identical projection must not bump version");
+        assert_eq!(first_json.as_ref(), second_json.as_ref());
+    }
+
+    #[test]
+    fn publish_live_graph_publishes_when_tick_changes() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let (_driver, hub) = gb_driver(&host);
+        let _guard = GraphSubscriberGuard::try_acquire(&hub).expect("subscriber 1");
+
+        hub.session_tick.store(5, Ordering::Release);
+        hub.publish_live_graph(host.graph());
+        let v1 = hub.graph_state.lock().unwrap().version;
+
+        hub.session_tick.store(6, Ordering::Release);
+        hub.publish_live_graph(host.graph());
+        let (v2, tick2) = {
+            let g = hub.graph_state.lock().unwrap();
+            (g.version, g.live.as_ref().unwrap().tick)
+        };
+        assert_eq!(v2, v1 + 1);
+        assert_eq!(tick2, 6);
+    }
+
+    #[test]
+    fn llm_config_endpoint_configures_ram_session_without_leaking_key_in_state() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let handle = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        let (driver, hub) = gb_driver(&host);
+        let driver = driver.with_llm_profile(handle.clone());
+        let token = hub.api_key.clone();
+
+        // Initially unconfigured.
+        driver
+            .inner
+            .lock()
+            .unwrap()
+            .publish_snapshot(host.graph(), true);
+        let (st0, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(st0.starts_with("HTTP/1.1 200 OK"), "{st0}");
+        assert!(st0.contains("\"llm_configured\":false"), "{st0}");
+
+        // Reject unofficial remote host with key when allow_custom_auth_host is false.
+        let bad_body = r#"{"action":"configure","provider":"openai","model":"gpt-4.1-mini","api_base":"https://evil.example/v1","api_key":"sk-ram-secret-999","allow_custom_auth_host":false}"#;
+        let (bad_res, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "POST /api/v1/llm/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            ),
+        );
+        assert!(bad_res.starts_with("HTTP/1.1 400 Bad Request"), "{bad_res}");
+        assert!(!handle.is_configured());
+
+        // Configure valid session target in RAM.
+        let ok_body = r#"{"action":"configure","provider":"openai","model":"gpt-4.1-mini","api_base":"http://127.0.0.1:11434/v1","api_key":"sk-ram-secret-999","effort":"medium"}"#;
+        let (ok_res, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "POST /api/v1/llm/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ),
+        );
+        assert!(ok_res.starts_with("HTTP/1.1 200 OK"), "{ok_res}");
+        assert!(
+            !ok_res.contains("sk-ram-secret-999"),
+            "response must never echo key"
+        );
+        assert!(handle.is_configured());
+
+        // Snapshot reflects configured=true and NEVER leaks the RAM key or api_key_env.
+        driver
+            .inner
+            .lock()
+            .unwrap()
+            .publish_snapshot(host.graph(), true);
+        let (st1, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(st1.starts_with("HTTP/1.1 200 OK"), "{st1}");
+        assert!(st1.contains("\"llm_configured\":true"), "{st1}");
+        assert!(st1.contains("\"llm_has_key\":true"), "{st1}");
+        assert!(
+            !st1.contains("sk-ram-secret-999"),
+            "state must never leak RAM api_key"
+        );
+        assert!(
+            !st1.contains("api_key_env"),
+            "state must never leak api_key_env"
+        );
     }
 }

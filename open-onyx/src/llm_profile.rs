@@ -16,6 +16,8 @@
 //!   persiste en `config.toml` ni en snapshots.
 
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -265,6 +267,7 @@ pub(crate) struct LlmProfilePublicEntry {
     pub(crate) provider: String,
     pub(crate) model: String,
     pub(crate) effort: String,
+    pub(crate) api_base: Option<String>,
     pub(crate) available: bool,
     pub(crate) unavailable_reason: Option<String>,
 }
@@ -273,18 +276,42 @@ pub(crate) struct LlmProfilePublicEntry {
 /// `api_key` ni `api_key_env`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LlmProfilesPublicState {
+    pub(crate) configured: bool,
     pub(crate) active_profile_id: String,
     pub(crate) provider: String,
     pub(crate) model: String,
     pub(crate) effort: String,
+    pub(crate) api_base: Option<String>,
+    pub(crate) has_api_key: bool,
+    pub(crate) is_local_endpoint: bool,
     pub(crate) profiles: Vec<LlmProfilePublicEntry>,
     pub(crate) available_providers: Vec<String>,
 }
 
-/// Origen de las credenciales de un perfil (el valor nunca se guarda).
+/// Petición de configuración interactiva de sesión (Web PWA / TUI).
+/// `api_key` (si se proporciona) vive **solo en RAM de la sesión** y jamás se
+/// persiste en disco ni se emite en snapshots, transcripts o ticks.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionLlmSetup {
+    pub(crate) provider: LlmProvider,
+    pub(crate) model: String,
+    pub(crate) effort: Option<ReasoningEffort>,
+    pub(crate) thinking_budget: Option<u64>,
+    pub(crate) api_base: Option<String>,
+    pub(crate) api_key: Option<String>,
+    pub(crate) api_key_env: Option<String>,
+    pub(crate) allow_custom_auth_host: bool,
+    pub(crate) profile_id: Option<String>,
+}
+
+/// Origen de las credenciales de un perfil (el valor nunca se persiste en disco).
 enum LlmKeySource {
     /// API key del arranque CLI (solo el perfil implícito `"default"`).
     Startup,
+    /// API key introducida en caliente por el usuario: vive **solo en RAM**
+    /// durante la sesión actual y desaparece al cerrar el proceso.
+    #[allow(dead_code)]
+    SessionMemory(String),
     /// `api_key_env = "NOMBRE"` explícito en TOML (obligatoria).
     Explicit(String),
     /// Sin `api_key_env` explícito: se resuelve por env como en el arranque CLI
@@ -320,6 +347,7 @@ struct LlmActiveState {
 }
 
 struct LlmRegistryState {
+    configured: bool,
     entries: Vec<LlmProfileEntry>,
     active: LlmActiveState,
     /// API key del arranque CLI (para volver a `"default"` sin leer env).
@@ -375,6 +403,118 @@ impl LlmProfileHandle {
         Self::new_impl(cfg, profiles, false, true)
     }
 
+    /// Registro en estado `unconfigured` para arranque interactivo (`chat`/`serve`)
+    /// sin ningún proveedor ni credencial por defecto: no asume Gemini ni hace
+    /// llamadas de red hasta que el usuario elija un perfil o rellene el formulario.
+    pub(crate) fn new_unconfigured(
+        profiles: &[LlmProfileConfig],
+        allow_custom_auth_host: bool,
+        project_instructions: String,
+    ) -> Self {
+        let mut entries: Vec<LlmProfileEntry> = Vec::new();
+        for p in profiles {
+            if let Some(entry) = Self::build_profile_entry(p, allow_custom_auth_host, false) {
+                if let Some(slot) = entries.iter_mut().find(|e| e.id == entry.id) {
+                    *slot = entry;
+                } else {
+                    entries.push(entry);
+                }
+            }
+        }
+        let state = LlmRegistryState {
+            configured: false,
+            entries,
+            active: LlmActiveState {
+                profile_id: "unconfigured".to_string(),
+                provider: LlmProvider::OpenAi,
+                model: String::new(),
+                effort: None,
+                thinking_budget: None,
+                api_key: String::new(),
+                api_base: None,
+            },
+            startup_key: String::new(),
+            allow_custom_auth_host,
+            project_instructions: Arc::new(project_instructions),
+            replay_mode: false,
+        };
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn build_profile_entry(
+        p: &LlmProfileConfig,
+        allow_custom_auth_host: bool,
+        replay_mode: bool,
+    ) -> Option<LlmProfileEntry> {
+        let provider = LlmProvider::parse(&p.provider).ok()?;
+        let effort = p
+            .effort
+            .as_deref()
+            .and_then(|e| ReasoningEffort::parse(e).ok());
+        let key_source = match &p.api_key_env {
+            Some(name) => LlmKeySource::Explicit(name.clone()),
+            None => LlmKeySource::Fallback {
+                optional: provider == LlmProvider::OpenAi && p.api_base.is_some(),
+            },
+        };
+        let key_present = match &key_source {
+            LlmKeySource::Startup => true,
+            LlmKeySource::SessionMemory(k) => !k.trim().is_empty(),
+            LlmKeySource::Explicit(name) => {
+                env::var(name).ok().is_some_and(|k| !k.trim().is_empty())
+            }
+            LlmKeySource::Fallback { optional } => {
+                Self::env_key_for(provider).is_some() || *optional
+            }
+        };
+        let (mut available, mut unavailable_reason, api_base) = if replay_mode {
+            (
+                true,
+                None,
+                p.api_base.as_ref().and_then(|raw| {
+                    validate_api_base(provider, raw, true, allow_custom_auth_host).ok()
+                }),
+            )
+        } else {
+            match &p.api_base {
+                Some(raw) => {
+                    match validate_api_base(provider, raw, key_present, allow_custom_auth_host) {
+                        Ok(validated) => (true, None, Some(validated)),
+                        Err(err) => (false, Some(err), None),
+                    }
+                }
+                None => (true, None, None),
+            }
+        };
+        if !replay_mode && available && !key_present {
+            available = false;
+            unavailable_reason = match &key_source {
+                LlmKeySource::Explicit(name) => Some(format!(
+                    "API key env var `{name}` is not set (required by LLM profile `{}`)",
+                    p.id
+                )),
+                _ => Some(format!(
+                    "no API key for provider `{}`: set `{}` or `ONYX_API_KEY` (or an explicit `api_key_env` on the profile)",
+                    provider.as_str(),
+                    provider.api_key_env()
+                )),
+            };
+        }
+        Some(LlmProfileEntry {
+            id: p.id.clone(),
+            provider,
+            model: p.model.clone(),
+            effort,
+            api_base,
+            key_source,
+            available,
+            unavailable_reason,
+        })
+    }
+
     fn new_impl(
         cfg: &LlmConfig,
         profiles: &[LlmProfileConfig],
@@ -393,79 +533,9 @@ impl LlmProfileHandle {
         }];
 
         for p in profiles {
-            let Ok(provider) = LlmProvider::parse(&p.provider) else {
-                continue; // el parser de onyx-workspace ya garantiza `gemini`/`openai`
-            };
-            let effort = p
-                .effort
-                .as_deref()
-                .and_then(|e| ReasoningEffort::parse(e).ok());
-            // Credenciales: `api_key_env` explícito (obligatorio) o fallback por env
-            // como en el arranque CLI (variable del provider → `ONYX_API_KEY`); un
-            // perfil OpenAI con `api_base` local puede operar sin clave (Ollama/vLLM).
-            let key_source = match &p.api_key_env {
-                Some(name) => LlmKeySource::Explicit(name.clone()),
-                None => LlmKeySource::Fallback {
-                    optional: provider == LlmProvider::OpenAi && p.api_base.is_some(),
-                },
-            };
-            let key_present = match &key_source {
-                LlmKeySource::Startup => true,
-                LlmKeySource::Explicit(name) => {
-                    env::var(name).ok().is_some_and(|k| !k.trim().is_empty())
-                }
-                LlmKeySource::Fallback { optional } => {
-                    Self::env_key_for(provider).is_some() || *optional
-                }
-            };
-
-            // En replay no hay llamadas HTTP: la disponibilidad no se evalúa y la
-            // base se normaliza como en vivo cuando pasa la validación (si no,
-            // queda `None` — es inerte, no existe ninguna llamada que la use).
-            let (mut available, mut unavailable_reason, api_base) = if replay_mode {
-                (
-                    true,
-                    None,
-                    p.api_base.as_ref().and_then(|raw| {
-                        validate_api_base(provider, raw, true, allow_custom_auth_host).ok()
-                    }),
-                )
-            } else {
-                match &p.api_base {
-                    Some(raw) => {
-                        match validate_api_base(provider, raw, key_present, allow_custom_auth_host)
-                        {
-                            Ok(validated) => (true, None, Some(validated)),
-                            Err(err) => (false, Some(err), None),
-                        }
-                    }
-                    None => (true, None, None),
-                }
-            };
-            if !replay_mode && available && !key_present {
-                available = false;
-                unavailable_reason = match &key_source {
-                    LlmKeySource::Explicit(name) => Some(format!(
-                        "API key env var `{name}` is not set (required by LLM profile `{}`)",
-                        p.id
-                    )),
-                    _ => Some(format!(
-                        "no API key for provider `{}`: set `{}` or `ONYX_API_KEY` (or an explicit `api_key_env` on the profile)",
-                        provider.as_str(),
-                        provider.api_key_env()
-                    )),
-                };
-            }
-
-            let entry = LlmProfileEntry {
-                id: p.id.clone(),
-                provider,
-                model: p.model.clone(),
-                effort,
-                api_base,
-                key_source,
-                available,
-                unavailable_reason,
+            let Some(entry) = Self::build_profile_entry(p, allow_custom_auth_host, replay_mode)
+            else {
+                continue;
             };
             // `replace-by-id`: un perfil declarado con un id existente sustituye
             // al registrado — salvo un bloque TOML `id = "default"` que falle la
@@ -495,6 +565,7 @@ impl LlmProfileHandle {
             .unwrap_or_else(|| "default".to_string());
 
         let state = LlmRegistryState {
+            configured: true,
             entries,
             active: LlmActiveState {
                 profile_id: active_profile_id,
@@ -516,6 +587,10 @@ impl LlmProfileHandle {
         }
     }
 
+    pub(crate) fn is_configured(&self) -> bool {
+        self.state.lock().unwrap().configured
+    }
+
     fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -533,6 +608,7 @@ impl LlmProfileHandle {
     fn resolve_entry_key(entry: &LlmProfileEntry, startup_key: &str) -> Result<String, String> {
         match &entry.key_source {
             LlmKeySource::Startup => Ok(startup_key.to_string()),
+            LlmKeySource::SessionMemory(k) => Ok(k.clone()),
             LlmKeySource::Explicit(name) => env::var(name)
                 .ok()
                 .filter(|k| !k.trim().is_empty())
@@ -649,7 +725,7 @@ impl LlmProfileHandle {
         } else {
             Self::resolve_entry_key(entry, &st.startup_key)?
         };
-        st.active = LlmActiveState {
+        let next_active = LlmActiveState {
             profile_id: entry.id.clone(),
             provider: entry.provider,
             model: entry.model.clone(),
@@ -658,8 +734,135 @@ impl LlmProfileHandle {
             api_key,
             api_base: entry.api_base.clone(),
         };
+        st.active = next_active;
+        st.configured = true;
         self.mark_dirty();
         Ok(self.target_from(&st))
+    }
+
+    /// Configura el objetivo LLM activo en RAM (sin persistir ninguna API key
+    /// en disco ni contaminar ticks/transcripts).
+    pub(crate) fn configure_session_target(
+        &self,
+        req: SessionLlmSetup,
+    ) -> Result<ResolvedLlmTarget, String> {
+        let model = req.model.trim();
+        if model.is_empty() {
+            return Err("a non-empty model name is required".to_string());
+        }
+        let raw_base = req
+            .api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let raw_key = req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let raw_key_env = req
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut st = self.state.lock().unwrap();
+        let allow_custom = st.allow_custom_auth_host || req.allow_custom_auth_host;
+
+        let api_key = if let Some(k) = raw_key {
+            k
+        } else if let Some(env_name) = &raw_key_env {
+            validate_env_var_name(env_name)?;
+            env::var(env_name)
+                .ok()
+                .filter(|k| !k.trim().is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "API key env var `{env_name}` is not set in the current process environment"
+                    )
+                })?
+        } else if st.configured
+            && st.active.provider == req.provider
+            && !st.active.api_key.trim().is_empty()
+        {
+            st.active.api_key.clone()
+        } else if let Some(k) = Self::env_key_for(req.provider) {
+            k
+        } else if req.provider == LlmProvider::OpenAi && raw_base.is_some() {
+            String::new()
+        } else {
+            return Err(format!(
+                "no API key for provider `{}`: provide a session API key (kept in RAM only) or set `{}` / `ONYX_API_KEY`",
+                req.provider.as_str(),
+                req.provider.api_key_env()
+            ));
+        };
+
+        let api_base = match raw_base {
+            Some(raw) => Some(validate_api_base(
+                req.provider,
+                &raw,
+                !api_key.trim().is_empty(),
+                allow_custom,
+            )?),
+            None => None,
+        };
+
+        let profile_id = req
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "custom".to_string());
+
+        st.configured = true;
+        st.active = LlmActiveState {
+            profile_id,
+            provider: req.provider,
+            model: model.to_string(),
+            effort: req.effort,
+            thinking_budget: req.thinking_budget.or(st.active.thinking_budget),
+            api_key,
+            api_base,
+        };
+        self.mark_dirty();
+        Ok(self.target_from(&st))
+    }
+
+    /// Añade o actualiza un perfil de metadatos en el registro en memoria
+    /// (tras guardarlo en `~/.onyx/config.toml`). Jamás almacena secretos.
+    pub(crate) fn upsert_profile_metadata(
+        &self,
+        p: &LlmProfileConfig,
+        allow_custom_auth_host: bool,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        let allow = st.allow_custom_auth_host || allow_custom_auth_host;
+        if let Some(entry) = Self::build_profile_entry(p, allow, st.replay_mode) {
+            if let Some(slot) = st.entries.iter_mut().find(|e| e.id == entry.id) {
+                *slot = entry;
+            } else {
+                st.entries.push(entry);
+            }
+            self.mark_dirty();
+        }
+    }
+
+    /// Elimina un perfil del registro en memoria (tras borrarlo de `~/.onyx/config.toml`).
+    pub(crate) fn remove_profile_metadata(&self, id: &str) {
+        let mut st = self.state.lock().unwrap();
+        let before = st.entries.len();
+        st.entries.retain(|e| e.id != id);
+        if st.entries.len() != before {
+            if st.active.profile_id == id {
+                st.active.profile_id = "custom".to_string();
+            }
+            self.mark_dirty();
+        }
     }
 
     /// Cambia de proveedor usando las credenciales/base del primer perfil
@@ -668,7 +871,7 @@ impl LlmProfileHandle {
     /// del perfil (o al default del proveedor). Error accionable sin credenciales.
     pub(crate) fn set_provider(&self, provider: LlmProvider) -> Result<ResolvedLlmTarget, String> {
         let mut st = self.state.lock().unwrap();
-        if st.active.provider == provider {
+        if st.configured && st.active.provider == provider {
             return Ok(self.target_from(&st));
         }
         // Primero un perfil declarado del proveedor; si no, el perfil de
@@ -737,6 +940,7 @@ impl LlmProfileHandle {
                 api_base,
             };
         }
+        st.configured = true;
         self.mark_dirty();
         Ok(self.target_from(&st))
     }
@@ -749,6 +953,12 @@ impl LlmProfileHandle {
             return Err("a non-empty model name is required".to_string());
         }
         let mut st = self.state.lock().unwrap();
+        if !st.configured {
+            return Err(
+                "no LLM provider configured yet; open `/llm` or Session -> LLM to choose a provider"
+                    .to_string(),
+            );
+        }
         let matches_preset = st
             .entries
             .iter()
@@ -820,6 +1030,7 @@ impl LlmProfileHandle {
                 provider: e.provider.as_str().to_string(),
                 model: e.model.clone(),
                 effort: effort_label(e.effort).to_string(),
+                api_base: e.api_base.clone(),
                 available: e.available,
                 unavailable_reason: e.unavailable_reason.clone(),
             })
@@ -829,15 +1040,232 @@ impl LlmProfileHandle {
             .filter(|p| self.provider_available(&st, **p))
             .map(|p| p.as_str().to_string())
             .collect();
+        let is_local_endpoint = st
+            .active
+            .api_base
+            .as_deref()
+            .is_some_and(|raw| is_loopback_host(api_base_host(raw)));
         LlmProfilesPublicState {
+            configured: st.configured,
             active_profile_id: st.active.profile_id.clone(),
-            provider: st.active.provider.as_str().to_string(),
+            provider: if st.configured {
+                st.active.provider.as_str().to_string()
+            } else {
+                String::new()
+            },
             model: st.active.model.clone(),
             effort: effort_label(st.active.effort).to_string(),
+            api_base: st.active.api_base.clone(),
+            has_api_key: !st.active.api_key.trim().is_empty(),
+            is_local_endpoint,
             profiles,
             available_providers,
         }
     }
+}
+
+/// Valida que un nombre de variable de entorno (`api_key_env`) sea estrictamente
+/// un identificador POSIX (`[A-Za-z_][A-Za-z0-9_]*`), evitando que alguien pegue
+/// por error un valor secreto literal (`sk-...`, `AIza...`, etc.).
+pub(crate) fn validate_env_var_name(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    let mut chars = n.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !first_ok || !rest_ok || n.len() > 128 {
+        return Err(format!(
+            "invalid env var name `{n}`: use an environment variable name like `OPENAI_API_KEY` (never paste a raw secret into `api_key_env`)"
+        ));
+    }
+    Ok(())
+}
+
+/// Ruta al fichero global de usuario (`~/.onyx/config.toml`). Nunca apunta al
+/// repositorio del proyecto (`.onyx/config.toml`).
+pub(crate) fn user_global_config_path() -> Option<PathBuf> {
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".onyx").join("config.toml"))
+}
+
+fn validate_profile_metadata(profile: &LlmProfileConfig) -> Result<(), String> {
+    let id = profile.id.trim();
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "profile id must be non-empty lowercase `[a-z0-9_-]`, got `{id}`"
+        ));
+    }
+    if matches!(id, "custom" | "default" | "unconfigured") {
+        return Err(format!("profile id `{id}` is reserved"));
+    }
+    LlmProvider::parse(&profile.provider)?;
+    if profile.model.trim().is_empty() {
+        return Err("profile `model` cannot be empty".to_string());
+    }
+    if let Some(eff) = &profile.effort {
+        if !matches!(eff.as_str(), "low" | "medium" | "high") {
+            return Err(format!(
+                "profile `effort` must be `low`, `medium`, `high` or omitted, got `{eff}`"
+            ));
+        }
+    }
+    if let Some(env_name) = &profile.api_key_env {
+        validate_env_var_name(env_name)?;
+    }
+    Ok(())
+}
+
+fn toml_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_profile_toml_block(p: &LlmProfileConfig) -> String {
+    let mut block = String::new();
+    block.push_str("[[llm_profiles]]\n");
+    block.push_str(&format!("id = {}\n", toml_escape_str(p.id.trim())));
+    block.push_str(&format!(
+        "provider = {}\n",
+        toml_escape_str(p.provider.trim())
+    ));
+    block.push_str(&format!("model = {}\n", toml_escape_str(p.model.trim())));
+    if let Some(eff) = p.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        block.push_str(&format!("effort = {}\n", toml_escape_str(eff)));
+    }
+    if let Some(base) = p
+        .api_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        block.push_str(&format!("api_base = {}\n", toml_escape_str(base)));
+    }
+    if let Some(env_name) = p
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        block.push_str(&format!("api_key_env = {}\n", toml_escape_str(env_name)));
+    }
+    block
+}
+
+/// Elimina todos los bloques `[[llm_profiles]]` de un documento TOML y devuelve
+/// el resto de secciones intactas (p. ej. `[permissions]`, `[sandbox]`, etc.).
+fn strip_llm_profile_blocks(input: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_llm_block = false;
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[llm_profiles]]" {
+            in_llm_block = true;
+            continue;
+        }
+        if in_llm_block && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_llm_block = false;
+        }
+        if !in_llm_block {
+            out.push(line);
+        }
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    let mut joined = out.join("\n");
+    if !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn write_atomic_toml(path: &Path, content: &str) -> Result<(), String> {
+    // Doble seguro: el contenido serializado debe parsear limpio con el parser de workspace
+    // (que además rechaza cualquier campo `api_key` literal).
+    onyx_workspace::parse_llm_profiles_toml(content)
+        .map_err(|e| format!("internal TOML validation failed: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("failed to write `{}`: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("failed to replace `{}`: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Guarda **únicamente metadatos no sensibles** de un perfil `[[llm_profiles]]`
+/// en `path` (típicamente `~/.onyx/config.toml`), preservando otras secciones.
+/// Jamás escribe ninguna `api_key`.
+pub(crate) fn save_profile_metadata_to_path(
+    path: &Path,
+    profile: &LlmProfileConfig,
+) -> Result<(), String> {
+    validate_profile_metadata(profile)?;
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read `{}`: {e}", path.display())),
+    };
+    let mut profiles = onyx_workspace::parse_llm_profiles_toml(&existing)?;
+    if let Some(slot) = profiles.iter_mut().find(|p| p.id == profile.id) {
+        *slot = profile.clone();
+    } else {
+        profiles.push(profile.clone());
+    }
+    let mut doc = strip_llm_profile_blocks(&existing);
+    for p in &profiles {
+        if !doc.is_empty() && !doc.ends_with("\n\n") {
+            doc.push('\n');
+        }
+        doc.push_str(&format_profile_toml_block(p));
+    }
+    write_atomic_toml(path, &doc)
+}
+
+/// Elimina un perfil por `id` de `path` (`~/.onyx/config.toml`), preservando el resto.
+pub(crate) fn delete_profile_metadata_from_path(path: &Path, id: &str) -> Result<bool, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("profile id cannot be empty".to_string());
+    }
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to read `{}`: {e}", path.display())),
+    };
+    let mut profiles = onyx_workspace::parse_llm_profiles_toml(&existing)?;
+    let before = profiles.len();
+    profiles.retain(|p| p.id != id);
+    if profiles.len() == before {
+        return Ok(false);
+    }
+    let mut doc = strip_llm_profile_blocks(&existing);
+    for p in &profiles {
+        if !doc.is_empty() && !doc.ends_with("\n\n") {
+            doc.push('\n');
+        }
+        doc.push_str(&format_profile_toml_block(p));
+    }
+    write_atomic_toml(path, &doc)?;
+    Ok(true)
 }
 
 /// Extrae el host de un base URL (para `is_local_endpoint`).
@@ -1274,5 +1702,108 @@ mod tests {
         for (name, saved) in saved {
             restore_test_env(&name, saved);
         }
+    }
+
+    #[test]
+    fn unconfigured_handle_starts_empty_and_configures_in_ram_only() {
+        let handle = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        assert!(!handle.is_configured());
+        let snap0 = handle.public_snapshot();
+        assert!(!snap0.configured);
+        assert_eq!(snap0.provider, "");
+        assert_eq!(snap0.model, "");
+        assert!(!snap0.has_api_key);
+
+        // Configure with RAM-only key and local/official endpoint.
+        let target = handle
+            .configure_session_target(SessionLlmSetup {
+                provider: LlmProvider::OpenAi,
+                model: "gpt-4.1-mini".to_string(),
+                effort: Some(ReasoningEffort::Medium),
+                thinking_budget: None,
+                api_base: Some("http://127.0.0.1:11434/v1".to_string()),
+                api_key: Some("sk-ram-only-secret-42".to_string()),
+                api_key_env: None,
+                allow_custom_auth_host: false,
+                profile_id: None,
+            })
+            .expect("local endpoint with RAM key succeeds");
+        assert!(handle.is_configured());
+        assert_eq!(target.provider, LlmProvider::OpenAi);
+        assert_eq!(target.model, "gpt-4.1-mini");
+        assert_eq!(target.api_key, "sk-ram-only-secret-42");
+
+        let snap1 = handle.public_snapshot();
+        assert!(snap1.configured);
+        assert!(snap1.has_api_key);
+        assert!(snap1.is_local_endpoint);
+        // Public snapshot NEVER leaks the raw secret.
+        let dbg = format!("{snap1:?}");
+        assert!(!dbg.contains("sk-ram-only-secret-42"));
+    }
+
+    #[test]
+    fn configure_session_target_blocks_remote_custom_host_without_opt_in() {
+        let handle = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        let err = handle
+            .configure_session_target(SessionLlmSetup {
+                provider: LlmProvider::OpenAi,
+                model: "gpt-4.1-mini".to_string(),
+                effort: None,
+                thinking_budget: None,
+                api_base: Some("https://evil.example/v1".to_string()),
+                api_key: Some("sk-secret-key".to_string()),
+                api_key_env: None,
+                allow_custom_auth_host: false,
+                profile_id: None,
+            })
+            .expect_err("must block credential exfiltration to unofficial remote host");
+        assert!(err.contains("allow-custom-auth-host") || err.contains("custom"));
+        assert!(!handle.is_configured());
+    }
+
+    #[test]
+    fn save_and_delete_profile_metadata_never_writes_api_key_and_preserves_sections() {
+        let dir = std::env::temp_dir().join(format!("onyx_llm_meta_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(&cfg_path, "[sandbox]\nprofile = \"workspace-write\"\n").unwrap();
+
+        let prof = LlmProfileConfig {
+            id: "local-ollama".to_string(),
+            provider: "openai".to_string(),
+            model: "qwen2.5-coder:14b".to_string(),
+            effort: Some("medium".to_string()),
+            api_base: Some("http://127.0.0.1:11434/v1".to_string()),
+            api_key_env: Some("OLLAMA_KEY".to_string()),
+        };
+        save_profile_metadata_to_path(&cfg_path, &prof).expect("save profile metadata");
+        let saved_text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(saved_text.contains("[sandbox]"), "other sections preserved");
+        assert!(saved_text.contains("id = \"local-ollama\""));
+        assert!(saved_text.contains("api_key_env = \"OLLAMA_KEY\""));
+        assert!(
+            !saved_text.contains("api_key ="),
+            "must NEVER write literal api_key"
+        );
+
+        let parsed = onyx_workspace::parse_llm_profiles_toml(&saved_text).unwrap();
+        assert_eq!(parsed, vec![prof]);
+
+        // Reject raw secret mistakenly placed in api_key_env.
+        assert!(validate_env_var_name("sk-1234567890").is_err());
+        assert!(validate_env_var_name("OPENAI_API_KEY").is_ok());
+
+        assert!(delete_profile_metadata_from_path(&cfg_path, "local-ollama").unwrap());
+        let after_del = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_del.contains("[sandbox]"));
+        assert!(
+            onyx_workspace::parse_llm_profiles_toml(&after_del)
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

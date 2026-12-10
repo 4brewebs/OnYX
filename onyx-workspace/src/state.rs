@@ -1,8 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use onyx_soul_agents::{
     Attr, AttrRegistry, ConceptId, Ctx, Graph, GraphView, OnyxError, OnyxEvent, OnyxSystem,
@@ -10,6 +12,7 @@ use onyx_soul_agents::{
 };
 use serde_json::Value as JsonValue;
 
+use crate::sandbox::{ProcessJob, ProcessLimits, configure_process_isolation};
 use crate::worktree::SubagentProposal;
 
 /// Modo operativo del agente sobre el repositorio.
@@ -224,6 +227,322 @@ pub struct RecordedEffect {
 /// antes de mutar disco) y `WorkspaceLedgerSystem` (que sella el checkpoint en el grafo).
 pub type PendingCheckpoints = Arc<Mutex<HashMap<(u64, String, String), (String, String)>>>;
 
+/// Tiempo máximo para los comandos git que recorren o escriben todo el árbol:
+/// `git add -A` en el checkpoint y `git checkout-index` en el restore
+/// (repositorios grandes; un `checkout-index` cortado a medias deja el restore
+/// parcial). El resto de llamadas git del checkpoint/restore usan
+/// [`CHECKPOINT_GIT_TIMEOUT_SHORT`].
+pub(crate) const CHECKPOINT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tiempo máximo para el resto de llamadas git del checkpoint/restore.
+pub(crate) const CHECKPOINT_GIT_TIMEOUT_SHORT: Duration = Duration::from_secs(5);
+
+/// Plazos de una operación de checkpoint/restore: `long` para los comandos que
+/// recorren o escriben todo el árbol, `short` para el resto. Solo los tests
+/// usan valores distintos de [`CHECKPOINT_GIT_TIMEOUTS`].
+#[derive(Debug, Clone, Copy)]
+struct CheckpointGitTimeouts {
+    long: Duration,
+    short: Duration,
+}
+
+const CHECKPOINT_GIT_TIMEOUTS: CheckpointGitTimeouts = CheckpointGitTimeouts {
+    long: CHECKPOINT_GIT_TIMEOUT,
+    short: CHECKPOINT_GIT_TIMEOUT_SHORT,
+};
+
+/// Construye un comando `git` endurecido para checkpoint y restore (FIX-102).
+///
+/// Un repositorio hostil puede fijar en su `.git/config` programas que git
+/// ejecutaría por sí mismo. Este helper **no** aísla la configuración del
+/// repositorio (git sigue leyendo `.git/config`, `config.worktree` y sus
+/// `include.path`); lo que hace es:
+///
+/// - `env_clear()` y copia del padre solo `PATH` y `HOME` (y, en Windows,
+///   `SystemRoot` y `TEMP`), cada una solo si existe; así no se heredan
+///   `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, etc.
+/// - Fija `LANG=C`, `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`,
+///   `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` al dispositivo nulo
+///   (`/dev/null`, `NUL` en Windows), `GIT_PAGER=cat` y `GIT_NO_LAZY_FETCH=1`.
+/// - Sobrescribe por línea de comandos (máxima precedencia)
+///   `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external=
+///   -c color.ui=false`. `diff.external=` es defensa en profundidad: ningún
+///   comando de checkpoint/restore produce hoy un diff.
+/// - Entrada estándar nula y directorio de trabajo `root`.
+///
+/// Los drivers `filter.<x>` del repositorio se neutralizan aparte, en
+/// [`checkpoint_git_cmd`] (requieren leer la config del repo primero). Quien
+/// necesite un índice temporal añade `GIT_INDEX_FILE` después (tras el
+/// `env_clear` de aquí).
+///
+/// Efectos conocidos:
+///
+/// - Con `GIT_CONFIG_GLOBAL` nulo se pierde también el `safe.directory` del
+///   usuario: en un repo de otro propietario git rechaza operar («dubious
+///   ownership») y el checkpoint queda en `None` (sin checkpoint, no se ejecuta
+///   nada del repo).
+/// - `GIT_CONFIG_GLOBAL` existe desde git 2.32: con un git anterior la config
+///   global del usuario (`~/.gitconfig`) sí se lee. Los `-c` de arriba y la
+///   neutralización de filtros siguen aplicando, porque la línea de comandos
+///   prevalece y los filtros se enumeran de la config efectiva.
+/// - `GIT_NO_LAZY_FETCH` existe desde git 2.44; antes, un repo *partial clone*
+///   podría intentar traer objetos de su remoto.
+pub(crate) fn git_cmd(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    // `var_os`: un `PATH`/`HOME` no UTF-8 se copia tal cual en vez de perderse.
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.env("HOME", home);
+    }
+    #[cfg(test)]
+    tests::TEST_GIT_PATH.with(|p| {
+        if let Some(path) = p.borrow().as_ref() {
+            cmd.env("PATH", path);
+        }
+    });
+    if cfg!(windows) {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", system_root);
+        }
+        if let Some(temp) = std::env::var_os("TEMP") {
+            cmd.env("TEMP", temp);
+        }
+    }
+    cmd.env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "color.ui=false",
+    ]);
+    cmd.stdin(Stdio::null());
+    cmd.current_dir(root);
+    cmd
+}
+
+/// Margen mínimo para recoger stdout/stderr una vez que git ha terminado.
+const GIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Ejecuta un comando git endurecido con un límite de tiempo, sin crates.
+///
+/// Genera el proceso con salida y error por tubería (hilos lectores para no
+/// bloquearse si las tuberías se llenan) en su propio grupo de procesos / Job
+/// Object ([`ProcessJob`], el mismo mecanismo que `shell_exec`), y sondea
+/// `try_wait` cada 10 ms. Al cumplirse el plazo mata el árbol entero (grupo en
+/// Unix, Job Object o `taskkill /T` en Windows) y devuelve un error `TimedOut`
+/// en vez de colgarse. Cuando git termina, también se mata lo que quede vivo en
+/// su grupo (p. ej. un proceso lanzado en segundo plano que heredó las
+/// tuberías), y la recogida de la salida tiene plazo: si un descendiente que
+/// escapó del grupo (`setsid`) mantiene abierta una tubería más allá del plazo
+/// (o de [`GIT_PIPE_DRAIN_GRACE`] si ya se agotó), devuelve `TimedOut`. La
+/// entrada estándar es la que el llamador haya fijado en `cmd` (nula por
+/// defecto en [`git_cmd`]).
+fn run_git(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    run_git_with_input(cmd, timeout, None)
+}
+
+/// Como [`run_git`], pero escribe `input` en la entrada estándar del proceso
+/// (para `git checkout-index -f -z --stdin`).
+fn run_git_with_input(
+    cmd: &mut Command,
+    timeout: Duration,
+    input: Option<&[u8]>,
+) -> std::io::Result<Output> {
+    use std::io::Write;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    configure_process_isolation(cmd, true);
+    let mut child = cmd.spawn()?;
+    let mut job = ProcessJob::assign_with_cgroup(&child, ProcessLimits::default(), None);
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
+    // El escritor nunca se espera: si git (o un descendiente huido) no lee la
+    // entrada, `write_all` falla con EPIPE al morir el proceso o el hilo queda
+    // desacoplado; en ningún caso bloquea al llamador.
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                kill_git_tree(&mut child, job.as_mut());
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "git command timed out",
+                ));
+            }
+            Err(e) => {
+                kill_git_tree(&mut child, job.as_mut());
+                return Err(e);
+            }
+        }
+    };
+    // git ya terminó: nada de lo que lanzó debe sobrevivirle (ni retener las
+    // tuberías). `terminate` es idempotente y el `Drop` del job lo repetiría.
+    if let Some(job) = job.as_mut() {
+        job.terminate();
+    }
+    let drain_deadline = Instant::now()
+        + deadline
+            .saturating_duration_since(Instant::now())
+            .max(GIT_PIPE_DRAIN_GRACE);
+    let stdout = recv_pipe_until(&stdout_rx, drain_deadline)?;
+    let stderr = recv_pipe_until(&stderr_rx, drain_deadline)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Lee una tubería completa en un hilo y entrega el resultado por canal, para
+/// que el llamador pueda esperar con plazo ([`recv_pipe_until`]).
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Espera el contenido de una tubería hasta `deadline`; `TimedOut` si algún
+/// descendiente sigue reteniéndola. Si el lector desaparece sin enviar
+/// (no debería: no hace `panic`), se trata como salida vacía.
+fn recv_pipe_until(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => Ok(buf),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "git output pipe still held open by a descendant after the deadline",
+        )),
+    }
+}
+
+/// Mata git y todo su árbol: el grupo de procesos (Unix) o el Job Object
+/// (Windows) de [`ProcessJob`]; si en Windows no se pudo crear el job, cae a
+/// `taskkill /F /T`, como `tools.rs` (`exec_bounded_raw_with_cgroup`).
+fn kill_git_tree(child: &mut std::process::Child, job: Option<&mut ProcessJob>) {
+    if let Some(job) = job {
+        job.terminate();
+    } else {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &child.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Argumentos `-c` que neutralizan todos los drivers `filter.<x>` que git ve en `root`
+/// (FIX-102).
+///
+/// Los `filter.<x>.clean`/`smudge`/`process` son programas que git ejecuta por sí
+/// mismo en `git add` (clean, process) y `git checkout-index` (smudge, process) para
+/// cada ruta cuyo atributo `filter=<x>` venga de `.gitattributes` del árbol,
+/// `$GIT_DIR/info/attributes` o `core.attributesFile`. Los atributos del árbol no se
+/// pueden desactivar, así que se neutraliza el otro extremo: el driver. Se enumeran con
+/// `git config --includes -z --list` (lee `.git/config`, `config.worktree` y los
+/// ficheros de `include.path`/`includeIf`; no ejecuta programas; la config global y la
+/// del sistema ya están fuera por [`git_cmd`]) y, por cada `<x>`, se añade
+/// `-c filter.<x>.clean= -c filter.<x>.smudge= -c filter.<x>.process=
+/// -c filter.<x>.required=false`: un comando vacío desactiva el driver y
+/// `required=false` evita que git aborte (lo que dejaría sin checkpoint a cualquier
+/// repo que lo pida). La línea de comandos tiene la máxima precedencia en git.
+///
+/// Devuelve `None` (y el llamador no hace checkpoint/restore) si la config no se puede
+/// leer o si un nombre de driver no se puede pasar con seguridad por `-c` (contiene
+/// `=`, que git usaría como separador, o no es UTF-8).
+///
+/// Límite conocido: la config se lee una vez por checkpoint/restore; un proceso que
+/// reescriba `.git/config` entre esta lectura y el `git add` (TOCTOU) podría colar un
+/// driver nuevo.
+fn repo_filter_neutralizers(root: &Path) -> Option<Vec<String>> {
+    let out = run_git(
+        git_cmd(root).args(["config", "--includes", "-z", "--list"]),
+        CHECKPOINT_GIT_TIMEOUT_SHORT,
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for entry in out.stdout.split(|b| *b == 0) {
+        // Con `-z`, cada entrada es `clave\nvalor` (o solo `clave` si no tiene valor).
+        let key = entry.split(|b| *b == b'\n').next().unwrap_or_default();
+        // git imprime la sección y la variable en minúsculas; la subsección (el nombre
+        // del driver) conserva mayúsculas y puede contener puntos.
+        let Some(rest) = key.strip_prefix(b"filter.") else {
+            continue;
+        };
+        let Some(dot) = rest.iter().rposition(|b| *b == b'.') else {
+            continue; // `filter.<var>` sin subsección: no define ningún driver.
+        };
+        let name = std::str::from_utf8(&rest[..dot]).ok()?;
+        if name.contains('=') {
+            return None;
+        }
+        names.insert(name.to_string());
+    }
+    let mut args = Vec::with_capacity(names.len() * 8);
+    for name in names {
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.{setting}"));
+        }
+    }
+    Some(args)
+}
+
+/// [`git_cmd`] más los `-c` de [`repo_filter_neutralizers`]: el comando de todas las
+/// llamadas git de checkpoint y restore sobre el repositorio de `root`.
+fn checkpoint_git_cmd(root: &Path, filter_neutralizers: &[String]) -> Command {
+    let mut cmd = git_cmd(root);
+    cmd.args(filter_neutralizers);
+    cmd
+}
+
 /// Captura `(head_sha, tree_sha)` del árbol de trabajo actual sin mutar `HEAD`,
 /// el índice real de Git ni crear commits (`GIT_INDEX_FILE` temporal + `git add -A` + `git write-tree`).
 /// Funciona incluso antes del primer commit (`head_sha` vacío).
@@ -240,26 +559,35 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
     root: &Path,
     extra_excludes: &[&str],
 ) -> Option<(String, String)> {
+    capture_git_tree_checkpoint_with(root, extra_excludes, CHECKPOINT_GIT_TIMEOUTS)
+}
+
+fn capture_git_tree_checkpoint_with(
+    root: &Path,
+    extra_excludes: &[&str],
+    timeouts: CheckpointGitTimeouts,
+) -> Option<(String, String)> {
     static CKPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let in_repo = Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
+    let in_repo = run_git(
+        git_cmd(root).args(["rev-parse", "--is-inside-work-tree"]),
+        timeouts.short,
+    )
+    .ok()
+    .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
     if !in_repo {
         return None;
     }
+    let filters = repo_filter_neutralizers(root)?;
 
-    let head_sha = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let head_sha = run_git(
+        checkpoint_git_cmd(root, &filters).args(["rev-parse", "--verify", "HEAD"]),
+        timeouts.short,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .unwrap_or_default();
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -268,6 +596,10 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
     let seq = CKPT_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_index =
         std::env::temp_dir().join(format!("onyx_git_idx_{}_{nanos}_{seq}", std::process::id()));
+    // Borra el índice temporal y su `.lock` en cualquier salida: un `git add`
+    // muerto por timeout deja `<índice>.lock` (git no llega a soltarlo).
+    let _index_guard = TempFileGuard(temp_index.clone());
+    let _lock_guard = TempFileGuard(lock_path_for(&temp_index));
 
     let mut add_args: Vec<&str> = vec![
         "add",
@@ -281,27 +613,20 @@ pub(crate) fn capture_git_tree_checkpoint_excluding(
         ":(exclude)*.tr",
     ];
     add_args.extend_from_slice(extra_excludes);
-    let add_ok = Command::new("git")
-        .args(&add_args)
-        .env("GIT_INDEX_FILE", &temp_index)
-        .current_dir(root)
-        .output()
+    let mut add_cmd = checkpoint_git_cmd(root, &filters);
+    add_cmd.args(&add_args).env("GIT_INDEX_FILE", &temp_index);
+    let add_ok = run_git(&mut add_cmd, timeouts.long)
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !add_ok {
-        let _ = std::fs::remove_file(&temp_index);
         return None;
     }
 
-    let tree_out = Command::new("git")
+    let mut tree_cmd = checkpoint_git_cmd(root, &filters);
+    tree_cmd
         .args(["write-tree"])
-        .env("GIT_INDEX_FILE", &temp_index)
-        .current_dir(root)
-        .output()
-        .ok();
-    let _ = std::fs::remove_file(&temp_index);
-
-    let tree_out = tree_out?;
+        .env("GIT_INDEX_FILE", &temp_index);
+    let tree_out = run_git(&mut tree_cmd, timeouts.short).ok()?;
     if !tree_out.status.success() {
         return None;
     }
@@ -348,28 +673,91 @@ pub(crate) fn parse_inline_symbols(obs_text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Restaura el árbol de trabajo en `root` al estado exacto capturado en `tree_sha`
-/// sin reescribir la historia de commits (`git read-tree --reset -u <tree_sha>`).
+struct TempFileGuard(std::path::PathBuf);
+
+/// Ruta del lock que git crea junto a un índice (`<índice>.lock`).
+fn lock_path_for(index: &Path) -> std::path::PathBuf {
+    let mut lock = index.as_os_str().to_os_string();
+    lock.push(".lock");
+    std::path::PathBuf::from(lock)
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Restaura el árbol de trabajo bajo el prefijo de `root` al estado capturado en `tree_sha`
+/// usando un `GIT_INDEX_FILE` temporal, sin mutar `HEAD`, sin tocar `.git/index` y sin
+/// alterar ninguna ruta fuera del prefijo del workspace (`FIX-101`).
 pub fn restore_git_tree_checkpoint(root: &Path, tree_sha: &str) -> Result<(), String> {
-    let out = Command::new("git")
-        .args(["read-tree", "--reset", "-u", tree_sha])
-        .current_dir(root)
-        .output()
+    let filters = repo_filter_neutralizers(root)
+        .ok_or_else(|| "failed to read git config to neutralize repository filters".to_string())?;
+    restore_git_tree_checkpoint_with(root, tree_sha, &filters, CHECKPOINT_GIT_TIMEOUTS)
+}
+
+fn restore_git_tree_checkpoint_with(
+    root: &Path,
+    tree_sha: &str,
+    filters: &[String],
+    timeouts: CheckpointGitTimeouts,
+) -> Result<(), String> {
+    static RESTORE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = RESTORE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_index = TempFileGuard(std::env::temp_dir().join(format!(
+        "onyx_git_restore_idx_{}_{nanos}_{seq}",
+        std::process::id()
+    )));
+    let _lock_guard = TempFileGuard(lock_path_for(&temp_index.0));
+
+    // 1. Carga `tree_sha` exclusivamente en el índice temporal (valida `tree_sha`,
+    //    soporta HEAD nonato y árbol vacío, y nunca abre `.git/index`).
+    let mut read_cmd = checkpoint_git_cmd(root, filters);
+    read_cmd
+        .args(["read-tree", tree_sha])
+        .env("GIT_INDEX_FILE", &temp_index.0);
+    let read_out = run_git(&mut read_cmd, timeouts.short)
         .map_err(|e| format!("failed to run git read-tree: {e}"))?;
+    if !read_out.status.success() {
+        return Err(format!("git read-tree {tree_sha} failed"));
+    }
+
+    // 2. Enumera solo las entradas bajo el prefijo de `root` (`-- .`), separadas por NUL.
+    //    Aunque `tree_sha` contuviera rutas fuera del workspace, nunca se materializan.
+    let mut list_cmd = checkpoint_git_cmd(root, filters);
+    list_cmd
+        .args(["ls-files", "-z", "--", "."])
+        .env("GIT_INDEX_FILE", &temp_index.0);
+    let list_out = run_git(&mut list_cmd, timeouts.short)
+        .map_err(|e| format!("failed to run git ls-files: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!("git ls-files failed for checkpoint {tree_sha}"));
+    }
+    if list_out.stdout.is_empty() {
+        return Ok(());
+    }
+
+    // 3. Materializa solo las rutas del prefijo sobre el árbol de trabajo sin tocar `.git/index`.
+    let mut checkout_cmd = checkpoint_git_cmd(root, filters);
+    checkout_cmd
+        .args(["checkout-index", "-f", "-z", "--stdin"])
+        .env("GIT_INDEX_FILE", &temp_index.0);
+    let out = run_git_with_input(&mut checkout_cmd, timeouts.long, Some(&list_out.stdout))
+        .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
     if !out.status.success() {
-        return Err(format!("git read-tree --reset -u {tree_sha} failed"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git checkout-index failed for checkpoint {tree_sha}: {}",
+            stderr.trim()
+        ));
     }
-    let has_head = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(root)
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if has_head {
-        let _ = Command::new("git")
-            .args(["reset", "--quiet", "HEAD"])
-            .current_dir(root)
-            .output();
-    }
+
     Ok(())
 }
 
@@ -381,23 +769,40 @@ pub fn restore_git_tree_checkpoint_for_targets(
     tree_sha: &str,
     candidate_created_targets: &[&str],
 ) -> Result<(), String> {
-    restore_git_tree_checkpoint(root, tree_sha)?;
+    let filters = repo_filter_neutralizers(root)
+        .ok_or_else(|| "failed to read git config to neutralize repository filters".to_string())?;
+    restore_git_tree_checkpoint_with(root, tree_sha, &filters, CHECKPOINT_GIT_TIMEOUTS)?;
     for raw_target in candidate_created_targets {
         let norm = normalize_rel_path(raw_target);
         if norm.is_empty()
             || norm.starts_with('/')
+            || Path::new(&norm).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_)
+                        | std::path::Component::RootDir
+                        | std::path::Component::ParentDir
+                )
+            })
             || norm.split('/').any(|seg| seg == ".." || seg == ".git")
         {
             continue;
         }
-        let existed_in_tree = Command::new("git")
-            .args(["ls-tree", "--name-only", tree_sha, "--", &norm])
-            .current_dir(root)
-            .output()
-            .ok()
-            .is_some_and(|o| {
-                o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
-            });
+        let existed_in_tree = run_git(
+            checkpoint_git_cmd(root, &filters).args([
+                "ls-tree",
+                "-r",
+                "--name-only",
+                tree_sha,
+                "--",
+                &norm,
+            ]),
+            CHECKPOINT_GIT_TIMEOUT_SHORT,
+        )
+        .ok()
+        .is_some_and(|o| {
+            o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+        });
         if existed_in_tree {
             continue;
         }
@@ -958,7 +1363,7 @@ fn record_tool_observation(
                 graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
             }
         }
-        "fs_write" | "fs_edit" => {
+        "fs_write" | "fs_edit" | "fs_delete" => {
             let raw_path = parsed
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -1484,6 +1889,617 @@ mod tests {
         assert_eq!(
             classify_shell_reversibility("cargo build"),
             EffectReversibility::Irreversible
+        );
+    }
+
+    thread_local! {
+        /// `PATH` que [`git_cmd`] usa en este hilo de test en lugar del heredado
+        /// (para sustituir `git` por un script en un checkpoint completo sin tocar
+        /// el entorno del proceso, compartido por todos los tests).
+        pub(super) static TEST_GIT_PATH: std::cell::RefCell<Option<std::ffi::OsString>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct TestGitDir(std::path::PathBuf);
+
+    impl TestGitDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "onyx_state_{tag}_{}_{n}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let this = Self(dir);
+            this.git(&["init", "-q"]);
+            this.git(&["config", "user.name", "Test"]);
+            this.git(&["config", "user.email", "test@example.com"]);
+            this.git(&["config", "core.autocrlf", "false"]);
+            this
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            // Test setup also goes through the hardened helper, so the
+            // git spawn in `git_cmd` stays the only one in this module.
+            let mut cmd = git_cmd(&self.0);
+            cmd.args(args);
+            let out = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).expect("git must execute");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+    }
+
+    impl Drop for TestGitDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn restore_removes_agent_created_file_under_prefix_only() {
+        let repo = TestGitDir::new("fix101_prefix_targets");
+        let sub = repo.0.join("sub");
+        let other = repo.0.join("other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        std::fs::write(sub.join("a.txt"), "a-orig\n").unwrap();
+        std::fs::write(other.join("b.txt"), "b-orig\n").unwrap();
+        repo.git(&["add", "sub/a.txt", "other/b.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        // Uncommitted edit and user untracked files outside and inside the prefix.
+        std::fs::write(other.join("b.txt"), "b-uncommitted\n").unwrap();
+        std::fs::write(other.join("user_outside.txt"), "keep-outside\n").unwrap();
+        std::fs::write(sub.join("user_inside_before.txt"), "keep-inside-before\n").unwrap();
+
+        let (_head, tree_sha) =
+            capture_git_tree_checkpoint(&sub).expect("subdir checkpoint must succeed");
+
+        // Post-checkpoint mutations: modify tracked file, create agent target, and add user untracked files.
+        std::fs::write(sub.join("a.txt"), "a-agent\n").unwrap();
+        std::fs::write(sub.join("agent_created.txt"), "agent-new\n").unwrap();
+        std::fs::write(sub.join("user_inside_after.txt"), "keep-inside-after\n").unwrap();
+        std::fs::write(other.join("user_outside_after.txt"), "keep-outside-after\n").unwrap();
+
+        restore_git_tree_checkpoint_for_targets(
+            &sub,
+            &tree_sha,
+            &[
+                "agent_created.txt",
+                "../other/user_outside.txt",
+                "../other/b.txt",
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(sub.join("a.txt")).unwrap(),
+            "a-orig\n"
+        );
+        assert!(
+            !sub.join("agent_created.txt").exists(),
+            "agent-created file under prefix must be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("user_inside_before.txt")).unwrap(),
+            "keep-inside-before\n",
+            "pre-existing user untracked file inside prefix must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("user_inside_after.txt")).unwrap(),
+            "keep-inside-after\n",
+            "user untracked file inside prefix must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("user_outside.txt")).unwrap(),
+            "keep-outside\n",
+            "user untracked file outside prefix must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("user_outside_after.txt")).unwrap(),
+            "keep-outside-after\n",
+            "user untracked file outside prefix created after checkpoint must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("b.txt")).unwrap(),
+            "b-uncommitted\n",
+            "tracked file outside prefix with uncommitted edit must remain intact"
+        );
+    }
+
+    #[test]
+    fn checkpoint_does_not_touch_real_index() {
+        let repo = TestGitDir::new("fix101_real_index");
+        let sub = repo.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "sub/a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        // User stages a change in the real index.
+        std::fs::write(repo.0.join("notes.md"), "staged-notes\n").unwrap();
+        repo.git(&["add", "notes.md"]);
+
+        let index_path = repo.0.join(".git/index");
+        let bytes_before = std::fs::read(&index_path).unwrap();
+        let mtime_before = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+
+        // Pause briefly so any rewrite of `.git/index` would advance mtime.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let (_head_sub, tree_sub) =
+            capture_git_tree_checkpoint(&sub).expect("subdir checkpoint must succeed");
+        std::fs::write(sub.join("a.txt"), "a-mutated-1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        restore_git_tree_checkpoint(&sub, &tree_sub).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sub.join("a.txt")).unwrap(),
+            "a-orig\n"
+        );
+
+        let (_head_root, tree_root) =
+            capture_git_tree_checkpoint(&repo.0).expect("root checkpoint must succeed");
+        std::fs::write(sub.join("a.txt"), "a-mutated-2\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        restore_git_tree_checkpoint(&repo.0, &tree_root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sub.join("a.txt")).unwrap(),
+            "a-orig\n"
+        );
+
+        let bytes_after = std::fs::read(&index_path).unwrap();
+        let mtime_after = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+        assert_eq!(
+            bytes_before, bytes_after,
+            ".git/index bytes must not change after checkpoint + restore"
+        );
+        assert_eq!(
+            mtime_before, mtime_after,
+            ".git/index mtime must not change after checkpoint + restore"
+        );
+        let staged = repo.git(&["diff", "--cached", "--name-only"]);
+        assert!(
+            staged.lines().any(|l| l.trim() == "notes.md"),
+            "notes.md must remain staged: {staged:?}"
+        );
+    }
+
+    /// FIX-102: un repositorio hostil no puede ejecutar su `core.fsmonitor` durante el
+    /// checkpoint (`git add -A` lo invoca) ni durante el restore. El canario es un script
+    /// en `.git/` que crearía un archivo si git lo ejecutase.
+    ///
+    /// TODO(FIX-102): aquí había también un canario de `diff.external`, retirado porque
+    /// ningún comando de checkpoint/restore produce un diff (en `develop`, sin
+    /// endurecer, tampoco se ejecutaba) y su assert no podía fallar. `git_cmd` mantiene
+    /// `-c diff.external=` como defensa en profundidad; si checkpoint/restore llegan a
+    /// usar `git diff`, añadir `--no-ext-diff --no-textconv` y un canario que lo ejerza.
+    #[test]
+    #[cfg(unix)]
+    fn checkpoint_and_restore_ignore_repo_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TestGitDir::new("fix102_canary");
+        std::fs::write(repo.0.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let write_canary_script = |name: &str, canary: &std::path::Path| {
+            let script = repo.0.join(".git").join(name);
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\ntouch '{}'\n", canary.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            script
+        };
+        let fs_canary = repo.0.join(".git/canary_fs");
+        let fs_script = write_canary_script("canary_fs.sh", &fs_canary);
+        repo.git(&["config", "core.fsmonitor", fs_script.to_str().unwrap()]);
+
+        std::fs::write(repo.0.join("a.txt"), "a-before-checkpoint\n").unwrap();
+        let (_head, tree_sha) =
+            capture_git_tree_checkpoint(&repo.0).expect("checkpoint must succeed");
+        std::fs::write(repo.0.join("a.txt"), "a-after-checkpoint\n").unwrap();
+        restore_git_tree_checkpoint(&repo.0, &tree_sha).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("a.txt")).unwrap(),
+            "a-before-checkpoint\n"
+        );
+        assert!(
+            !fs_canary.exists(),
+            "core.fsmonitor script must not run during checkpoint/restore"
+        );
+    }
+
+    /// FIX-102: los drivers `filter.<x>.*` del propio repositorio (en `.git/config`,
+    /// en un fichero incluido con `include.path`, y referenciados desde
+    /// `.gitattributes` o `$GIT_DIR/info/attributes`) no deben ejecutarse durante el
+    /// checkpoint (`clean`, `process` en `git add -A`) ni durante el restore (`smudge`
+    /// en `git checkout-index`); `filter.<x>.required=true` no debe dejar el
+    /// checkpoint en `None`, y el contenido se captura y restaura sin filtrar.
+    #[test]
+    #[cfg(unix)]
+    fn checkpoint_and_restore_neutralize_repo_filters() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TestGitDir::new("fix102_filters");
+        std::fs::write(repo.0.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let git_dir = repo.0.join(".git");
+        let write_script = |name: &str, body: &str| {
+            let script = git_dir.join(name);
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+        let clean_canary = git_dir.join("canary_clean");
+        let smudge_canary = git_dir.join("canary_smudge");
+        let process_canary = git_dir.join("canary_process");
+        let include_canary = git_dir.join("canary_include");
+        let clean = write_script(
+            "clean.sh",
+            &format!("touch '{}'\ncat", clean_canary.display()),
+        );
+        let smudge = write_script(
+            "smudge.sh",
+            &format!("touch '{}'\ncat", smudge_canary.display()),
+        );
+        let process = write_script(
+            "process.sh",
+            &format!("touch '{}'\nexit 1", process_canary.display()),
+        );
+        let included = write_script(
+            "included.sh",
+            &format!("touch '{}'\ncat", include_canary.display()),
+        );
+
+        // Driver normal con `required=true`.
+        repo.git(&["config", "filter.evil.clean", clean.to_str().unwrap()]);
+        repo.git(&["config", "filter.evil.smudge", smudge.to_str().unwrap()]);
+        repo.git(&["config", "filter.evil.required", "true"]);
+        // Driver con puntos en el nombre y protocolo `process`.
+        repo.git(&[
+            "config",
+            "filter.my.dotted.process",
+            process.to_str().unwrap(),
+        ]);
+        // Driver definido solo en un fichero incluido.
+        std::fs::write(
+            git_dir.join("extra.cfg"),
+            format!("[filter \"inc\"]\n\tclean = {}\n", included.display()),
+        )
+        .unwrap();
+        repo.git(&["config", "include.path", "extra.cfg"]);
+        std::fs::write(
+            repo.0.join(".gitattributes"),
+            "*.txt filter=evil\n*.dat filter=my.dotted\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(git_dir.join("info")).unwrap();
+        std::fs::write(git_dir.join("info/attributes"), "*.inc filter=inc\n").unwrap();
+
+        std::fs::write(repo.0.join("a.txt"), "a-before-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("b.dat"), "b-before-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("c.inc"), "c-before-checkpoint\n").unwrap();
+        let captured = capture_git_tree_checkpoint(&repo.0);
+        assert!(
+            !clean_canary.exists(),
+            "filter.evil.clean must not run during checkpoint"
+        );
+        assert!(
+            !process_canary.exists(),
+            "filter.my.dotted.process must not run during checkpoint"
+        );
+        assert!(
+            !include_canary.exists(),
+            "filter.inc.clean (from include.path) must not run during checkpoint"
+        );
+        let (_head, tree_sha) =
+            captured.expect("checkpoint must succeed even with filter.evil.required=true");
+
+        std::fs::write(repo.0.join("a.txt"), "a-after-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("b.dat"), "b-after-checkpoint\n").unwrap();
+        std::fs::write(repo.0.join("c.inc"), "c-after-checkpoint\n").unwrap();
+        restore_git_tree_checkpoint(&repo.0, &tree_sha).expect("restore must succeed");
+        assert!(
+            !smudge_canary.exists(),
+            "filter.evil.smudge must not run during restore"
+        );
+        assert!(
+            !process_canary.exists(),
+            "filter.my.dotted.process must not run during restore"
+        );
+        for (file, expected) in [
+            ("a.txt", "a-before-checkpoint\n"),
+            ("b.dat", "b-before-checkpoint\n"),
+            ("c.inc", "c-before-checkpoint\n"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(repo.0.join(file)).unwrap(),
+                expected,
+                "{file} must be restored byte-for-byte"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_fake_git(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_dir = dir.join("bin");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let script = fake_dir.join("git");
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        fake_dir
+    }
+
+    #[cfg(unix)]
+    fn fake_git_path(fake_dir: &std::path::Path) -> String {
+        let parent = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{parent}", fake_dir.display())
+    }
+
+    /// FIX-102: `git_cmd` limpia el entorno, fija la configuración segura y
+    /// pasa los `-c` de endurecimiento, sin heredar variables del proceso.
+    #[test]
+    #[cfg(unix)]
+    fn git_cmd_clears_env_and_sets_safe_config() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("onyx_git_cmd_env_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args_dump = dir.join("args.txt");
+        let env_dump = dir.join("env.txt");
+        let fake_dir = write_fake_git(
+            &dir,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\n",
+                args_dump.display(),
+                env_dump.display()
+            ),
+        );
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        cmd.arg("status");
+        let out = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).expect("fake git must execute");
+        assert!(out.status.success(), "fake git must succeed");
+
+        let args = std::fs::read_to_string(&args_dump).unwrap();
+        for expected in [
+            "-c",
+            "core.fsmonitor=false",
+            "core.untrackedCache=false",
+            "diff.external=",
+            "color.ui=false",
+            "status",
+        ] {
+            assert!(
+                args.lines().any(|l| l.trim() == expected),
+                "git argv must contain {expected}: {args:?}"
+            );
+        }
+        let env_text = std::fs::read_to_string(&env_dump).unwrap();
+        let env_map: std::collections::HashMap<&str, &str> =
+            env_text.lines().filter_map(|l| l.split_once('=')).collect();
+        assert_eq!(env_map.get("GIT_CONFIG_NOSYSTEM"), Some(&"1"));
+        assert_eq!(env_map.get("GIT_CONFIG_GLOBAL"), Some(&"/dev/null"));
+        assert_eq!(env_map.get("GIT_OPTIONAL_LOCKS"), Some(&"0"));
+        assert_eq!(env_map.get("GIT_TERMINAL_PROMPT"), Some(&"0"));
+        assert_eq!(env_map.get("LANG"), Some(&"C"));
+        assert_eq!(env_map.get("LC_ALL"), Some(&"C"));
+        assert_eq!(env_map.get("GIT_PAGER"), Some(&"cat"));
+        assert_eq!(env_map.get("GIT_NO_LAZY_FETCH"), Some(&"1"));
+        assert_eq!(
+            env_map.get("PATH").copied(),
+            Some(fake_git_path(&fake_dir).as_str()),
+            "PATH must be the one set on the command"
+        );
+        // HOME se copia solo si el proceso padre lo tiene (puede faltar en CI o
+        // en servicios); nunca se inventa.
+        let parent_home = std::env::var("HOME").ok();
+        assert_eq!(
+            env_map.get("HOME").copied(),
+            parent_home.as_deref(),
+            "HOME must be copied from the parent if and only if it is set there"
+        );
+        // Lista permitida: lo que fija `git_cmd` más lo que el propio `/bin/sh` del
+        // git falso añade al arrancar. Cualquier otra variable (CARGO*, RUST_*,
+        // GIT_DIR, GIT_INDEX_FILE, ...) sería una fuga del entorno del padre.
+        let allowed = [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_PAGER",
+            "GIT_NO_LAZY_FETCH",
+            "PWD",
+            "OLDPWD",
+            "SHLVL",
+            "_",
+        ];
+        let leaked: Vec<&&str> = env_map.keys().filter(|k| !allowed.contains(*k)).collect();
+        assert!(
+            leaked.is_empty(),
+            "parent env must not leak into git: {leaked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102: un `git` que se cuelga debe fallar en el plazo, no colgar
+    /// el checkpoint.
+    #[test]
+    #[cfg(unix)]
+    fn git_cmd_kills_on_timeout() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_git_cmd_timeout_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dir = write_fake_git(&dir, "#!/bin/sh\nsleep 30\n");
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        cmd.arg("status");
+        let start = Instant::now();
+        let res = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT);
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "hanging git must fail, got {res:?}");
+        assert_eq!(
+            res.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "hanging git must fail with a timeout"
+        );
+        assert!(
+            elapsed < Duration::from_secs(7),
+            "a 5 s call must fail in < 7 s, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102: un nieto en segundo plano que hereda las tuberías no debe hacer
+    /// esperar al llamador cuando git ya ha terminado (antes: `join` sin plazo).
+    #[test]
+    #[cfg(unix)]
+    fn run_git_kills_background_grandchild_holding_pipes() {
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_git_bg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dir = write_fake_git(&dir, "#!/bin/sh\nsleep 30 &\necho done\n");
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        let start = Instant::now();
+        let out = run_git(&mut cmd, CHECKPOINT_GIT_TIMEOUT_SHORT).expect("fake git must succeed");
+        let elapsed = start.elapsed();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "a background grandchild must not delay run_git, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102: un descendiente que escapa del grupo (`setsid`) y retiene las
+    /// tuberías no puede alargar `run_git` más allá del plazo.
+    #[test]
+    #[cfg(unix)]
+    fn run_git_bounds_pipes_held_by_escaped_descendant() {
+        let has_setsid = std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("setsid").is_file()));
+        if !has_setsid {
+            eprintln!("skipping: no `setsid` on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_git_setsid_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dir = write_fake_git(&dir, "#!/bin/sh\nsetsid sleep 30 &\nexit 0\n");
+        let mut cmd = git_cmd(&dir);
+        cmd.env("PATH", fake_git_path(&fake_dir));
+        let start = Instant::now();
+        let res = run_git(&mut cmd, Duration::from_secs(1));
+        let elapsed = start.elapsed();
+        assert_eq!(
+            res.map(|o| o.status).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "pipes held past the deadline must surface as a timeout"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "an escaped descendant must not extend run_git past its deadline, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FIX-102 (spec «Hanging git»): si `git add -A` se cuelga, el checkpoint falla
+    /// dentro del plazo, no devuelve `tree_sha` y no deja el `.lock` del índice
+    /// temporal.
+    #[test]
+    #[cfg(unix)]
+    fn capture_returns_none_and_cleans_lock_when_git_add_hangs() {
+        let repo = TestGitDir::new("fix102_hang");
+        std::fs::write(repo.0.join("a.txt"), "a\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let parent_path = std::env::var_os("PATH").unwrap_or_default();
+        let real_git = std::env::split_paths(&parent_path)
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file())
+            .expect("a real git must be on PATH");
+        let lock_record = repo.0.join(".git/lock_path");
+        let fake_dir = write_fake_git(
+            &repo.0.join(".git"),
+            &format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do\n\
+                 \x20 if [ \"$a\" = add ]; then\n\
+                 \x20   printf '%s' \"$GIT_INDEX_FILE.lock\" > '{}'\n\
+                 \x20   : > \"$GIT_INDEX_FILE.lock\"\n\
+                 \x20   exec sleep 30\n\
+                 \x20 fi\n\
+                 done\n\
+                 exec '{}' \"$@\"\n",
+                lock_record.display(),
+                real_git.display()
+            ),
+        );
+        TEST_GIT_PATH.with(|p| *p.borrow_mut() = Some(fake_git_path(&fake_dir).into()));
+        let timeouts = CheckpointGitTimeouts {
+            long: Duration::from_secs(1),
+            short: CHECKPOINT_GIT_TIMEOUT_SHORT,
+        };
+        let start = Instant::now();
+        let res = capture_git_tree_checkpoint_with(&repo.0, &[], timeouts);
+        let elapsed = start.elapsed();
+        TEST_GIT_PATH.with(|p| *p.borrow_mut() = None);
+
+        assert_eq!(res, None, "a hanging git add must record no tree_sha");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "a 1 s git add limit must fail in < 4 s, took {elapsed:?}"
+        );
+        let lock = std::fs::read_to_string(&lock_record).expect("fake git add must have run");
+        assert!(
+            !Path::new(&lock).exists(),
+            "the temp index lock {lock} must be removed after the timeout"
         );
     }
 }

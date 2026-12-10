@@ -11,12 +11,13 @@ use onyx_soul_agents::{
     AgentConfig, AgentGraph, Graph, GraphView, HeadlessDriver, Transcript, Value,
 };
 use onyx_workspace::{
-    ExternalDriverConfig, McpRegistry, McpServerStatus, NetworkPolicy, ProcessJob, ProcessLimits,
-    PromptTransport, RecordedEffect, SandboxConfig, SandboxDriverKind, SandboxMode,
-    SubagentNetworkPolicy, WorkspacePolicy, WorktreeManager, all_recorded_effects,
-    apply_sanitized_env, audit_sprout_workspace, builtin_external_driver_presets,
-    check_git_version, clean_process_path, configure_process_isolation,
-    detect_sandbox_capabilities, effects_after_tick, graph_workspace_mode, graph_workspace_plan,
+    ExternalDriverConfig, McpRegistry, McpServerStatus, NetworkPolicy, ProcessJob,
+    ProcessLimitMechanism, ProcessLimits, PromptTransport, RecordedEffect, SandboxConfig,
+    SandboxDriverKind, SandboxMode, SubagentNetworkPolicy, WorkspacePolicy, WorktreeManager,
+    all_recorded_effects, apply_sanitized_env, audit_sprout_workspace,
+    builtin_external_driver_presets, check_git_version, clean_process_path,
+    configure_process_isolation, detect_process_limit_mechanism, detect_sandbox_capabilities,
+    effective_process_limit_value, effects_after_tick, graph_workspace_mode, graph_workspace_plan,
     is_effect_undone, load_mcp_config, resolve_process_binary,
     restore_git_tree_checkpoint_for_targets,
 };
@@ -501,12 +502,72 @@ impl DoctorReport {
     }
 }
 
+/// Comprueba si el ejecutable `git` puede lanzarse buscando exclusivamente en
+/// el `PATH` indicado (o en el `PATH` actual del proceso si es `None`).
+fn can_spawn_git_with_path(path_override: Option<&std::ffi::OsStr>) -> bool {
+    let owned_env_path;
+    let path_var = match path_override {
+        Some(p) => p,
+        None => {
+            owned_env_path = std::env::var_os("PATH");
+            match owned_env_path.as_deref() {
+                Some(p) => p,
+                None => return false,
+            }
+        }
+    };
+
+    #[cfg(windows)]
+    let names: &[&str] = &["git.exe", "git.cmd", "git.bat", "git"];
+    #[cfg(not(windows))]
+    let names: &[&str] = &["git"];
+
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            if Command::new(&candidate)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn run_doctor(
     workspace: &Path,
     snapshot_dir: Option<&PathBuf>,
     transcript: Option<&PathBuf>,
 ) -> DoctorReport {
+    run_doctor_with_git_path(workspace, snapshot_dir, transcript, None)
+}
+
+fn run_doctor_with_git_path(
+    workspace: &Path,
+    snapshot_dir: Option<&PathBuf>,
+    transcript: Option<&PathBuf>,
+    git_path_override: Option<&std::ffi::OsStr>,
+) -> DoctorReport {
     let mut report = DoctorReport::default();
+
+    if !can_spawn_git_with_path(git_path_override) {
+        report
+            .warnings
+            .push("Workspace panel needs git".to_string());
+    }
 
     let git_version_ok = match check_git_version() {
         Ok(ver) => {
@@ -590,9 +651,12 @@ pub fn run_doctor(
         .map(|p| p.sandbox.clone())
         .unwrap_or_default();
     let cli_label = sandbox_caps.container_cli.unwrap_or("none");
+    let process_limit_mech =
+        detect_process_limit_mechanism(&active_sandbox, sandbox_caps.native_driver);
+    let effective_limit_value = effective_process_limit_value(&active_sandbox, process_limit_mech);
     let effective_badge = active_sandbox
         .mode
-        .effective_badge(sandbox_caps.native_driver);
+        .effective_badge_with_process_limit(sandbox_caps.native_driver, process_limit_mech);
     report.checks.push(format!(
         "sandbox driver: {} (mode={}, badge={}, net={}, container_cli={cli_label})",
         sandbox_caps.native_driver.as_str(),
@@ -625,6 +689,13 @@ pub fn run_doctor(
                 .to_string(),
         );
     }
+    report_process_limit_mechanism(
+        &mut report,
+        &active_sandbox,
+        sandbox_caps.native_driver,
+        process_limit_mech,
+        effective_limit_value,
+    );
 
     // Auditoría de Workspace Trust (`~/.onyx/trusted_workspaces.toml`, hashes `blake3`).
     let trust = onyx_workspace::evaluate_workspace_trust(workspace, None);
@@ -855,6 +926,63 @@ pub fn run_doctor(
     }
 
     report
+}
+
+/// Registra en `report` el mecanismo activo de `max_pids`, su valor efectivo y su alcance
+/// (`per job` vs `per user`) (`FIX-100`).
+fn report_process_limit_mechanism(
+    report: &mut DoctorReport,
+    sandbox: &SandboxConfig,
+    driver: SandboxDriverKind,
+    mechanism: ProcessLimitMechanism,
+    effective_value: Option<u64>,
+) {
+    if sandbox.mode != SandboxMode::StrictContainer && driver == SandboxDriverKind::Win32Job {
+        if let Some(val) = sandbox.max_pids {
+            report.checks.push(format!(
+                "process limit (max_pids): mechanism=win32-job, value={val}, scope=per job"
+            ));
+        } else {
+            report.warnings.push(
+                "process limit (max_pids): mechanism=none, value=unset, scope=none (not enforced)"
+                    .to_string(),
+            );
+        }
+        return;
+    }
+
+    let val_label = effective_value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "unbounded".to_string());
+
+    match mechanism {
+        ProcessLimitMechanism::Cgroup => {
+            if sandbox.mode == SandboxMode::StrictContainer {
+                report.checks.push(format!(
+                    "process limit (max_pids): mechanism=cgroup (container --pids-limit), value={val_label}, scope=per job"
+                ));
+            } else {
+                report.checks.push(format!(
+                    "process limit (max_pids): mechanism=cgroup, value={val_label}, scope=per job"
+                ));
+            }
+        }
+        ProcessLimitMechanism::Userns => {
+            report.checks.push(format!(
+                "process limit (max_pids): mechanism=userns, value={val_label}, scope=per job"
+            ));
+        }
+        ProcessLimitMechanism::UidMargin => {
+            report.warnings.push(format!(
+                "process limit (max_pids): mechanism=uid+margin, value={val_label}, scope=per user (not per job)"
+            ));
+        }
+        ProcessLimitMechanism::None => {
+            report.warnings.push(format!(
+                "process limit (max_pids): mechanism=none, value={val_label}, scope=none (not enforced; install `prlimit` or enable delegated cgroup v2)"
+            ));
+        }
+    }
 }
 
 /// Resultado de la probe `--version` de un binario de harness externo (`SDD-10` Fase 4).
@@ -1725,5 +1853,157 @@ enabled = false
         assert!(report.errors.is_empty(), "{report:?}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// `FIX-100`: `openonyx doctor` reporta el mecanismo activo de `max_pids` (`cgroup`,
+    /// `userns`, `uid+margin`, `none`), el valor efectivo y el alcance (`per job` / `per user`).
+    #[test]
+    fn doctor_reports_process_limit_mechanism() {
+        let ws_cfg = SandboxConfig {
+            max_pids: Some(1024),
+            ..SandboxConfig::default()
+        };
+
+        // 1) Linux + bwrap + cgroup no escribible -> check con `userns`, valor y "per job".
+        let mut r_userns = DoctorReport::default();
+        report_process_limit_mechanism(
+            &mut r_userns,
+            &ws_cfg,
+            SandboxDriverKind::Bwrap,
+            ProcessLimitMechanism::Userns,
+            Some(1024),
+        );
+        assert!(
+            r_userns
+                .checks
+                .iter()
+                .any(|c| c.contains("userns") && c.contains("1024") && c.contains("per job")),
+            "expected userns check line: {r_userns:?}"
+        );
+        assert!(r_userns.warnings.is_empty(), "{r_userns:?}");
+
+        // 2) Linux + bwrap + cgroup escribible -> check con `cgroup`, valor y "per job".
+        let mut r_cg = DoctorReport::default();
+        report_process_limit_mechanism(
+            &mut r_cg,
+            &ws_cfg,
+            SandboxDriverKind::Bwrap,
+            ProcessLimitMechanism::Cgroup,
+            Some(2048),
+        );
+        assert!(
+            r_cg.checks
+                .iter()
+                .any(|c| c.contains("cgroup") && c.contains("2048") && c.contains("per job")),
+            "expected cgroup check line: {r_cg:?}"
+        );
+        assert!(r_cg.warnings.is_empty(), "{r_cg:?}");
+
+        // 3) Modo `off` -> warning con `uid+margin`, valor efectivo y "per user" / "not per job".
+        let off_cfg = SandboxConfig {
+            mode: SandboxMode::Off,
+            ..SandboxConfig::default()
+        };
+        let mut r_off = DoctorReport::default();
+        report_process_limit_mechanism(
+            &mut r_off,
+            &off_cfg,
+            SandboxDriverKind::Bwrap,
+            ProcessLimitMechanism::UidMargin,
+            Some(2800),
+        );
+        assert!(
+            r_off.warnings.iter().any(|w| {
+                w.contains("uid+margin")
+                    && w.contains("2800")
+                    && w.contains("per user")
+                    && w.contains("not per job")
+            }),
+            "expected uid+margin warning: {r_off:?}"
+        );
+        assert!(r_off.checks.is_empty(), "{r_off:?}");
+
+        // 4) `prlimit` ausente con bwrap -> warning con `none`.
+        let mut r_none = DoctorReport::default();
+        report_process_limit_mechanism(
+            &mut r_none,
+            &ws_cfg,
+            SandboxDriverKind::Bwrap,
+            ProcessLimitMechanism::None,
+            None,
+        );
+        assert!(
+            r_none.warnings.iter().any(|w| w.contains("mechanism=none")),
+            "expected none warning: {r_none:?}"
+        );
+        assert!(r_none.checks.is_empty(), "{r_none:?}");
+
+        // 5) Integración real con `run_doctor` sobre el host actual.
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_doctor_fix100_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let report = run_doctor(&dir, None, None);
+        let has_limit_line = report
+            .checks
+            .iter()
+            .chain(report.warnings.iter())
+            .any(|l| l.contains("process limit (max_pids):"));
+        assert!(
+            has_limit_line,
+            "run_doctor must report process limit mechanism: {report:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_warns_workspace_panel_needs_git_without_git() {
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_doctor_no_git_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let report = run_doctor_with_git_path(&dir, None, None, Some(std::ffi::OsStr::new("")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Workspace panel needs git")),
+            "expected 'Workspace panel needs git' warning with empty PATH: {report:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_has_no_panel_warning_with_git() {
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_doctor_with_git_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let report = run_doctor(&dir, None, None);
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .chain(report.checks.iter())
+                .chain(report.errors.iter())
+                .any(|line| line.contains("Workspace panel needs git")),
+            "did not expect 'Workspace panel needs git' when git is available: {report:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@
 </head>
 <body>
   <div class="app-shell">
-    <header class="topbar">
+    <header id="topbar" class="topbar">
       <div class="topbar-brand">
         <button
           id="brand-orbit-btn"
@@ -27,8 +27,8 @@
             class="brand-logo"
             src="/logo.jpg"
             alt="openOnyx emblem"
-            width="36"
-            height="36"
+            width="42"
+            height="42"
             fetchpriority="high"
             decoding="async"
           >
@@ -38,43 +38,105 @@
             <h1 class="brand-title">openOnyx</h1>
             <span id="conn-pill" class="pill pill-muted" title="SSE connection status">Connecting</span>
           </div>
-          <button
-            id="llm-config-btn"
-            type="button"
-            class="brand-subtitle llm-config-btn"
-            title="Configure the LLM target (profile / provider / model / effort)"
-            aria-haspopup="dialog"
-          >Initializing session…</button>
         </div>
       </div>
 
-      <div class="topbar-badges toolbar" aria-label="Session status controls">
-        <button id="mode-btn" type="button" class="pill pill-mode" title="Toggle PLAN / BUILD mode">BUILD</button>
-        <span id="sandbox-pill" class="pill pill-sandbox" title="Active OS sandbox profile">SANDBOX:workspace</span>
-        <button id="trust-pill" type="button" class="pill pill-danger hidden" title="Workspace Trust restricted">UNTRUSTED</button>
-        <button id="agents-btn" type="button" class="pill pill-interactive" title="Select active agent">Agent #1</button>
+      <div class="topbar-chips" aria-label="Session alerts">
         <button
-          id="tick-pill"
+          id="trust-pill"
           type="button"
-          class="pill pill-mono"
-          title="Deterministic graph tick — click to open the Time Debugger bar"
-          aria-expanded="false"
+          class="pill pill-danger hidden"
+          title="Workspace Trust restricted"
+        ><span class="g" aria-hidden="true">⚠</span> Untrusted</button>
+        <button
+          id="freeze-chip"
+          type="button"
+          class="pill pill-frozen hidden"
           aria-controls="time-debug-bar"
-        >tick 0</button>
-        <span id="vault-pill" class="pill pill-mono hidden" title="Active Session Vault">vault</span>
-        <div class="ctx-meter" title="Context window usage">
-          <div class="ctx-bar-track" aria-hidden="true">
-            <div id="ctx-bar-fill" class="ctx-bar-fill"></div>
-          </div>
-          <span id="ctx-label" class="ctx-label">ctx 0%</span>
-        </div>
-        <a id="open-graph-btn" href="/graph" class="icon-btn" aria-label="Open Glass-Box Graph" title="Glass-Box Graph — read-only deterministic graph (new tab on desktop, same window on mobile)">Graph ↗</a>
-        <button id="theme-btn" type="button" class="icon-btn" aria-label="Cycle color theme" title="Theme: Auto / Dark / Light">◐</button>
-        <button id="logout-btn" type="button" class="icon-btn" aria-label="Sign out" title="Sign out">⎋</button>
+          aria-expanded="false"
+          title="Time debugger active — click to toggle bar"
+        >⏸ t0/0</button>
+        <button
+          id="ctx-chip"
+          type="button"
+          class="pill pill-warn hidden"
+          popovertarget="session-menu"
+          title="Context window usage — open Session menu"
+        >◔ ctx 0%</button>
+        <button
+          id="stop-btn"
+          type="button"
+          class="pill pill-danger hidden"
+          title="Interrupt active subagent or current turn (/cancel)"
+        >■ Stop</button>
+      </div>
+
+      <div class="topbar-actions">
+        <button
+          id="panels-btn"
+          type="button"
+          class="icon-btn"
+          aria-controls="side-column"
+          aria-expanded="false"
+          aria-label="Panels"
+        ><span class="btn-long">Panels</span><span class="btn-short" aria-hidden="true">▤</span><span id="panels-alerts" class="panels-alerts hidden"></span></button>
+        <button
+          id="session-btn"
+          type="button"
+          class="icon-btn"
+          popovertarget="session-menu"
+          aria-label="Session"
+        ><span class="btn-long">Session</span><span class="btn-short" aria-hidden="true">⋯</span></button>
       </div>
     </header>
 
-    <!-- SDD-07 Fase 4A: Time Debugger bar (TimeFreeze) — amber, visible on demand or auto when frozen/cursor<present -->
+    <div id="session-menu" popover="auto" class="menu-popover" aria-label="Session">
+      <button
+        id="llm-config-btn"
+        type="button"
+        class="menu-item"
+        aria-haspopup="dialog"
+        title="Configure the LLM target (profile / provider / model / effort)"
+      ><span class="menu-label">LLM</span><span id="llm-config-value" class="menu-value">Initializing…</span></button>
+      <button
+        id="agents-btn"
+        type="button"
+        class="menu-item"
+        aria-haspopup="dialog"
+        title="Select active agent"
+      ><span id="agents-label">Agent #1</span><span id="agents-meta" class="menu-value"></span></button>
+      <button
+        id="tick-pill"
+        type="button"
+        class="menu-item"
+        aria-controls="time-debug-bar"
+        aria-expanded="false"
+        title="Deterministic graph tick — click to toggle Time Debugger bar"
+      ><span>Time debugger</span><span id="tick-value" class="menu-value">tick 0</span></button>
+      <p class="menu-info"><span class="menu-label">Sandbox</span><span id="sandbox-pill" class="menu-value">workspace</span></p>
+      <p id="vault-row" class="menu-info hidden"><span class="menu-label">Vault</span><span id="vault-pill" class="menu-value">vault</span></p>
+      <div class="menu-info ctx-meter in-menu" title="Context window usage">
+        <span class="menu-label">Context</span>
+        <span class="ctx-inline">
+          <span class="ctx-bar-track" aria-hidden="true">
+            <span id="ctx-bar-fill" class="ctx-bar-fill"></span>
+          </span>
+          <span id="ctx-label" class="ctx-label">ctx 0%</span>
+        </span>
+      </div>
+      <a
+        id="open-graph-btn"
+        href="/graph"
+        class="menu-item"
+        aria-label="Open Glass-Box Graph"
+        title="Glass-Box Graph — read-only deterministic graph (new tab on desktop, same window on mobile)"
+      ><span>Glass-Box Graph</span><span aria-hidden="true">↗</span></a>
+      <button id="theme-btn" type="button" class="menu-item" aria-label="Cycle color theme">Theme: Auto</button>
+      <hr class="menu-sep">
+      <button id="logout-btn" type="button" class="menu-item">Sign out</button>
+    </div>
+
+    <!-- SDD-07 Fase 4A: Time Debugger bar (TimeFreeze) — single compact row, extras open as anchored popovers -->
     <section id="time-debug-bar" class="time-debug-bar hidden" aria-label="Time debugger (TimeFreeze)">
       <div class="tdb-main">
         <span id="tdb-status" class="tdb-status" title="TimeFreeze state (cursor vs present tick)">LIVE · tick 0</span>
@@ -96,31 +158,33 @@
           <button id="tdb-step-llm" type="button" class="tdb-btn" title="Advance one LLM turn while frozen (/step-llm)">Step 1 LLM</button>
           <button id="tdb-resume" type="button" class="tdb-btn tdb-resume" title="Return to present and resume (/go)">Resume</button>
         </div>
+        <div class="tdb-extras">
+          <details id="tdb-bench" class="tdb-more hidden" data-panel="tdb-bench">
+            <summary title="Bench command">Bench<span class="sr-only"> command</span></summary>
+            <div class="tdb-more-popover tdb-bench-body">
+              <code id="tdb-bench-hint" class="tdb-bench-hint" title="Deterministic bench from this cursor (SDD-05 synergy)"></code>
+              <button id="tdb-bench-copy" type="button" class="tdb-btn" title="Copy bench command">Copy</button>
+            </div>
+          </details>
+          <details id="tdb-nongoal-panel" class="tdb-more" data-panel="tdb-nongoal">
+            <summary title="What is not rewound">ⓘ<span class="sr-only"> What is not rewound</span></summary>
+            <div class="tdb-more-popover">
+              <p class="tdb-nongoal">
+                Sprout services and MCP sessions are NOT rewound — only the deterministic agent graph is scrubbed.
+              </p>
+            </div>
+          </details>
+        </div>
       </div>
-      <p id="tdb-revert-warn" class="tdb-revert-warn hidden" aria-live="polite"></p>
-      <p id="tdb-error" class="tdb-error hidden" aria-live="assertive"></p>
-      <div id="tdb-bench" class="tdb-bench hidden">
-        <code id="tdb-bench-hint" class="tdb-bench-hint" title="Deterministic bench from this cursor (SDD-05 synergy)"></code>
-        <button id="tdb-bench-copy" type="button" class="tdb-btn" title="Copy bench command">Copy</button>
-      </div>
-      <p
-        class="tdb-nongoal"
-        title="Non-goal: Sprout services and MCP sessions are NOT rewound. Only the deterministic agent graph is scrubbed."
-      >
-        <span aria-hidden="true">ⓘ</span> non-goal: Sprout/MCP no se rebobinan — solo el grafo determinista se scrubbea
-      </p>
+      <p id="tdb-revert-warn" class="tdb-revert-warn hidden"></p>
+      <p id="tdb-error" class="tdb-error hidden"></p>
     </section>
 
-    <nav class="mobile-tabs" aria-label="Workspace views">
-      <button type="button" class="mobile-tab is-active" data-tab="chat">Chat</button>
-      <button type="button" class="mobile-tab" data-tab="plan">Plan</button>
-      <button type="button" class="mobile-tab" data-tab="services">Services</button>
-    </nav>
-
-    <main id="workspace-shell" class="workspace-shell" data-active-tab="chat">
-      <!-- FIX-51: región aria-live central y única para anuncios puntuales
-           (aprobaciones, reconexión, errores del composer). -->
+    <main id="workspace-shell" class="workspace-shell" data-sidebar="closed">
+      <!-- Single polite and single assertive announcement regions (add-announce-queue) -->
       <div id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="sr-alert" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
+
       <section class="chat-column" aria-label="Conversation and trace">
         <div id="agent-banner" class="agent-banner">
           <div class="agent-banner-main">
@@ -130,8 +194,8 @@
                 class="agent-emblem"
                 src="/logo.jpg"
                 alt=""
-                width="22"
-                height="22"
+                width="26"
+                height="26"
                 decoding="async"
               >
             </span>
@@ -145,16 +209,26 @@
             >Type a goal or slash command below.</button>
           </div>
           <div class="agent-banner-actions">
-            <button id="stop-btn" type="button" class="chip-btn chip-btn-stop hidden" title="Interrupt active subagent or current turn (/cancel)">Stop</button>
-            <button id="trace-mode-btn" type="button" class="chip-btn" title="Toggle compact or full trace details (click any trace tag to inspect)">Trace: Compact</button>
-            <button id="quick-undo-btn" type="button" class="chip-btn" title="Revert latest Git checkpoint (/undo)">/undo</button>
-            <button id="quick-compact-btn" type="button" class="chip-btn" title="Compact older turns (/compact)">/compact</button>
-            <button id="quick-fork-btn" type="button" class="chip-btn" title="Branch snapshots (/fork)">/fork</button>
+            <button
+              id="chat-actions-btn"
+              type="button"
+              class="chip-btn more"
+              popovertarget="chat-actions"
+              aria-label="Chat actions"
+              title="Chat actions"
+            >⋯</button>
           </div>
         </div>
 
-        <!-- FIX-52: fuera de la live region: el transcript se renderiza
-             incrementalmente y los anuncios puntuales van a #sr-status. -->
+        <div id="chat-actions" popover="auto" class="menu-popover menu-popover-compact" aria-label="Chat actions">
+          <button id="trace-mode-btn" type="button" class="menu-item" title="Toggle compact or full trace details (click any trace tag to inspect)">Trace: Compact</button>
+          <hr class="menu-sep">
+          <button id="quick-undo-btn" type="button" class="menu-item" title="Revert latest Git checkpoint (/undo)">/undo</button>
+          <button id="quick-compact-btn" type="button" class="menu-item" title="Compact older turns (/compact)">/compact</button>
+          <button id="quick-fork-btn" type="button" class="menu-item" title="Branch snapshots (/fork)">/fork</button>
+        </div>
+
+        <!-- FIX-52: outside the live region; transcript renders incrementally -->
         <div id="messages" class="messages"></div>
 
         <section id="approval-dock" class="approval-dock hidden" aria-label="Pending approval">
@@ -177,22 +251,25 @@
         </section>
 
         <footer class="composer-wrap">
+          <div id="llm-unconfigured-banner" class="llm-setup-banner hidden">
+            <span>No LLM configured — choose a provider, model, and session credentials (RAM only, zero telemetry).</span>
+            <button id="llm-setup-open-btn" type="button" class="btn btn-primary">Configure LLM</button>
+          </div>
           <div id="queue-bar" class="queue-bar hidden">
             <span id="queue-label" class="queue-label">queued: 0</span>
             <button id="queue-clear-btn" type="button" class="chip-btn">Clear queue</button>
           </div>
 
-          <!-- FIX-53: canal de error del composer (envío, stop, undo, trust,
-               queue…); visible solo con error. -->
-          <p id="composer-status" class="form-error hidden" role="status" aria-live="polite"></p>
+          <p id="composer-status" class="form-error hidden"></p>
 
           <div id="autocomplete" class="autocomplete hidden" role="listbox" aria-label="Autocomplete suggestions"></div>
 
           <form id="composer-form" class="composer-form" autocomplete="off">
-            <label class="sr-only" for="driver-select">Subagent driver</label>
+            <button id="mode-btn" type="button" class="pill pill-mode" title="Toggle PLAN / BUILD mode"><span class="g" aria-hidden="true">▶</span> Mode: BUILD</button>
+            <label id="driver-select-label" class="sr-only hidden" for="driver-select">Subagent driver</label>
             <select
               id="driver-select"
-              class="driver-select"
+              class="driver-select hidden"
               title="Driver for background tasks (native or configured external harness CLI)"
             >
               <option value="native">native</option>
@@ -209,56 +286,70 @@
         </footer>
       </section>
 
-      <aside class="side-column" aria-label="Live Plan and Sprout Services">
-        <section class="side-card side-plan" data-panel="plan">
-          <div class="side-card-header">
-            <h2>Live Plan</h2>
-            <span id="plan-badge" class="pill pill-muted">Idle</span>
-          </div>
-          <div id="plan-body" class="side-card-body">
-            <p class="empty-note">No active steps yet. Plans emitted via <code>plan_update</code> appear here in real time.</p>
-          </div>
-        </section>
+      <div id="side-host" class="side-host">
+        <aside id="side-column" class="side-column" aria-labelledby="side-column-title">
+          <h2 id="side-column-title" class="side-column-title">Panels</h2>
 
-        <section class="side-card side-services" data-panel="services">
-          <div class="side-card-header">
-            <h2>Services (Sprout)</h2>
-            <div class="side-card-tools">
+          <details id="panel-plan" class="panel side-plan" data-panel="plan">
+            <summary><span class="panel-title">Live Plan</span><span id="plan-badge" class="panel-status">Idle</span></summary>
+            <div id="plan-body" class="panel-body">
+              <p class="empty-note">No active steps yet. Plans emitted via <code>plan_update</code> appear here in real time.</p>
+            </div>
+          </details>
+
+          <details id="panel-workspace" class="panel side-workspace" data-panel="workspace">
+            <summary><span class="panel-title">On disk</span><span id="workspace-badge" class="panel-status">Clean</span></summary>
+            <div id="workspace-side-body" class="panel-body"></div>
+          </details>
+
+          <details id="panel-services" class="panel side-services" data-panel="services">
+            <summary><span class="panel-title">Services (Sprout)</span><span id="services-status" class="panel-status">none</span></summary>
+            <div class="panel-tools">
               <button id="svc-start-all" type="button" class="chip-btn" title="Start all services">Start all</button>
               <button id="svc-stop-all" type="button" class="chip-btn" title="Stop all services">Stop</button>
             </div>
-          </div>
-          <div id="services-body" class="side-card-body">
-            <p class="empty-note">No <code>sprout.toml</code> services loaded.</p>
-          </div>
-        </section>
+            <div id="services-body" class="panel-body">
+              <p class="empty-note">No <code>sprout.toml</code> services loaded.</p>
+            </div>
+          </details>
 
-        <section id="subagents-card" class="side-card side-subagents hidden" data-panel="subagents">
-          <div class="side-card-header">
-            <h2>Background Subagents</h2>
-            <span id="subagents-badge" class="pill pill-mono">0 active</span>
-          </div>
-          <div id="subagents-body" class="side-card-body"></div>
-        </section>
+          <details id="subagents-card" class="panel side-subagents hidden" data-panel="subagents">
+            <summary><span class="panel-title">Background Subagents</span><span id="subagents-badge" class="panel-status">0 active</span></summary>
+            <div id="subagents-body" class="panel-body"></div>
+          </details>
 
-        <section class="side-card side-telemetry">
-          <div class="side-card-header">
-            <h2>Telemetry</h2>
-            <span id="cost-badge" class="pill pill-mono">$0.0000</span>
-          </div>
-          <dl class="telemetry-grid">
-            <div><dt>Input</dt><dd id="tel-in">0</dd></div>
-            <div><dt>Cached</dt><dd id="tel-cache">0</dd></div>
-            <div><dt>Output</dt><dd id="tel-out">0</dd></div>
-            <div><dt>Thinking</dt><dd id="tel-think">0</dd></div>
-          </dl>
-        </section>
-      </aside>
+          <details id="panel-telemetry" class="panel side-telemetry" data-panel="telemetry">
+            <summary><span class="panel-title">Telemetry</span><span id="cost-badge" class="panel-status">$0.0000</span></summary>
+            <dl class="telemetry-grid">
+              <div><dt>Input</dt><dd id="tel-in">0</dd></div>
+              <div><dt>Cached</dt><dd id="tel-cache">0</dd></div>
+              <div><dt>Output</dt><dd id="tel-out">0</dd></div>
+              <div><dt>Thinking</dt><dd id="tel-think">0</dd></div>
+            </dl>
+          </details>
+        </aside>
+      </div>
     </main>
   </div>
 
-  <!-- Native modal dialog: API Key authentication (no redundant role/aria-modal per modern-web-guidance) -->
+  <!-- Mobile modal drawer for Panels (< 60rem) -->
+  <dialog id="panels-drawer" class="drawer" closedby="any" aria-labelledby="panels-drawer-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
+    <div class="drawer-sheet">
+      <div class="dialog-head-row">
+        <h2 id="panels-drawer-title">Panels</h2>
+        <button id="panels-drawer-close" type="button" class="icon-btn" aria-label="Close panels" autofocus>✕</button>
+      </div>
+      <p id="drawer-approval-note" class="drawer-note hidden">
+        <button id="drawer-approval-btn" type="button" class="btn btn-approve">Approval required — review</button>
+      </p>
+      <div id="drawer-host" class="drawer-host"></div>
+    </div>
+  </dialog>
+
+  <!-- Native modal dialog: API Key authentication -->
   <dialog id="login-dialog" closedby="none" aria-labelledby="login-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
     <form id="login-form" class="dialog-body">
       <div class="dialog-head">
         <img
@@ -296,6 +387,7 @@
 
   <!-- Native modal dialog: Agent Selector -->
   <dialog id="agent-dialog" closedby="any" aria-labelledby="agent-dialog-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
     <div class="dialog-body">
       <div class="dialog-head-row">
         <h2 id="agent-dialog-title">Active Agents</h2>
@@ -305,15 +397,16 @@
     </div>
   </dialog>
 
-  <!-- Native modal dialog: LLM target selector (SDD-03 Fase 4) — changes are applied with the standard slash commands through the authenticated /api/v1/command endpoint -->
+  <!-- Native modal dialog: Centralized LLM Setup & Profile Manager (`add-llm-setup-manager`) -->
   <dialog id="llm-modal" closedby="any" aria-labelledby="llm-modal-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
     <div class="dialog-body">
       <div class="dialog-head-row">
-        <h2 id="llm-modal-title">LLM target</h2>
+        <h2 id="llm-modal-title">LLM Setup &amp; Profiles</h2>
         <button id="llm-modal-close" type="button" class="icon-btn" aria-label="Close">✕</button>
       </div>
       <p class="dialog-sub">
-        Applied through standard slash commands, sealed on the tick boundary (same tunnel as the TUI).
+        Configure any provider, endpoint, or profile for this session. API keys stay strictly in session RAM — never written to disk, ticks, transcripts, or snapshots.
       </p>
       <div>
         <p class="field-label" id="llm-profiles-label">Registered profiles</p>
@@ -323,8 +416,9 @@
         <div class="llm-field">
           <label class="field-label" for="llm-provider-select">Provider</label>
           <select id="llm-provider-select" class="text-input">
+            <option value="">Select provider…</option>
             <option value="gemini">gemini</option>
-            <option value="openai">openai</option>
+            <option value="openai">openai (or compatible local)</option>
             <option value="anthropic">anthropic</option>
           </select>
         </div>
@@ -343,22 +437,79 @@
             id="llm-model-input"
             class="text-input"
             type="text"
-            placeholder="model name"
+            placeholder="e.g. gpt-4.1-mini, gemini-2.5-pro, claude-sonnet-4-5"
             spellcheck="false"
             autocomplete="off"
           >
         </div>
+        <div class="llm-field llm-field-wide">
+          <label class="field-label" for="llm-api-base-input">Endpoint / API Base (optional)</label>
+          <input
+            id="llm-api-base-input"
+            class="text-input"
+            type="url"
+            placeholder="Official default, or e.g. http://127.0.0.1:11434/v1"
+            spellcheck="false"
+            autocomplete="off"
+          >
+        </div>
+        <div class="llm-field llm-field-wide">
+          <label class="field-label" for="llm-api-key-input">Session API Key (RAM only — never saved)</label>
+          <input
+            id="llm-api-key-input"
+            class="text-input"
+            type="password"
+            placeholder="Leave empty to use env var or local endpoint"
+            spellcheck="false"
+            autocomplete="off"
+          >
+        </div>
+        <label class="llm-checkbox-row llm-field-wide">
+          <input id="llm-allow-custom-host" type="checkbox">
+          <span>Allow sending API key to a custom remote endpoint</span>
+        </label>
       </div>
+      <details id="llm-save-profile-details" class="llm-save-details">
+        <summary>Save as reusable profile in ~/.onyx/config.toml (metadata only, no API key)</summary>
+        <div class="llm-fields">
+          <div class="llm-field">
+            <label class="field-label" for="llm-profile-id-input">Profile ID</label>
+            <input
+              id="llm-profile-id-input"
+              class="text-input"
+              type="text"
+              placeholder="e.g. local-ollama, fast"
+              spellcheck="false"
+              autocomplete="off"
+            >
+          </div>
+          <div class="llm-field">
+            <label class="field-label" for="llm-api-key-env-input">API Key Env Var Name (optional)</label>
+            <input
+              id="llm-api-key-env-input"
+              class="text-input"
+              type="text"
+              placeholder="e.g. OPENAI_API_KEY (name only)"
+              spellcheck="false"
+              autocomplete="off"
+            >
+          </div>
+          <div class="llm-field llm-field-wide">
+            <button id="llm-modal-save-profile" type="button" class="btn btn-ghost">Save profile metadata</button>
+          </div>
+        </div>
+      </details>
       <p id="llm-modal-status" class="form-error" aria-live="polite"></p>
       <div class="dialog-footer">
         <button id="llm-modal-cancel" type="button" class="btn btn-ghost">Cancel</button>
-        <button id="llm-modal-apply" type="button" class="btn btn-primary">Apply</button>
+        <button id="llm-modal-apply" type="button" class="btn btn-primary">Apply to session</button>
       </div>
     </div>
   </dialog>
 
   <!-- Native modal dialog: Workspace Trust -->
   <dialog id="trust-dialog" closedby="any" aria-labelledby="trust-dialog-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
     <div class="dialog-body">
       <div class="dialog-head-row">
         <h2 id="trust-dialog-title">Workspace Trust</h2>
@@ -374,8 +525,9 @@
     </div>
   </dialog>
 
-  <!-- Native modal dialog: Full Agent Goal inspection (zero layout shift in chat banner) -->
+  <!-- Native modal dialog: Full Agent Goal inspection -->
   <dialog id="goal-dialog" closedby="any" aria-labelledby="goal-dialog-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
     <div class="dialog-body">
       <div class="dialog-head-row">
         <h2 id="goal-dialog-title">Agent Goal</h2>
@@ -385,8 +537,9 @@
     </div>
   </dialog>
 
-  <!-- SDD-07 Fase 4A: Edit root memory while paused (TIME FROZEN) — saves via `/graph edit-mem <seq> <texto>` -->
+  <!-- SDD-07 Fase 4A: Edit root memory while paused (TIME FROZEN) -->
   <dialog id="edit-mem-dialog" closedby="any" aria-labelledby="edit-mem-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
     <div class="dialog-body">
       <div class="dialog-head-row">
         <h2 id="edit-mem-title">Edit memory <span id="edit-mem-seq" class="pill pill-mono">#0</span></h2>
@@ -411,6 +564,28 @@
     </div>
   </dialog>
 
+  <!-- Native modal dialog: ADE-style Workspace diff inspector -->
+  <dialog id="ws-diff-dialog" class="ws-diff-dialog" closedby="any" aria-labelledby="ws-diff-dialog-title">
+    <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
+    <div class="ws-diff-dialog-shell">
+      <div class="dialog-head-row ws-diff-dialog-head">
+        <div class="ws-diff-dialog-meta">
+          <span id="ws-diff-dialog-status" class="ws-status ws-status--modified">MODIFIED</span>
+          <h2 id="ws-diff-dialog-title" class="ws-diff-dialog-title">Workspace diff</h2>
+          <span id="ws-diff-dialog-counts" class="ws-counts"></span>
+        </div>
+        <div class="ws-diff-dialog-actions">
+          <button id="ws-diff-dialog-prev" type="button" class="chip-btn" aria-label="Previous changed file" title="Previous changed file">← Prev</button>
+          <button id="ws-diff-dialog-next" type="button" class="chip-btn" aria-label="Next changed file" title="Next changed file">Next →</button>
+          <button id="ws-diff-dialog-close" type="button" class="icon-btn" aria-label="Close diff inspector" autofocus>✕</button>
+        </div>
+      </div>
+      <div id="ws-diff-dialog-sub" class="ws-diff-dialog-sub"></div>
+      <div id="ws-diff-dialog-body" class="ws-diff-dialog-body"></div>
+    </div>
+  </dialog>
+
+  <script src="/workspace-panel.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

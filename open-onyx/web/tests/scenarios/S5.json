@@ -1,0 +1,20 @@
+{
+  "id": "S5",
+  "title": "Long session with 300 transcript entries",
+  "profiles": ["E", "M"],
+  "turns": [
+    {
+      "role": "system",
+      "repeat": 150,
+      "pair": [
+        { "role": "assistant", "tool": "fs_read", "args": { "path": "src/lib.rs", "start_line": 1, "end_line": 10 } },
+        { "role": "tool", "observe": "ok" }
+      ]
+    }
+  ],
+  "expected": {
+    "transcript_entries": 300,
+    "no_horizontal_overflow": true,
+    "csp_violations": 0
+  }
+}

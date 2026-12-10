@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: One stable Inspector and trustworthy scrubber for all views
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §11.1-§11.5; G-U6, G-U10

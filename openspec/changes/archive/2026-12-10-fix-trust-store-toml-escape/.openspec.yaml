@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: A workspace path containing a newline no longer corrupts trusted_workspaces.toml
+affected_areas:
+  - onyx-workspace/trust
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-fixes.md FIX-103 (found by Forja, test/develop-ports 67fd3df)

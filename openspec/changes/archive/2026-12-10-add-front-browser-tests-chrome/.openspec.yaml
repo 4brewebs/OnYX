@@ -1,0 +1,10 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Chrome-headless test harness (levels H and C) for the PWA, required in CI via ONYX_REQUIRE_CHROME
+affected_areas:
+  - open-onyx/tests
+  - ci
+x-owner: lince
+x-ci-owner: esclavo
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §6.7, decision D-12 (Lucas, 2026-12-06 10:29 Europe/Madrid)

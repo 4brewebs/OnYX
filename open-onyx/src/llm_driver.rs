@@ -255,6 +255,23 @@ impl PlatformDriver for DynamicLlmDriver {
                 continue;
             }
 
+            // Si arrancó en modo interactivo `unconfigured`, respondemos sin
+            // abrir ningún socket ni hacer llamadas externas.
+            if !self.profile_handle.is_configured() {
+                let mut reply = Reply::done(
+                    req.agent,
+                    req.request,
+                    "No LLM provider is configured yet. Open Session -> LLM (Web UI) or `/llm` (TUI) to select a profile or enter a provider, model, and session API key.",
+                );
+                if let Some(e) = &epoch_handle {
+                    reply = reply.with_epoch(e.load(Ordering::Acquire));
+                }
+                if self.tx.send(reply).is_ok() {
+                    self.has_ready.store(true, Ordering::Release);
+                }
+                continue;
+            }
+
             // Congela el objetivo activo: un cambio en caliente no muta esta
             // petición (body y URL se construyen síncrono, antes de `thread::spawn`).
             let target = self.profile_handle.active_target();

@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Embed and serve /graph-classic.js as a public static asset loaded by a static script tag in graph.html
+affected_areas:
+  - open-onyx/web
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §U12a; SDD-G rev 4 §8.4 (Módulo graph-classic.js (contrato para Lince)), G-U12, G-U15, G-AC-25, T-G19

@@ -31,7 +31,7 @@ use crate::policy::{
 };
 use crate::sandbox::{
     ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
-    prepare_sandboxed_shell_command,
+    prepare_sandboxed_shell_command_with_cgroup,
 };
 use crate::tools::{read_pipe_capped, scrub_secrets, truncate_utf8};
 
@@ -519,9 +519,13 @@ fn exec_verify_command(
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), VerifyRunError> {
     let sandbox_tmp = ensure_sandbox_tmp_dir(&policy.root).map_err(VerifyRunError::Spawn)?;
-    let mut cmd =
-        prepare_sandboxed_shell_command(&policy.sandbox, &policy.root, &sandbox_tmp, command)
-            .map_err(VerifyRunError::Spawn)?;
+    let (mut cmd, job_cgroup) = prepare_sandboxed_shell_command_with_cgroup(
+        &policy.sandbox,
+        &policy.root,
+        &sandbox_tmp,
+        command,
+    )
+    .map_err(VerifyRunError::Spawn)?;
     cmd.current_dir(clean_process_path(&policy.root))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -530,7 +534,7 @@ fn exec_verify_command(
     let mut child: Child = cmd
         .spawn()
         .map_err(|e| VerifyRunError::Spawn(format!("failed to spawn verify command: {e}")))?;
-    let mut job = ProcessJob::assign(&child, policy.sandbox.limits());
+    let mut job = ProcessJob::assign_with_cgroup(&child, policy.sandbox.limits(), job_cgroup);
     let out_handle = read_pipe_capped(child.stdout.take(), VERIFY_DIAGNOSTIC_CAP_BYTES);
     let err_handle = read_pipe_capped(child.stderr.take(), VERIFY_DIAGNOSTIC_CAP_BYTES);
     let deadline = Instant::now() + timeout;

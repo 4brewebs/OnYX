@@ -1,0 +1,11 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Make shell_exec work with the default max_pids by counting only the job's tasks
+affected_areas:
+  - onyx-workspace/sandbox
+  - open-onyx/doctor
+  - docs
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-fixes.md FIX-100 and §7.15; SDD-workspace-panel.md v3 D-10 (U0)
+x-blocks: release tag 0.2.1; all add-workspace-* changes (D-10)

@@ -87,6 +87,22 @@ pub struct GraphNodeSummary {
     /// Estado del agente (`agent.state`); solo para `kind == "agent"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// `true` exactamente cuando un agente no tiene enlace saliente `agent.parent`;
+    /// solo presente en `kind == "agent"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_root: Option<bool>,
+    /// Clase normalizada de memoria (`call` | `observe` | `say` | `denied` |
+    /// `tool_error` | `user` | `system` | `other`); presente en todo nodo de memoria.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_kind: Option<&'static str>,
+    /// Primer token (saneado y acotado a 64 chars) del texto de un `call`;
+    /// solo en memorias con `mem_kind == "call"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_tool: Option<String>,
+    /// Menor `ConceptId` origen entre las aristas `agent.has_memory` hacia esta
+    /// memoria; solo en nodos de memoria con propietario.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_agent: Option<u64>,
     /// Correlativo de memoria (`agent.mem.seq`); solo nodos de memoria.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_seq: Option<u64>,
@@ -171,6 +187,20 @@ pub fn project_graph(
         .filter(|(_, rel, _)| rel.as_str() == "agent.requires_approval")
         .map(|(_, _, dst)| *dst)
         .collect();
+    // Menor `src` entre las aristas `agent.has_memory` cuyo destino es la memoria
+    // (`edges` es un `BTreeSet` ordenado por `(src, rel, dst)`).
+    let mut mem_owners: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut agents_with_parent: BTreeSet<u64> = BTreeSet::new();
+    for (src, rel, dst) in &edges {
+        if rel == "agent.has_memory" {
+            mem_owners
+                .entry(*dst)
+                .and_modify(|cur| *cur = (*cur).min(*src))
+                .or_insert(*src);
+        } else if rel == "agent.parent" {
+            agents_with_parent.insert(*src);
+        }
+    }
     let edge_list: Vec<GraphEdgeSummary> = edges
         .iter()
         .map(|(src, rel, dst)| GraphEdgeSummary {
@@ -187,7 +217,14 @@ pub fn project_graph(
     let mut details: BTreeMap<u64, Arc<str>> = BTreeMap::new();
     for (id, (_, links)) in ids.iter().zip(&links_by_id) {
         let props = graph.props(*id);
-        nodes.push(build_node(id.0, &props, degraded, &approval_targets));
+        nodes.push(build_node(
+            id.0,
+            &props,
+            degraded,
+            &approval_targets,
+            &mem_owners,
+            &agents_with_parent,
+        ));
         details.insert(id.0, build_detail(id.0, tick, &props, links));
     }
 
@@ -238,15 +275,46 @@ fn classify(props: &[(String, Value)]) -> (&'static str, u8) {
     }
 }
 
+fn normalize_mem_kind(raw: &str) -> &'static str {
+    match raw {
+        "call" => "call",
+        "observe" => "observe",
+        "say" => "say",
+        "denied" => "denied",
+        "tool_error" => "tool_error",
+        "user" => "user",
+        "system" => "system",
+        _ => "other",
+    }
+}
+
+fn extract_mem_tool(raw_text: &str) -> Option<String> {
+    let scrubbed = scrub_secrets(raw_text);
+    let first_line = scrubbed.split(['\r', '\n']).next().unwrap_or("");
+    let token = first_line.split_whitespace().next()?;
+    let bounded: String = token.chars().take(LABEL_MAX_CHARS).collect();
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded)
+    }
+}
+
 fn build_node(
     id: u64,
     props: &[(String, Value)],
     degraded: bool,
     approval_targets: &BTreeSet<u64>,
+    mem_owners: &BTreeMap<u64, u64>,
+    agents_with_parent: &BTreeSet<u64>,
 ) -> GraphNodeSummary {
     let (kind, lane) = classify(props);
     let mut badges: Vec<&'static str> = Vec::new();
     let mut state = None;
+    let mut is_root = None;
+    let mut mem_kind = None;
+    let mut mem_tool = None;
+    let mut mem_agent = None;
     let mut mem_seq = None;
     let mut mem_tick = None;
     let mut dedup_since_tick = None;
@@ -261,6 +329,7 @@ fn build_node(
             if let Some(Value::Text(s)) = prop(props, "agent.state") {
                 state = Some(s.clone());
             }
+            is_root = Some(!agents_with_parent.contains(&id));
             if prop(props, "agent.pending_tool").is_some_and(is_non_empty) {
                 badges.push("approval_pending");
             }
@@ -271,12 +340,6 @@ fn build_node(
             }
         }
         "mem_call" | "mem_observe" => {
-            if let Some(Value::Int(n)) = prop(props, "agent.mem.seq") {
-                mem_seq = Some(u64::try_from(*n).unwrap_or(0));
-            }
-            if let Some(Value::Int(n)) = prop(props, "agent.mem.tick") {
-                mem_tick = Some(u64::try_from(*n).unwrap_or(0));
-            }
             // REQ-12.4: el escaneo textual solo se hace en `mem_observe` y
             // nunca cuando el grafo excede el presupuesto estructural.
             if !degraded && kind == "mem_observe" {
@@ -291,12 +354,34 @@ fn build_node(
         _ => {}
     }
 
+    // R-G1..R-G4: campos aditivos de memoria sobre todo concepto que lleve `agent.mem.kind`.
+    if let Some(raw_mk) = prop_text(props, "agent.mem.kind") {
+        let mk = normalize_mem_kind(raw_mk);
+        mem_kind = Some(mk);
+        if let Some(Value::Int(n)) = prop(props, "agent.mem.seq") {
+            mem_seq = Some(u64::try_from(*n).unwrap_or(0));
+        }
+        if let Some(Value::Int(n)) = prop(props, "agent.mem.tick") {
+            mem_tick = Some(u64::try_from(*n).unwrap_or(0));
+        }
+        if mk == "call" {
+            if let Some(text) = prop_text(props, "agent.mem.text") {
+                mem_tool = extract_mem_tool(text);
+            }
+        }
+        mem_agent = mem_owners.get(&id).copied();
+    }
+
     GraphNodeSummary {
         id,
         kind,
         lane,
         label: build_label(kind, props, id),
         state,
+        is_root,
+        mem_kind,
+        mem_tool,
+        mem_agent,
         mem_seq,
         mem_tick,
         dedup_since_tick,
@@ -883,5 +968,335 @@ mod tests {
             n.label
         );
         assert!(!n.label.contains("mnopqrst"));
+    }
+
+    #[test]
+    fn mem_kind_is_present_for_every_memory_and_normalized() {
+        let mut g = AgentGraph::new();
+        let mk = g.attr("agent.mem.kind");
+        let file_path = g.attr("ws.file.path");
+        let known = [
+            "call",
+            "observe",
+            "say",
+            "denied",
+            "tool_error",
+            "user",
+            "system",
+        ];
+        let mut ids = Vec::new();
+        for k in known {
+            let c = g.create();
+            g.set(c, mk, Value::Text(k.into()));
+            ids.push((c.0, k));
+        }
+        let unknown = g.create();
+        g.set(unknown, mk, Value::Text("thought".into()));
+        let non_mem = g.create();
+        g.set(non_mem, file_path, Value::Text("src/lib.rs".into()));
+
+        let p = project_graph(&g, 1, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        let nodes = v["nodes"].as_array().unwrap();
+        for (id, expected) in ids {
+            let n = nodes.iter().find(|n| n["id"] == id).unwrap();
+            assert_eq!(n["mem_kind"], expected);
+        }
+        let unk = nodes.iter().find(|n| n["id"] == unknown.0).unwrap();
+        assert_eq!(unk["mem_kind"], "other");
+        let f = nodes.iter().find(|n| n["id"] == non_mem.0).unwrap();
+        assert!(f.get("mem_kind").is_none());
+    }
+
+    #[test]
+    fn kind_and_lane_are_unchanged_for_all_memory_kinds() {
+        let mut g = AgentGraph::new();
+        let mk = g.attr("agent.mem.kind");
+        let cases = [
+            ("call", "mem_call", 2),
+            ("observe", "mem_observe", 2),
+            ("say", "other", 2),
+            ("denied", "other", 2),
+            ("tool_error", "other", 2),
+            ("user", "other", 2),
+            ("system", "other", 2),
+            ("thought", "other", 2),
+        ];
+        let mut created = Vec::new();
+        for (raw, exp_kind, exp_lane) in cases {
+            let c = g.create();
+            g.set(c, mk, Value::Text(raw.into()));
+            created.push((c.0, exp_kind, exp_lane));
+        }
+        let p = project_graph(&g, 1, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        let nodes = v["nodes"].as_array().unwrap();
+        for (id, exp_kind, exp_lane) in created {
+            let n = nodes.iter().find(|n| n["id"] == id).unwrap();
+            assert_eq!(n["kind"], exp_kind);
+            assert_eq!(n["lane"], exp_lane);
+        }
+    }
+
+    #[test]
+    fn mem_seq_and_tick_present_for_say_denied_tool_error() {
+        let mut g = AgentGraph::new();
+        let mk = g.attr("agent.mem.kind");
+        let mseq = g.attr("agent.mem.seq");
+        let mtick = g.attr("agent.mem.tick");
+        let fpath = g.attr("ws.file.path");
+
+        let mut mem_ids = Vec::new();
+        for (i, k) in ["say", "denied", "tool_error", "user", "system"]
+            .into_iter()
+            .enumerate()
+        {
+            let c = g.create();
+            g.set(c, mk, Value::Text(k.into()));
+            g.set(c, mseq, Value::Int((i + 10) as i64));
+            g.set(c, mtick, Value::Int((i + 100) as i64));
+            mem_ids.push((c.0, (i + 10) as u64, (i + 100) as u64));
+        }
+        let file = g.create();
+        g.set(file, fpath, Value::Text("a.rs".into()));
+
+        let p = project_graph(&g, 5, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        let nodes = v["nodes"].as_array().unwrap();
+        for (id, seq, tick) in mem_ids {
+            let n = nodes.iter().find(|n| n["id"] == id).unwrap();
+            assert_eq!(n["mem_seq"], seq);
+            assert_eq!(n["mem_tick"], tick);
+        }
+        let f = nodes.iter().find(|n| n["id"] == file.0).unwrap();
+        assert!(f.get("mem_seq").is_none());
+        assert!(f.get("mem_tick").is_none());
+    }
+
+    #[test]
+    fn mem_tool_is_first_token_scrubbed_and_bounded_64() {
+        let mut g = AgentGraph::new();
+        let mk = g.attr("agent.mem.kind");
+        let mtext = g.attr("agent.mem.text");
+
+        let c_normal = g.create();
+        g.set(c_normal, mk, Value::Text("call".into()));
+        g.set(
+            c_normal,
+            mtext,
+            Value::Text("fs_read {\"path\":\"a.txt\"}\nsecond line".into()),
+        );
+
+        let c_secret = g.create();
+        g.set(c_secret, mk, Value::Text("call".into()));
+        g.set(
+            c_secret,
+            mtext,
+            Value::Text("sk-abcdefghijklmnopqrstuvwx arg".into()),
+        );
+
+        let c_long = g.create();
+        g.set(c_long, mk, Value::Text("call".into()));
+        g.set(c_long, mtext, Value::Text("t".repeat(120)));
+
+        let p = project_graph(&g, 2, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        let nodes = v["nodes"].as_array().unwrap();
+
+        let n_normal = nodes.iter().find(|n| n["id"] == c_normal.0).unwrap();
+        assert_eq!(n_normal["mem_tool"], "fs_read");
+
+        let n_secret = nodes.iter().find(|n| n["id"] == c_secret.0).unwrap();
+        let tok = n_secret["mem_tool"].as_str().unwrap();
+        assert!(tok.starts_with("[REDACTED]"), "got {tok}");
+        assert!(!tok.contains("mnopqrst"));
+
+        let n_long = nodes.iter().find(|n| n["id"] == c_long.0).unwrap();
+        assert_eq!(n_long["mem_tool"].as_str().unwrap().chars().count(), 64);
+    }
+
+    #[test]
+    fn mem_tool_absent_for_non_call() {
+        let mut g = AgentGraph::new();
+        let mk = g.attr("agent.mem.kind");
+        let mtext = g.attr("agent.mem.text");
+        for k in ["observe", "say", "denied", "tool_error", "user", "system"] {
+            let c = g.create();
+            g.set(c, mk, Value::Text(k.into()));
+            g.set(c, mtext, Value::Text("fs_read output".into()));
+        }
+        let p = project_graph(&g, 1, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        for n in v["nodes"].as_array().unwrap() {
+            assert!(n.get("mem_tool").is_none(), "unexpected mem_tool on {n}");
+        }
+    }
+
+    #[test]
+    fn mem_agent_is_smallest_has_memory_source() {
+        let mut g = AgentGraph::new();
+        let aname = g.attr("agent.name");
+        let mk = g.attr("agent.mem.kind");
+        let has_mem = g.attr("agent.has_memory");
+        let a1 = g.create();
+        let a2 = g.create();
+        let m = g.create();
+        g.set(a1, aname, Value::Text("first".into()));
+        g.set(a2, aname, Value::Text("second".into()));
+        g.set(m, mk, Value::Text("say".into()));
+        // Relate larger id first to verify order-independence.
+        g.relate(a2, has_mem, m);
+        g.relate(a1, has_mem, m);
+
+        let p = project_graph(&g, 1, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        let n = v["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == m.0)
+            .unwrap();
+        assert_eq!(n["mem_agent"], a1.0.min(a2.0));
+    }
+
+    #[test]
+    fn mem_agent_absent_without_owner_edge() {
+        let mut g = AgentGraph::new();
+        let mk = g.attr("agent.mem.kind");
+        let m = g.create();
+        g.set(m, mk, Value::Text("observe".into()));
+
+        let p = project_graph(&g, 1, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        let n = v["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == m.0)
+            .unwrap();
+        assert!(n.get("mem_agent").is_none());
+    }
+
+    #[test]
+    fn is_root_true_iff_no_parent_edge() {
+        let mut g = AgentGraph::new();
+        let aname = g.attr("agent.name");
+        let parent = g.attr("agent.parent");
+        let r1 = g.create();
+        let r2 = g.create();
+        let child = g.create();
+        g.set(r1, aname, Value::Text("root-1".into()));
+        g.set(r2, aname, Value::Text("root-2".into()));
+        g.set(child, aname, Value::Text("sub-1".into()));
+        g.relate(child, parent, r1);
+
+        let p = project_graph(&g, 1, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        let nodes = v["nodes"].as_array().unwrap();
+        assert_eq!(
+            nodes.iter().find(|n| n["id"] == r1.0).unwrap()["is_root"],
+            true
+        );
+        assert_eq!(
+            nodes.iter().find(|n| n["id"] == r2.0).unwrap()["is_root"],
+            true
+        );
+        assert_eq!(
+            nodes.iter().find(|n| n["id"] == child.0).unwrap()["is_root"],
+            false
+        );
+    }
+
+    #[test]
+    fn is_root_absent_on_non_agent_nodes() {
+        let mut g = AgentGraph::new();
+        let fp = g.attr("ws.file.path");
+        let tn = g.attr("agent.tool.name");
+        let mk = g.attr("agent.mem.kind");
+        let f = g.create();
+        g.set(f, fp, Value::Text("src/main.rs".into()));
+        let t = g.create();
+        g.set(t, tn, Value::Text("fs_read".into()));
+        let m = g.create();
+        g.set(m, mk, Value::Text("call".into()));
+
+        let p = project_graph(&g, 1, "live");
+        let v: serde_json::Value = serde_json::from_str(&p.topology_json).unwrap();
+        for n in v["nodes"].as_array().unwrap() {
+            assert!(n.get("is_root").is_none(), "unexpected is_root on {n}");
+        }
+    }
+
+    #[test]
+    fn projection_is_byte_identical_for_same_graph() {
+        let g = build_graph(BuildOrder::A);
+        let p1 = project_graph(&g, 42, "live");
+        let p2 = project_graph(&g, 42, "live");
+        assert_eq!(p1.topology_json.as_ref(), p2.topology_json.as_ref());
+        let g_b = build_graph(BuildOrder::B);
+        let p_b = project_graph(&g_b, 42, "live");
+        assert_eq!(p1.topology_json.as_ref(), p_b.topology_json.as_ref());
+    }
+
+    #[test]
+    fn old_fields_unchanged() {
+        let mut g = AgentGraph::new();
+        let ws_mode = g.attr("ws.mode");
+        let fpath = g.attr("ws.file.path");
+        let fdirty = g.attr("ws.file.dirty");
+        let ws = g.create();
+        g.set(ws, ws_mode, Value::Text("build".into()));
+        let f = g.create();
+        g.set(f, fpath, Value::Text("src/lib.rs".into()));
+        g.set(f, fdirty, Value::Bool(true));
+
+        let p = project_graph(&g, 7, "live");
+        let expected = format!(
+            "{{\"schema\":\"onyx.graph.topology.v1\",\"tick\":7,\"mode\":\"live\",\"total_concepts\":2,\"degraded\":false,\"nodes\":[{{\"id\":{},\"kind\":\"workspace\",\"lane\":0,\"label\":\"workspace\",\"badges\":[]}},{{\"id\":{},\"kind\":\"file\",\"lane\":0,\"label\":\"lib.rs\",\"badges\":[\"dirty\"]}}],\"edges\":[]}}",
+            ws.0, f.0
+        );
+        assert_eq!(p.topology_json.as_ref(), expected);
+    }
+
+    #[test]
+    fn frame_size_with_2000_memories_report() {
+        let mut g = AgentGraph::new();
+        let aname = g.attr("agent.name");
+        let astate = g.attr("agent.state");
+        let mk = g.attr("agent.mem.kind");
+        let mseq = g.attr("agent.mem.seq");
+        let mtick = g.attr("agent.mem.tick");
+        let mtext = g.attr("agent.mem.text");
+        let has_mem = g.attr("agent.has_memory");
+
+        let root = g.create();
+        g.set(root, aname, Value::Text("openonyx".into()));
+        g.set(root, astate, Value::Text("running".into()));
+
+        for i in 0..2_000u64 {
+            let m = g.create();
+            let kind = if i % 2 == 0 { "call" } else { "observe" };
+            g.set(m, mk, Value::Text(kind.into()));
+            g.set(m, mseq, Value::Int(i as i64));
+            g.set(m, mtick, Value::Int((i / 2 + 1) as i64));
+            g.set(
+                m,
+                mtext,
+                Value::Text(if kind == "call" {
+                    format!("fs_read {{\"path\":\"src/mod_{}.rs\"}}", i % 50)
+                } else {
+                    "ok".into()
+                }),
+            );
+            g.relate(root, has_mem, m);
+        }
+
+        let p = project_graph(&g, 1_000, "live");
+        let size_bytes = p.topology_json.len();
+        eprintln!("[R-G9] 2000-memory topology frame size: {size_bytes} bytes");
+        assert!(
+            size_bytes <= 512 * 1024,
+            "2000-memory frame exceeded 512 KiB budget: {size_bytes} bytes"
+        );
     }
 }

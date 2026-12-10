@@ -35,6 +35,9 @@ pub enum PaletteAction {
     /// Comando slash a encolar en el bus determinista (`/profile`,
     /// `/provider`, `/effort`).
     Command(String),
+    /// Abre el formulario interactivo local `/llm` (`add-llm-setup-manager`,
+    /// 0 impacto en el grafo y 0 secretos en disco).
+    OpenLlmSetup,
     /// Enfoque a un agente activo (navegación local).
     Agent(ConceptId),
 }
@@ -303,6 +306,16 @@ pub fn build_palette_items(
         ));
     }
     if let Some(snapshot) = profiles {
+        items.push(PaletteItem::new(
+            "LLM",
+            "LLM setup (/llm)",
+            if snapshot.configured {
+                "configure provider, model, endpoint or session key"
+            } else {
+                "not configured — press Enter to set up"
+            },
+            PaletteAction::OpenLlmSetup,
+        ));
         for entry in &snapshot.profiles {
             items.push(PaletteItem::llm_profile(
                 &entry.id,
@@ -426,16 +439,21 @@ mod tests {
     fn sample_profiles() -> LlmProfilesPublicState {
         use crate::llm_profile::LlmProfilePublicEntry;
         LlmProfilesPublicState {
+            configured: true,
             active_profile_id: "default".to_string(),
             provider: "gemini".to_string(),
             model: "gemini-2.5-pro".to_string(),
             effort: "auto".to_string(),
+            api_base: None,
+            has_api_key: true,
+            is_local_endpoint: false,
             profiles: vec![
                 LlmProfilePublicEntry {
                     id: "default".to_string(),
                     provider: "gemini".to_string(),
                     model: "gemini-2.5-pro".to_string(),
                     effort: "auto".to_string(),
+                    api_base: None,
                     available: true,
                     unavailable_reason: None,
                 },
@@ -444,6 +462,7 @@ mod tests {
                     provider: "openai".to_string(),
                     model: "qwen3-8b".to_string(),
                     effort: "high".to_string(),
+                    api_base: Some("http://127.0.0.1:11434/v1".to_string()),
                     available: false,
                     unavailable_reason: Some("API key env var `OLLAMA_KEY` is not set".to_string()),
                 },
@@ -489,9 +508,9 @@ mod tests {
         let mut state = PaletteState::closed();
         state.open_with(items);
 
-        // Query vacío: 5 vistas + 1 perfil disponible (el no disponible queda
-        // fuera del filtro) + 1 provider + 4 efforts + 2 agents.
-        assert_eq!(state.visible_items().len(), 13);
+        // Query vacío: 5 vistas + 1 LLM Setup (/llm) + 1 perfil disponible
+        // (el no disponible queda fuera del filtro) + 1 provider + 4 efforts + 2 agents.
+        assert_eq!(state.visible_items().len(), 14);
 
         state.insert_char('p');
         state.insert_char('r');

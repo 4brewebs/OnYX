@@ -22,7 +22,7 @@ use crate::policy::{
     WorkspacePolicy, array_brackets_closed_pub, parse_toml_string_array_pub, strip_toml_comment_pub,
 };
 use crate::sandbox::{
-    ContainerCli, ProcessJob, SandboxMode, apply_resource_limits, apply_sanitized_env,
+    ContainerCli, ProcessJob, SandboxMode, apply_direct_command_limits, apply_sanitized_env,
     check_control_plane_shell_write, check_offline_network_command, clean_process_path,
     configure_process_isolation, detect_container_cli, ensure_sandbox_tmp_dir,
 };
@@ -1378,7 +1378,8 @@ impl SproutSupervisor {
             cmd,
             timeout,
             self.inner.policy.max_output_bytes,
-            self.inner.policy.sandbox.limits(),
+            &self.inner.policy,
+            &sandbox_tmp,
             &format!("service_exec({id})"),
         )?;
 
@@ -1440,8 +1441,14 @@ impl SproutSupervisor {
             &sandbox_tmp,
         );
         configure_process_isolation(&mut cmd_proc, true);
-        // `FIX-39`: los límites del sandbox se aplican al servicio en el hijo (pre_exec).
-        apply_resource_limits(&mut cmd_proc, self.inner.policy.sandbox.limits());
+        // `FIX-39` + `FIX-100`: misma selección de límites de procesos que `shell_exec`.
+        let (mut cmd_proc, job_cgroup) = apply_direct_command_limits(
+            cmd_proc,
+            &self.inner.policy.sandbox,
+            &self.inner.policy.root,
+            &sandbox_tmp,
+            true,
+        );
 
         let mut child = match cmd_proc.spawn() {
             Ok(c) => c,
@@ -1458,7 +1465,8 @@ impl SproutSupervisor {
             }
         };
 
-        let job = ProcessJob::assign(&child, self.inner.policy.sandbox.limits());
+        let job =
+            ProcessJob::assign_with_cgroup(&child, self.inner.policy.sandbox.limits(), job_cgroup);
         let pid = child.id();
 
         {
@@ -1512,10 +1520,20 @@ impl SproutSupervisor {
                 &sandbox_tmp,
             );
             configure_process_isolation(&mut lcmd, true);
-            // `FIX-39`: mismos límites para el lector de logs del servicio.
-            apply_resource_limits(&mut lcmd, self.inner.policy.sandbox.limits());
+            // `FIX-39` + `FIX-100`: misma selección de límites para el lector de logs del servicio.
+            let (mut lcmd, logs_cgroup) = apply_direct_command_limits(
+                lcmd,
+                &self.inner.policy.sandbox,
+                &self.inner.policy.root,
+                &sandbox_tmp,
+                true,
+            );
             if let Ok(mut lchild) = lcmd.spawn() {
-                let ljob = ProcessJob::assign(&lchild, self.inner.policy.sandbox.limits());
+                let ljob = ProcessJob::assign_with_cgroup(
+                    &lchild,
+                    self.inner.policy.sandbox.limits(),
+                    logs_cgroup,
+                );
                 if let Ok(mut guard) = self.inner.state.lock() {
                     if let Some(svc) = guard.services.get_mut(id) {
                         if svc.generation == generation {
@@ -1946,7 +1964,8 @@ fn stop_single_service(policy: &WorkspacePolicy, state: &Mutex<SproutState>, id:
                     cmd,
                     Duration::from_secs(15),
                     8 * 1024,
-                    policy.sandbox.limits(),
+                    policy,
+                    &sandbox_tmp,
                     &format!("stop({id})"),
                 );
             }
@@ -1970,7 +1989,8 @@ fn verify_container_daemon(cli: &str, policy: &WorkspacePolicy) -> Result<(), St
         cmd,
         Duration::from_secs(10),
         4096,
-        policy.sandbox.limits(),
+        policy,
+        &sandbox_tmp,
         &format!("{cli} info"),
     )?;
     if code != 0 {
@@ -2012,7 +2032,8 @@ fn run_silent_probe_cmd(check_cmd: &str, cwd: &Path, policy: &WorkspacePolicy) -
         cmd,
         Duration::from_secs(5),
         1024,
-        policy.sandbox.limits(),
+        policy,
+        &sandbox_tmp,
         "ready_cmd",
     )
     .map(|(code, _, _)| code == 0)
@@ -2093,18 +2114,21 @@ fn stream_pipe_to_logs<R: Read>(
 }
 
 fn run_command_bounded(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
     max_output_bytes: usize,
-    limits: crate::sandbox::ProcessLimits,
+    policy: &WorkspacePolicy,
+    sandbox_tmp: &Path,
     label: &str,
 ) -> Result<(i32, String, String), String> {
-    // `FIX-39`: los procesos auxiliares (`stop_cmd`, probes, …) heredan los mismos límites.
-    apply_resource_limits(&mut cmd, limits);
+    let limits = policy.sandbox.limits();
+    // `FIX-39` + `FIX-100`: los procesos auxiliares (`stop_cmd`, probes, …) usan la misma selección.
+    let (mut cmd, job_cgroup) =
+        apply_direct_command_limits(cmd, &policy.sandbox, &policy.root, sandbox_tmp, true);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {label}: {e}"))?;
-    let mut job = ProcessJob::assign(&child, limits);
+    let mut job = ProcessJob::assign_with_cgroup(&child, limits, job_cgroup);
 
     let out_handle = spawn_pipe_reader(child.stdout.take(), max_output_bytes);
     let err_handle = spawn_pipe_reader(child.stderr.take(), max_output_bytes);

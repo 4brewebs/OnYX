@@ -1,0 +1,33 @@
+{
+  "id": "S4",
+  "title": "TimeFreeze pause and historical scrub",
+  "profiles": ["E", "M", "RM"],
+  "turns": [
+    {
+      "role": "user",
+      "command": "write draft file"
+    },
+    {
+      "role": "assistant",
+      "tool": "fs_write",
+      "args": { "path": "draft.txt", "content": "v1\n" }
+    },
+    {
+      "role": "user",
+      "command": "/freeze"
+    },
+    {
+      "role": "user",
+      "command": "/scrub 2"
+    },
+    {
+      "role": "user",
+      "command": "/live"
+    }
+  ],
+  "expected": {
+    "frozen_banner_visible_on_scrub": true,
+    "returns_to_live": true,
+    "csp_violations": 0
+  }
+}

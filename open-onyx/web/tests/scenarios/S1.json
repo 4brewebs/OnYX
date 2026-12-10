@@ -1,0 +1,36 @@
+{
+  "id": "S1",
+  "title": "Plan checklist and two Sprout services",
+  "profiles": ["E", "M", "dark", "light"],
+  "turns": [
+    {
+      "role": "user",
+      "command": "publish plan and check services"
+    },
+    {
+      "role": "assistant",
+      "tool": "plan_update",
+      "args": {
+        "steps": [
+          { "step": "Check API service", "status": "completed" },
+          { "step": "Check DB service", "status": "in_progress" },
+          { "step": "Summarize status", "status": "pending" }
+        ]
+      }
+    },
+    {
+      "role": "assistant",
+      "tool": "service_status",
+      "args": {}
+    },
+    {
+      "role": "assistant",
+      "say": "Plan updated and both services inspected."
+    }
+  ],
+  "expected": {
+    "plan_steps": 3,
+    "services_count": 2,
+    "csp_violations": 0
+  }
+}
