@@ -45,10 +45,10 @@ use crate::time_debug::TimeDebugState;
 use crate::tui_input::WorkspaceFileIndex;
 use crate::vault::session_display_label;
 use crate::workspace_view::{
-    DiffError, GitRunner, StatusResult, TickResolution, WS_FRESH_WAIT_MS, WorkspaceWatch, WsCause,
-    WsView, compute_diff, compute_status, resolve_tick_view, serialize_live_diff,
-    serialize_live_status, serialize_tick_diff, serialize_tick_status, serialize_tick_unavailable,
-    validate_rel_path,
+    DiffError, GitRunner, StatusResult, TickResolution, WS_FRESH_WAIT_MS, WS_REDACTION_MARK,
+    WorkspaceWatch, WsCause, WsView, compute_diff, compute_status, resolve_tick_view,
+    serialize_live_diff, serialize_live_status, serialize_tick_diff, serialize_tick_status,
+    serialize_tick_unavailable, validate_rel_path,
 };
 
 pub const DEFAULT_WEB_BIND: &str = "127.0.0.1:8787";
@@ -551,6 +551,331 @@ pub struct WebStateSnapshot {
     /// `SDD-07` Fase 4A: paridad TimeFreeze (TUI F1): `None` si la sesión no
     /// tiene depurador temporal (p. ej. `run`/`replay` headless).
     pub time_debug: Option<WebTimeDebugSnapshot>,
+    /// `add-last-run-state` (D-4/D-11/D-13): último test o comando del agente raíz
+    /// derivado de la memoria del grafo proyectado (`null` si aún no hay ninguno).
+    pub last_run: Option<WebLastRun>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebLastRun {
+    pub run_id: i64,
+    pub source: &'static str,
+    pub is_test: bool,
+    pub state: &'static str,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub tick: i64,
+    pub excerpt: Vec<String>,
+}
+
+const LAST_RUN_EXCERPT_MAX_LINES: usize = 12;
+const LAST_RUN_EXCERPT_MAX_CHARS: usize = 200;
+
+/// Elimina secuencias de escape ANSI (CSI / OSC / ESC sueltos) y controles C0/C1 salvo `\t`.
+fn strip_ansi_and_controls(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                // CSI: ESC [ params intermediates final(0x40..=0x7e)
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                // OSC: ESC ] ... (BEL | ESC \)
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        cleaned.push(b);
+        i += 1;
+    }
+    let s = String::from_utf8_lossy(&cleaned);
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        let is_ctrl = (cp <= 0x1f && ch != '\t') || (0x7f..=0x9f).contains(&cp);
+        if !is_ctrl {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_excerpt_lines<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in lines {
+        let stripped = strip_ansi_and_controls(raw);
+        let trimmed_end = stripped.trim_end_matches('\r');
+        if trimmed_end.trim().is_empty() {
+            continue;
+        }
+        let scrubbed = onyx_workspace::scrub_secrets(trimmed_end);
+        let marked = scrubbed.replace("[REDACTED]", WS_REDACTION_MARK);
+        let bounded: String = marked.chars().take(LAST_RUN_EXCERPT_MAX_CHARS).collect();
+        out.push(bounded);
+        if out.len() >= LAST_RUN_EXCERPT_MAX_LINES {
+            break;
+        }
+    }
+    out
+}
+
+fn build_shell_excerpt(obs: &str) -> Vec<String> {
+    let mut content_lines: Vec<&str> = Vec::new();
+    let mut saw_structured = false;
+    for line in obs.lines() {
+        let t = line.trim();
+        if t.starts_with("exit_code:") || t == "stdout:" || t == "stderr:" {
+            saw_structured = true;
+            continue;
+        }
+        content_lines.push(line);
+    }
+    if saw_structured && !content_lines.is_empty() {
+        sanitize_excerpt_lines(content_lines)
+    } else {
+        sanitize_excerpt_lines(obs.lines())
+    }
+}
+
+fn parse_call_tool_and_args(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(pos) => Some((&trimmed[..pos], trimmed[pos..].trim())),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn extract_shell_command(args: &str) -> String {
+    let trimmed = args.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
+                return cmd.trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_shell_exit_code(obs: &str) -> Option<i32> {
+    for line in obs.lines() {
+        let t = line.trim();
+        if let Some(rest) = t
+            .strip_prefix("exit_code:")
+            .or_else(|| t.strip_prefix("exit code:"))
+        {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(n) = token
+                .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '-')
+                .parse::<i32>()
+            {
+                return Some(n);
+            }
+        }
+        if let Some(pos) = t.find("(exit ") {
+            let after = &t[pos + 6..];
+            if let Some(end) = after.find(')') {
+                if let Ok(n) = after[..end].trim().parse::<i32>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_verify_marker(obs: &str) -> Option<(&'static str, String, Option<i32>, Vec<String>)> {
+    let lines: Vec<&str> = obs.lines().collect();
+    let mut last_idx: Option<(usize, &'static str, &str)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("[verify: PASS]") {
+            last_idx = Some((idx, "pass", rest.trim()));
+        } else if let Some(rest) = t.strip_prefix("[verify: FAIL]") {
+            last_idx = Some((idx, "fail", rest.trim()));
+        } else if let Some(rest) = t.strip_prefix("[verify: BLOCKED]") {
+            last_idx = Some((idx, "blocked", rest.trim()));
+        }
+    }
+    let (idx, state, rest) = last_idx?;
+
+    let exit_code = if state == "pass" {
+        Some(0)
+    } else if let Some(pos) = rest.find("(exit ") {
+        let after = &rest[pos + 6..];
+        after
+            .find(')')
+            .and_then(|end| after[..end].trim().parse::<i32>().ok())
+    } else {
+        None
+    };
+
+    let command = if state == "pass" {
+        // Format: `<N> rule(s) succeeded (<cmds>)` or `<cmd>`
+        if let (Some(open), Some(close)) = (rest.rfind('('), rest.rfind(')')) {
+            if close > open + 1 && rest[..open].contains("succeeded") {
+                rest[open + 1..close].trim().to_string()
+            } else {
+                rest.to_string()
+            }
+        } else {
+            rest.to_string()
+        }
+    } else if let Some(pos) = rest.find(" (") {
+        rest[..pos].trim().to_string()
+    } else {
+        rest.to_string()
+    };
+
+    let diag_lines: Vec<&str> = lines[idx + 1..]
+        .iter()
+        .copied()
+        .take_while(|l| {
+            let t = l.trim();
+            !t.starts_with("[verify:") && t != "(Fix the error before finishing the turn.)"
+        })
+        .collect();
+    let excerpt = if diag_lines.iter().any(|l| !l.trim().is_empty()) {
+        sanitize_excerpt_lines(diag_lines)
+    } else {
+        sanitize_excerpt_lines([lines[idx]])
+    };
+
+    Some((state, command, exit_code, excerpt))
+}
+
+/// Deriva `last_run` únicamente de la memoria del agente raíz (puro, 0 I/O, determinista).
+pub fn compute_last_run(
+    memory: &[WebMemoryEntry],
+    verify_cmds: &[String],
+    trusted: bool,
+) -> Option<WebLastRun> {
+    let declared: std::collections::HashSet<&str> = if trusted {
+        verify_cmds
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let has_declared = !declared.is_empty();
+
+    let mut latest: Option<WebLastRun> = None;
+    let mut consumed_observe: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for (i, entry) in memory.iter().enumerate() {
+        if entry.kind == "call" {
+            let Some((tool, args)) = parse_call_tool_and_args(&entry.text) else {
+                continue;
+            };
+            // Terminal entry for this call: first observe/tool_error/denied before the next call.
+            let mut term: Option<(usize, &WebMemoryEntry)> = None;
+            for (j, next) in memory.iter().enumerate().skip(i + 1) {
+                if next.kind == "call" {
+                    break;
+                }
+                if matches!(next.kind.as_str(), "observe" | "tool_error" | "denied") {
+                    term = Some((j, next));
+                    break;
+                }
+            }
+
+            if tool == "shell_exec" {
+                let cmd = extract_shell_command(args);
+                if cmd.is_empty() {
+                    continue;
+                }
+                let is_declared = declared.contains(cmd.as_str());
+                if has_declared && !is_declared {
+                    continue;
+                }
+                let (state, exit_code, tick, excerpt) = match term {
+                    Some((_, t)) if t.kind == "observe" => {
+                        let code = parse_shell_exit_code(&t.text);
+                        let st = if code == Some(0) { "pass" } else { "fail" };
+                        (st, code, t.tick, build_shell_excerpt(&t.text))
+                    }
+                    Some((_, t)) => (
+                        "blocked",
+                        None,
+                        t.tick,
+                        sanitize_excerpt_lines(t.text.lines()),
+                    ),
+                    None => ("running", None, entry.tick, Vec::new()),
+                };
+                latest = Some(WebLastRun {
+                    run_id: entry.seq,
+                    source: "shell",
+                    is_test: is_declared,
+                    state,
+                    command: cmd,
+                    exit_code,
+                    tick,
+                    excerpt,
+                });
+            } else if matches!(tool, "fs_write" | "fs_edit") {
+                if let Some((j, t)) = term {
+                    if t.kind == "observe" {
+                        if let Some((state, command, exit_code, excerpt)) =
+                            parse_verify_marker(&t.text)
+                        {
+                            consumed_observe.insert(j);
+                            latest = Some(WebLastRun {
+                                run_id: entry.seq,
+                                source: "verify",
+                                is_test: true,
+                                state,
+                                command,
+                                exit_code,
+                                tick: t.tick,
+                                excerpt,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if entry.kind == "observe" && !consumed_observe.contains(&i) {
+            if let Some((state, command, exit_code, excerpt)) = parse_verify_marker(&entry.text) {
+                latest = Some(WebLastRun {
+                    run_id: entry.seq,
+                    source: "verify",
+                    is_test: true,
+                    state,
+                    command,
+                    exit_code,
+                    tick: entry.tick,
+                    excerpt,
+                });
+            }
+        }
+    }
+
+    latest
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,6 +2279,15 @@ impl WebRuntimeInner {
             .time_debug
             .as_ref()
             .map(|td| web_time_debug_snapshot(td, time_debug_bench_hint(td, &provider, &model)));
+        let verify_cmds: Vec<String> = self
+            .policy
+            .as_ref()
+            .map(|p| p.verify.rules.iter().map(|r| r.command.clone()).collect())
+            .unwrap_or_default();
+        let last_run = agents
+            .iter()
+            .rfind(|a| a.is_root)
+            .and_then(|root| compute_last_run(&root.memory, &verify_cmds, !untrusted));
         let snap = WebStateSnapshot {
             schema: "onyx.web.state.v1",
             version: next_version,
@@ -1986,6 +2320,7 @@ impl WebRuntimeInner {
             },
             queued_prompts: guard.queued_prompts.iter().cloned().collect(),
             time_debug: time_debug_snap,
+            last_run,
         };
 
         if let Ok(json) = serde_json::to_string(&snap) {
@@ -6504,5 +6839,346 @@ mod tests {
         let known = post(7);
         assert!(known.starts_with("HTTP/1.1 200 OK"), "{known}");
         assert!(known.contains(r#"{"ok":true}"#), "{known}");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // `add-last-run-state` unit tests (D-4, D-11, D-13)
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    fn mem(seq: i64, tick: i64, kind: &str, text: &str) -> WebMemoryEntry {
+        WebMemoryEntry {
+            seq,
+            tick,
+            kind: kind.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn last_run_none_without_shell_or_verify() {
+        let m = vec![
+            mem(1, 1, "call", r#"fs_read {"path":"a.rs"}"#),
+            mem(2, 2, "observe", "fn main() {}"),
+            mem(3, 3, "say", "all good"),
+        ];
+        assert_eq!(compute_last_run(&m, &[], true), None);
+        assert_eq!(
+            compute_last_run(&m, &[String::from("cargo test")], true),
+            None
+        );
+    }
+
+    #[test]
+    fn last_run_from_declared_command_maps_exit_codes() {
+        let rules = vec![String::from("python -m unittest")];
+
+        // Exit 0 -> pass
+        let m_pass = vec![
+            mem(
+                10,
+                4,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(
+                11,
+                5,
+                "observe",
+                "exit_code: 0\nstdout:\nRan 3 tests\nOK\nstderr:\n",
+            ),
+        ];
+        let r_pass = compute_last_run(&m_pass, &rules, true).unwrap();
+        assert_eq!(r_pass.source, "shell");
+        assert!(r_pass.is_test);
+        assert_eq!(r_pass.state, "pass");
+        assert_eq!(r_pass.exit_code, Some(0));
+        assert_eq!(r_pass.command, "python -m unittest");
+
+        // Exit 1 -> fail
+        let m_fail = vec![
+            mem(
+                20,
+                8,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(
+                21,
+                9,
+                "observe",
+                "exit_code: 1\nstdout:\nFAIL: test_a\nstderr:\n",
+            ),
+        ];
+        let r_fail = compute_last_run(&m_fail, &rules, true).unwrap();
+        assert_eq!(r_fail.state, "fail");
+        assert_eq!(r_fail.exit_code, Some(1));
+        assert!(r_fail.is_test);
+
+        // tool_error / denied -> blocked
+        let m_blocked = vec![
+            mem(
+                30,
+                12,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(31, 13, "denied", "shell_exec: denied by policy"),
+        ];
+        let r_blocked = compute_last_run(&m_blocked, &rules, true).unwrap();
+        assert_eq!(r_blocked.state, "blocked");
+        assert_eq!(r_blocked.exit_code, None);
+        assert!(r_blocked.is_test);
+    }
+
+    #[test]
+    fn last_run_ignores_non_test_shell_when_a_test_command_is_declared() {
+        let rules = vec![String::from("python -m unittest")];
+        let m = vec![
+            mem(
+                1,
+                2,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(2, 3, "observe", "exit_code: 1\nstdout:\nFAIL\nstderr:\n"),
+            mem(3, 5, "call", r#"shell_exec {"command":"ls -la"}"#),
+            mem(
+                4,
+                6,
+                "observe",
+                "exit_code: 0\nstdout:\nREADME.md\nstderr:\n",
+            ),
+        ];
+        let run = compute_last_run(&m, &rules, true).unwrap();
+        assert_eq!(run.command, "python -m unittest");
+        assert_eq!(run.run_id, 1);
+        assert_eq!(run.state, "fail");
+        assert!(run.is_test);
+    }
+
+    #[test]
+    fn last_run_without_declared_command_is_generic_not_test() {
+        let m = vec![
+            mem(4, 2, "call", r#"shell_exec {"command":"ls"}"#),
+            mem(
+                5,
+                3,
+                "observe",
+                "exit_code: 0\nstdout:\nCargo.toml\nstderr:\n",
+            ),
+        ];
+        let run = compute_last_run(&m, &[], true).unwrap();
+        assert_eq!(run.source, "shell");
+        assert!(!run.is_test);
+        assert_eq!(run.state, "pass");
+        assert_eq!(run.command, "ls");
+    }
+
+    #[test]
+    fn last_run_ignores_rules_from_untrusted_config() {
+        let rules = vec![String::from("python -m unittest")];
+        let m = vec![
+            mem(
+                1,
+                2,
+                "call",
+                r#"shell_exec {"command":"python -m unittest"}"#,
+            ),
+            mem(2, 3, "observe", "exit_code: 0\nstdout:\nOK\nstderr:\n"),
+        ];
+        // Untrusted -> rules ignored -> falls back to generic non-test command (`is_test: false`)
+        let run = compute_last_run(&m, &rules, false).unwrap();
+        assert!(!run.is_test);
+        assert_eq!(run.source, "shell");
+    }
+
+    #[test]
+    fn last_run_from_verify_markers_pass_fail_blocked() {
+        let m_pass = vec![
+            mem(10, 4, "call", r#"fs_write {"path":"a.rs","content":"ok"}"#),
+            mem(
+                11,
+                5,
+                "observe",
+                "wrote a.rs\n[verify: PASS] 1 rule(s) succeeded (cargo test)",
+            ),
+        ];
+        let r_pass = compute_last_run(&m_pass, &[], true).unwrap();
+        assert_eq!(r_pass.run_id, 10);
+        assert_eq!(r_pass.source, "verify");
+        assert!(r_pass.is_test);
+        assert_eq!(r_pass.state, "pass");
+        assert_eq!(r_pass.command, "cargo test");
+        assert_eq!(r_pass.exit_code, Some(0));
+
+        let m_fail = vec![
+            mem(20, 8, "call", r#"fs_edit {"path":"a.rs"}"#),
+            mem(
+                21,
+                9,
+                "observe",
+                "edited a.rs\n[verify: FAIL] cargo test (exit 101)\ntest_foo ... FAILED\n(Fix the error before finishing the turn.)",
+            ),
+        ];
+        let r_fail = compute_last_run(&m_fail, &[], true).unwrap();
+        assert_eq!(r_fail.run_id, 20);
+        assert_eq!(r_fail.source, "verify");
+        assert!(r_fail.is_test);
+        assert_eq!(r_fail.state, "fail");
+        assert_eq!(r_fail.command, "cargo test");
+        assert_eq!(r_fail.exit_code, Some(101));
+        assert_eq!(r_fail.excerpt, vec!["test_foo ... FAILED"]);
+
+        let m_blocked = vec![
+            mem(30, 12, "call", r#"fs_write {"path":"b.rs","content":"x"}"#),
+            mem(
+                31,
+                13,
+                "observe",
+                "wrote b.rs\n[verify: BLOCKED] cargo test (denied by [permissions])",
+            ),
+        ];
+        let r_blocked = compute_last_run(&m_blocked, &[], true).unwrap();
+        assert_eq!(r_blocked.run_id, 30);
+        assert_eq!(r_blocked.state, "blocked");
+        assert_eq!(r_blocked.command, "cargo test");
+        assert_eq!(r_blocked.exit_code, None);
+    }
+
+    #[test]
+    fn last_run_running_until_terminal_entry() {
+        let rules = vec![String::from("cargo test")];
+        let m_running = vec![mem(42, 7, "call", r#"shell_exec {"command":"cargo test"}"#)];
+        let running = compute_last_run(&m_running, &rules, true).unwrap();
+        assert_eq!(running.run_id, 42);
+        assert_eq!(running.state, "running");
+        assert_eq!(running.exit_code, None);
+        assert!(running.excerpt.is_empty());
+
+        let m_done = vec![
+            mem(42, 7, "call", r#"shell_exec {"command":"cargo test"}"#),
+            mem(43, 9, "observe", "exit_code: 1\nstdout:\nfailed\nstderr:\n"),
+        ];
+        let done = compute_last_run(&m_done, &rules, true).unwrap();
+        assert_eq!(done.run_id, 42);
+        assert_eq!(done.state, "fail");
+        assert_eq!(done.exit_code, Some(1));
+    }
+
+    #[test]
+    fn last_run_excerpt_bounded_ansi_stripped_and_scrubbed() {
+        let mut noisy = String::from("exit_code: 1\nstdout:\n");
+        let long_tail = "z".repeat(260);
+        noisy.push_str(&format!(
+            "\x1b[31mFAIL\x1b[0m key=sk-abcdefghijklmnopqrstuvwxyz123456 {long_tail}\n"
+        ));
+        for i in 0..50 {
+            noisy.push_str(&format!("\x1b[33mline {i}\x1b[0m\x07\n"));
+        }
+        let m = vec![
+            mem(1, 2, "call", r#"shell_exec {"command":"cargo test"}"#),
+            mem(2, 3, "observe", &noisy),
+        ];
+        let run = compute_last_run(&m, &[String::from("cargo test")], true).unwrap();
+        assert!(run.excerpt.len() <= 12, "excerpt len={}", run.excerpt.len());
+        assert_eq!(run.excerpt.len(), 12);
+        for line in &run.excerpt {
+            assert!(line.chars().count() <= 200, "line too long: {line}");
+            assert!(!line.contains('\x1b'), "ANSI ESC remained: {line:?}");
+            assert!(!line.contains('\x07'), "BEL control remained: {line:?}");
+            assert!(
+                !line.contains("sk-abcdefghijklmnopqrstuvwxyz123456"),
+                "raw secret leaked: {line}"
+            );
+            assert!(
+                !line.contains("[REDACTED]"),
+                "raw [REDACTED] leaked instead of presentation mark: {line}"
+            );
+        }
+        assert!(
+            run.excerpt[0].contains(WS_REDACTION_MARK),
+            "expected presentation mark in line 0: {}",
+            run.excerpt[0]
+        );
+    }
+
+    #[test]
+    fn excerpt_uses_the_same_mark() {
+        let m = vec![
+            mem(1, 1, "call", r#"shell_exec {"command":"check"}"#),
+            mem(
+                2,
+                2,
+                "observe",
+                "exit_code: 1\nstdout:\ntoken = sk-abcdefghijklmnopqrstuvwxyz123456\nstderr:\n",
+            ),
+        ];
+        let run = compute_last_run(&m, &[], true).unwrap();
+        assert!(
+            run.excerpt
+                .iter()
+                .any(|l| l.contains(WS_REDACTION_MARK) && !l.contains("[REDACTED]")),
+            "excerpt must use WS_REDACTION_MARK (`{WS_REDACTION_MARK}`): {:?}",
+            run.excerpt
+        );
+    }
+
+    #[test]
+    fn last_run_ignores_subagents() {
+        let agents = vec![
+            WebAgentSnapshot {
+                id: 1,
+                name: "root".to_string(),
+                is_root: true,
+                state: "idle".to_string(),
+                goal: "root goal".to_string(),
+                steps: 1,
+                max_steps: 16,
+                memory: vec![mem(1, 1, "say", "delegating")],
+            },
+            WebAgentSnapshot {
+                id: 2,
+                name: "sub-1".to_string(),
+                is_root: false,
+                state: "done".to_string(),
+                goal: "run tests".to_string(),
+                steps: 2,
+                max_steps: 16,
+                memory: vec![
+                    mem(1, 2, "call", r#"shell_exec {"command":"cargo test"}"#),
+                    mem(2, 3, "observe", "exit_code: 1\nstdout:\nFAIL\nstderr:\n"),
+                ],
+            },
+        ];
+        let rules = vec![String::from("cargo test")];
+        let last_run = agents
+            .iter()
+            .rfind(|a| a.is_root)
+            .and_then(|root| compute_last_run(&root.memory, &rules, true));
+        assert_eq!(last_run, None);
+    }
+
+    #[test]
+    fn last_run_run_id_is_the_seq_of_the_call_and_stable() {
+        let rules = vec![String::from("cargo test")];
+        let m1 = vec![
+            mem(10, 1, "say", "starting"),
+            mem(57, 2, "call", r#"shell_exec {"command":"cargo test"}"#),
+        ];
+        let r1 = compute_last_run(&m1, &rules, true).unwrap();
+        assert_eq!(r1.run_id, 57);
+        assert_eq!(r1.state, "running");
+
+        let mut m2 = m1.clone();
+        m2.push(mem(
+            58,
+            4,
+            "observe",
+            "exit_code: 0\nstdout:\nok\nstderr:\n",
+        ));
+        let r2 = compute_last_run(&m2, &rules, true).unwrap();
+        assert_eq!(r2.run_id, 57);
+        assert_eq!(r2.state, "pass");
+        assert_eq!(r2.tick, 4);
     }
 }
