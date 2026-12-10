@@ -4011,3 +4011,91 @@ fn bridge_drop_removes_unapplied_isolated_worktrees() {
     // `root` sigue intacto (nada se aplicó).
     assert_eq!(fs::read_to_string(dir.0.join("a.rs")).unwrap(), "A1\n");
 }
+
+#[test]
+fn tool_completion_hook_fires_for_executed_root_tools_only() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = TempDir::new("hook_root_only");
+    let wt_base = TempDir::new("hook_root_only_wt");
+    init_git_repo(&dir.0);
+    fs::write(dir.0.join("a.rs"), "A1\n").unwrap();
+    git_commit_all(&dir.0, "init");
+
+    let mut policy = WorkspacePolicy::new(&dir.0).unwrap();
+    policy.permissions.deny.push("fs_write(.env)".into());
+    let tools = WorkspaceTools::new(policy);
+
+    let fired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fired_cl = Arc::clone(&fired);
+
+    let config = AgentConfig::default();
+    let mut host = AgentHost::builder(11)
+        .config(config.clone())
+        .system(Box::new(SubagentSystem::new(config)))
+        .build()
+        .unwrap();
+    let spec = AgentSpec::new("parent", "exercise hook")
+        .with_tools([SPAWN_AGENT_TOOL, "fs_write", "fs_read"])
+        .with_timeout_ticks(64);
+    host.spawn(&spec);
+
+    let ws_bridge = WorkspaceToolBridge::new(host.vocab(), tools)
+        .with_worktree_base_dir(Some(wt_base.0.clone()))
+        .with_tool_completion_hook(Arc::new(move |tool: &str| {
+            fired_cl.lock().unwrap().push(tool.to_string());
+        }));
+
+    let mut driver = IsolatedTestDriver::new(host.vocab(), ws_bridge, |req: &AgentView| {
+        if req.name == "worker-iso" {
+            if req.memory.iter().any(|(k, _)| k == "observe") {
+                Some(Reply::done(req.agent, req.request, "iso done"))
+            } else {
+                // Herramienta en worktree aislado: NO debe disparar el hook del root.
+                Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "fs_write",
+                    r#"{"path":"a.rs","content":"isolated\n"}"#,
+                ))
+            }
+        } else {
+            let calls = req.memory.iter().filter(|(k, _)| k == "call").count();
+            match calls {
+                // 1. Llamada en root permitida → SÍ dispara el hook.
+                0 => Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "fs_write",
+                    r#"{"path":"notes.txt","content":"hello\n"}"#,
+                )),
+                // 2. Llamada denegada por política → NO dispara el hook.
+                1 => Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "fs_write",
+                    r#"{"path":".env","content":"SECRET=1\n"}"#,
+                )),
+                // 3. Subagente en worktree aislado → sus `fs_write` NO disparan el hook.
+                2 => Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    SPAWN_AGENT_TOOL,
+                    r#"{"name":"worker-iso","goal":"edit a.rs","isolated":true}"#,
+                )),
+                _ => Some(Reply::done(req.agent, req.request, "all done")),
+            }
+        }
+    });
+
+    assert!(host.run_until_settled(&mut driver, 48));
+    assert!(dir.0.join("notes.txt").exists());
+    assert!(!dir.0.join(".env").exists());
+
+    let recorded = fired.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec!["fs_write".to_string()],
+        "hook must fire exactly once for the executed root fs_write, not for denied or isolated calls"
+    );
+}
