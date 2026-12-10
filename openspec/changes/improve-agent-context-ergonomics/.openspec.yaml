@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-10
+goal: Polish LLM context ergonomics (small-read retention threshold, delimited system events, structured system prompt)
+affected_areas:
+  - open-onyx/context
+  - open-onyx/llm-providers
+x-release: 0.2.1
+x-source: dogfooding-feedback-2026-12-10
