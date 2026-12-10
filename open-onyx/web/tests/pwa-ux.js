@@ -217,6 +217,23 @@
     assert(getComputedStyle(ctxChip).fontVariantNumeric.indexOf('tabular-nums') !== -1, '#ctx-chip uses tabular-nums');
     assert(getComputedStyle(document.getElementById('plan-badge')).fontVariantNumeric.indexOf('tabular-nums') !== -1, '.panel-status uses tabular-nums');
     assert(getComputedStyle(document.getElementById('tel-in')).fontVariantNumeric.indexOf('tabular-nums') !== -1, '.telemetry-grid dd uses tabular-nums');
+
+    // 9. Centralized LLM Setup Manager (`add-llm-setup-manager`): unconfigured state & form controls.
+    app.renderState(makeBaseState({ llm_configured: false, provider: '', model: '', profiles: [] }));
+    assert(
+      document.getElementById('llm-config-value').textContent === 'Not configured',
+      'unconfigured LLM value reads Not configured, got ' + document.getElementById('llm-config-value').textContent
+    );
+    assert(
+      !document.getElementById('llm-unconfigured-banner').classList.contains('hidden'),
+      '#llm-unconfigured-banner visible when llm_configured=false'
+    );
+    document.getElementById('llm-setup-open-btn').click();
+    assert(document.getElementById('llm-modal').open === true, '#llm-modal opened from setup banner');
+    assert(document.getElementById('llm-api-key-input').type === 'password', '#llm-api-key-input is password field');
+    assert(document.getElementById('llm-api-base-input') !== null, '#llm-api-base-input present');
+    assert(document.getElementById('llm-modal-save-profile') !== null, '#llm-modal-save-profile present');
+    document.getElementById('llm-modal').close();
   } catch (err) {
     failures.push('exception: ' + String(err && err.stack ? err.stack : err));
   }

@@ -54,14 +54,22 @@
     sessionMenu: document.getElementById('session-menu'),
     llmConfigBtn: document.getElementById('llm-config-btn'),
     llmConfigValue: document.getElementById('llm-config-value'),
+    llmUnconfiguredBanner: document.getElementById('llm-unconfigured-banner'),
+    llmSetupOpenBtn: document.getElementById('llm-setup-open-btn'),
     llmModal: document.getElementById('llm-modal'),
     llmModalClose: document.getElementById('llm-modal-close'),
     llmModalCancel: document.getElementById('llm-modal-cancel'),
     llmModalApply: document.getElementById('llm-modal-apply'),
+    llmModalSaveProfile: document.getElementById('llm-modal-save-profile'),
     llmProfileList: document.getElementById('llm-profile-list'),
     llmProviderSelect: document.getElementById('llm-provider-select'),
     llmEffortSelect: document.getElementById('llm-effort-select'),
     llmModelInput: document.getElementById('llm-model-input'),
+    llmApiBaseInput: document.getElementById('llm-api-base-input'),
+    llmApiKeyInput: document.getElementById('llm-api-key-input'),
+    llmAllowCustomHost: document.getElementById('llm-allow-custom-host'),
+    llmProfileIdInput: document.getElementById('llm-profile-id-input'),
+    llmApiKeyEnvInput: document.getElementById('llm-api-key-env-input'),
     llmModalStatus: document.getElementById('llm-modal-status'),
     modeBtn: document.getElementById('mode-btn'),
     sandboxPill: document.getElementById('sandbox-pill'),
@@ -1426,25 +1434,40 @@
   });
   dom.agentDialogClose.addEventListener('click', () => dom.agentDialog.close());
 
-  // LLM target selector (`SDD-03` Fase 4): el objetivo sale del snapshot SSE
-  // (fuente live `LlmProfileHandle`); los cambios se aplican con los slash
-  // estándar por `/api/v1/command` — sin endpoints nuevos, sellado en
-  // ONYXTR2 por el mismo túnel que la TUI.
+  // Centralized LLM Setup & Profile Manager (`add-llm-setup-manager`):
+  // Session API keys go strictly to POST /api/v1/llm/config (RAM only, never
+  // through /api/v1/command, never persisted to disk, never returned in state).
   let llmProfilesKey = '';
+  let llmAutoOpenedOnce = false;
+
   function llmProfilesKeyOf(s) {
     const p = Array.isArray(s.profiles) ? s.profiles : [];
-    // `s.profile_id` en la clave: si cambia el perfil activo (hot-swap con
-    // el modal abierto) se refresca el resaltado `.is-focused`.
     return (
-      `${s.profile_id || ''}|` +
+      `${s.llm_configured === false ? 0 : 1}|${s.profile_id || ''}|` +
       p
-        .map((x) => `${x.id}|${x.provider}|${x.model}|${x.effort}|${x.available ? 1 : 0}|${x.unavailable_reason || ''}`)
+        .map(
+          (x) =>
+            `${x.id}|${x.provider}|${x.model}|${x.effort}|${x.api_base || ''}|${x.available ? 1 : 0}|${x.unavailable_reason || ''}`
+        )
         .join(';')
     );
   }
 
+  async function postLlmConfig(payload) {
+    const res = await fetch('/api/v1/llm/config', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
   function renderLlmProfiles(s) {
-    // Idempotente: no reconstruir si los datos de perfiles no cambiaron.
     const key = llmProfilesKeyOf(s);
     if (key === llmProfilesKey) return;
     llmProfilesKey = key;
@@ -1453,106 +1476,212 @@
     if (profiles.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'dialog-sub';
-      empty.textContent = 'No registered profiles — using the CLI startup target.';
+      empty.textContent =
+        s.llm_configured === false
+          ? 'No profiles registered yet. Configure a provider below or save a reusable profile.'
+          : 'No registered profiles — using the active session target.';
       dom.llmProfileList.append(empty);
       return;
     }
     for (const p of profiles) {
+      const row = document.createElement('div');
+      row.className = 'llm-profile-row';
+
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'agent-row-btn llm-profile-btn';
-      if (p.id === s.profile_id) btn.classList.add('is-focused');
+      if (p.id === s.profile_id && s.llm_configured !== false) btn.classList.add('is-focused');
       const title = document.createElement('span');
       title.className = 'agent-row-title';
-      title.textContent = p.id;
+      title.textContent = p.id + (p.available ? '' : ' (needs key)');
       const meta = document.createElement('span');
       meta.className = 'agent-row-goal';
-      meta.textContent = `${p.provider}/${p.model} · effort:${p.effort}`;
+      meta.textContent =
+        `${p.provider}/${p.model} · effort:${p.effort}` + (p.api_base ? ` · ${p.api_base}` : '');
       btn.append(title, meta);
       if (!p.available) {
-        btn.disabled = true;
-        btn.title = p.unavailable_reason || 'Profile unavailable';
+        btn.title = (p.unavailable_reason || 'Needs API key') + ' — click to load into form';
+        btn.addEventListener('click', () => {
+          dom.llmProviderSelect.value = p.provider || '';
+          dom.llmModelInput.value = p.model || '';
+          dom.llmEffortSelect.value = p.effort || 'auto';
+          if (dom.llmApiBaseInput) dom.llmApiBaseInput.value = p.api_base || '';
+          if (dom.llmProfileIdInput) dom.llmProfileIdInput.value = p.id || '';
+          dom.llmModalStatus.textContent =
+            'Loaded profile into form. Enter a session API key (RAM only) and click Apply.';
+          if (dom.llmApiKeyInput) dom.llmApiKeyInput.focus();
+        });
       } else {
         btn.addEventListener('click', () => {
-          applyLlmCommands([`/profile ${p.id}`]);
+          dom.llmModalStatus.textContent = '';
+          postLlmConfig({ action: 'select_profile', profile_id: p.id })
+            .then(() => {
+              if (dom.llmModal.open) dom.llmModal.close();
+            })
+            .catch((err) => {
+              dom.llmModalStatus.textContent = err.message;
+            });
         });
       }
-      dom.llmProfileList.append(btn);
-    }
-  }
+      row.append(btn);
 
-  function syncLlmProviderAvailability(s) {
-    const providers = Array.isArray(s.available_providers) ? s.available_providers : null;
-    for (const opt of dom.llmProviderSelect.options) {
-      opt.disabled = !!(providers && providers.length) && !providers.includes(opt.value);
-    }
-  }
-
-  // Solo al abrir el modal: puebla provider/effort/modelo desde el snapshot
-  // actual (con la sesión en reposo no hay push SSE que lo haga).
-  function populateLlmModalInputs(s) {
-    dom.llmProviderSelect.value = s.provider || 'gemini';
-    dom.llmEffortSelect.value = s.effort || 'auto';
-    dom.llmModelInput.value = s.model || '';
-  }
-
-  function renderLlmModal(s) {
-    dom.llmConfigValue.textContent =
-      `${s.provider ? `${s.provider}/${s.model || 'model'}` : (s.model || 'model')} · effort:${s.effort || 'auto'}`;
-    if (!dom.llmModal.open) return;
-    renderLlmProfiles(s);
-    syncLlmProviderAvailability(s);
-  }
-
-  async function applyLlmCommands(commands) {
-    for (const c of commands) {
-      try {
-        await sendCommand(c);
-      } catch (_) {
-        if (dom.llmModal.open) dom.llmModalStatus.textContent = `Command failed: ${c}`;
-        return;
+      if (p.id !== 'default') {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'icon-btn llm-profile-del';
+        delBtn.setAttribute('aria-label', `Delete profile ${p.id}`);
+        delBtn.title = `Remove profile ${p.id} from ~/.onyx/config.toml`;
+        delBtn.textContent = '✕';
+        delBtn.addEventListener('click', () => {
+          postLlmConfig({ action: 'delete_profile', profile_id: p.id })
+            .then(() => {
+              dom.llmModalStatus.textContent = `Removed profile ${p.id}.`;
+            })
+            .catch((err) => {
+              dom.llmModalStatus.textContent = err.message;
+            });
+        });
+        row.append(delBtn);
       }
-    }
-    if (dom.llmModal.open) {
-      dom.llmModalStatus.textContent = '';
-      dom.llmModal.close();
+      dom.llmProfileList.append(row);
     }
   }
 
-  dom.llmConfigBtn.addEventListener('click', () => {
-    if (!state) return;
+  function syncLlmProviderAvailability() {
+    // All providers remain selectable so users can supply a RAM-only session key or local endpoint.
+    for (const opt of dom.llmProviderSelect.options) {
+      opt.disabled = false;
+    }
+  }
+
+  function populateLlmModalInputs(s) {
+    dom.llmProviderSelect.value = s.llm_configured === false ? '' : (s.provider || '');
+    dom.llmEffortSelect.value = s.effort || 'auto';
+    dom.llmModelInput.value = s.llm_configured === false ? '' : (s.model || '');
+    if (dom.llmApiBaseInput) dom.llmApiBaseInput.value = s.llm_api_base || '';
+    if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+    if (dom.llmAllowCustomHost) dom.llmAllowCustomHost.checked = false;
+  }
+
+  function openLlmSetupModal(returnEl) {
+    const s = state || { llm_configured: false, profiles: [] };
     closePopover(dom.sessionMenu, false);
     llmProfilesKey = '';
     dom.llmModalStatus.textContent = '';
     dom.llmModalApply.disabled = false;
-    openModalFrom(dom.llmModal, dom.sessionBtn);
-    populateLlmModalInputs(state);
-    syncLlmProviderAvailability(state);
-    renderLlmProfiles(state);
-  });
+    openModalFrom(dom.llmModal, returnEl || dom.sessionBtn);
+    populateLlmModalInputs(s);
+    syncLlmProviderAvailability();
+    renderLlmProfiles(s);
+  }
+
+  function renderLlmModal(s) {
+    const isConfigured = s.llm_configured !== false;
+    if (!isConfigured) {
+      dom.llmConfigValue.textContent = 'Not configured';
+      if (dom.llmUnconfiguredBanner) dom.llmUnconfiguredBanner.classList.remove('hidden');
+      if (
+        !llmAutoOpenedOnce &&
+        !dom.llmModal.open &&
+        !dom.loginDialog.open &&
+        !window.__ONYX_CHAT_NO_AUTO_CONNECT
+      ) {
+        llmAutoOpenedOnce = true;
+        openLlmSetupModal(dom.llmSetupOpenBtn || dom.sessionBtn);
+      }
+    } else {
+      dom.llmConfigValue.textContent =
+        `${s.provider ? `${s.provider}/${s.model || 'model'}` : (s.model || 'model')} · effort:${s.effort || 'auto'}`;
+      if (dom.llmUnconfiguredBanner) dom.llmUnconfiguredBanner.classList.add('hidden');
+    }
+    if (!dom.llmModal.open) return;
+    renderLlmProfiles(s);
+    syncLlmProviderAvailability();
+  }
+
+  dom.llmConfigBtn.addEventListener('click', () => openLlmSetupModal(dom.sessionBtn));
+  if (dom.llmSetupOpenBtn) {
+    dom.llmSetupOpenBtn.addEventListener('click', () => openLlmSetupModal(dom.llmSetupOpenBtn));
+  }
   dom.llmModalClose.addEventListener('click', () => dom.llmModal.close());
   dom.llmModalCancel.addEventListener('click', () => dom.llmModal.close());
-  dom.llmModal.addEventListener('close', () => { llmProfilesKey = ''; });
+  dom.llmModal.addEventListener('close', () => {
+    llmProfilesKey = '';
+    if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+  });
+
   dom.llmModalApply.addEventListener('click', () => {
-    if (!state) return;
-    const s = state;
-    const commands = [];
-    const provider = dom.llmProviderSelect.value;
-    const effort = dom.llmEffortSelect.value;
-    const model = dom.llmModelInput.value.trim();
-    // Solo los campos modificados — cada uno es un slash estándar.
-    if (provider && provider !== s.provider) commands.push(`/provider ${provider}`);
-    if (model && model !== s.model) commands.push(`/model ${model}`);
-    if (effort && effort !== (s.effort || 'auto')) commands.push(`/effort ${effort}`);
-    if (commands.length === 0) {
-      dom.llmModalStatus.textContent = 'No changes to apply.';
+    const provider = dom.llmProviderSelect.value.trim();
+    if (!provider) {
+      dom.llmModalStatus.textContent = 'Please select a provider first.';
+      dom.llmProviderSelect.focus();
       return;
     }
+    const payload = {
+      action: 'configure',
+      provider,
+      model: dom.llmModelInput.value.trim(),
+      effort: dom.llmEffortSelect.value,
+      api_base: dom.llmApiBaseInput ? dom.llmApiBaseInput.value.trim() : '',
+      api_key: dom.llmApiKeyInput ? dom.llmApiKeyInput.value : '',
+      api_key_env: dom.llmApiKeyEnvInput ? dom.llmApiKeyEnvInput.value.trim() : '',
+      allow_custom_auth_host: Boolean(dom.llmAllowCustomHost && dom.llmAllowCustomHost.checked),
+    };
     dom.llmModalApply.disabled = true;
-    applyLlmCommands(commands).finally(() => {
-      dom.llmModalApply.disabled = false;
-    });
+    dom.llmModalStatus.textContent = '';
+    postLlmConfig(payload)
+      .then(() => {
+        if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+        if (dom.llmModal.open) dom.llmModal.close();
+      })
+      .catch((err) => {
+        dom.llmModalStatus.textContent = err.message;
+      })
+      .finally(() => {
+        dom.llmModalApply.disabled = false;
+      });
   });
+
+  if (dom.llmModalSaveProfile) {
+    dom.llmModalSaveProfile.addEventListener('click', () => {
+      const provider = dom.llmProviderSelect.value.trim();
+      const profileId = dom.llmProfileIdInput ? dom.llmProfileIdInput.value.trim() : '';
+      if (!provider) {
+        dom.llmModalStatus.textContent = 'Select a provider before saving a profile.';
+        dom.llmProviderSelect.focus();
+        return;
+      }
+      if (!profileId) {
+        dom.llmModalStatus.textContent = 'Enter a lowercase profile ID (e.g. local-ollama).';
+        if (dom.llmProfileIdInput) dom.llmProfileIdInput.focus();
+        return;
+      }
+      const payload = {
+        action: 'save_profile',
+        profile_id: profileId,
+        provider,
+        model: dom.llmModelInput.value.trim(),
+        effort: dom.llmEffortSelect.value,
+        api_base: dom.llmApiBaseInput ? dom.llmApiBaseInput.value.trim() : '',
+        api_key: dom.llmApiKeyInput ? dom.llmApiKeyInput.value : '',
+        api_key_env: dom.llmApiKeyEnvInput ? dom.llmApiKeyEnvInput.value.trim() : '',
+        allow_custom_auth_host: Boolean(dom.llmAllowCustomHost && dom.llmAllowCustomHost.checked),
+      };
+      dom.llmModalSaveProfile.disabled = true;
+      dom.llmModalStatus.textContent = '';
+      postLlmConfig(payload)
+        .then(() => {
+          if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+          dom.llmModalStatus.textContent = `Saved profile "${profileId}" metadata to ~/.onyx/config.toml (API key was NOT saved).`;
+        })
+        .catch((err) => {
+          dom.llmModalStatus.textContent = err.message;
+        })
+        .finally(() => {
+          dom.llmModalSaveProfile.disabled = false;
+        });
+    });
+  }
 
   // Workspace Trust Dialog
   dom.trustPill.addEventListener('click', () => openModalFrom(dom.trustDialog, dom.trustPill));
@@ -1952,6 +2081,7 @@
   let lastSubagentsSig = null;
 
   function renderState(s) {
+    state = s;
     renderLlmModal(s);
     const mode = s.mode || 'BUILD';
     dom.modeBtn.textContent = `Mode: ${mode}`;

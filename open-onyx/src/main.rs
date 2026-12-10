@@ -1041,6 +1041,107 @@ fn resolve_llm_config(
     }
 }
 
+/// Resolución interactiva para `openonyx chat` y `openonyx serve`
+/// (`add-llm-setup-manager`):
+/// - Si el usuario especificó `--provider` o `ONYX_PROVIDER`, aplica la misma
+///   resolución estricta que [`resolve_llm_config`].
+/// - Si no especificó proveedor, busca primero un perfil `[[llm_profiles]]`
+///   disponible, o un proveedor cuyas credenciales de entorno existan realmente
+///   (`GEMINI_API_KEY`, `OPENAI_API_KEY`/`OPENAI_API_BASE`, `ANTHROPIC_API_KEY`).
+/// - Si no hay nada configurado, **no asume Gemini ni falla al arrancar**:
+///   devuelve `None` para iniciar en estado `unconfigured` con el menú de
+///   configuración centralizado.
+fn resolve_llm_config_interactive(
+    cli: &CliArgs,
+    workspace: &Path,
+    profiles: &[onyx_workspace::LlmProfileConfig],
+) -> Result<(Option<LlmConfig>, LlmTimeouts, String), Box<dyn std::error::Error>> {
+    let timeouts = resolve_llm_timeouts(cli);
+    let project_instructions = load_project_instructions(workspace);
+    let allow_custom_auth_host = cli.allow_custom_auth_host || allow_custom_auth_host_from_env();
+
+    let explicit_provider = cli.provider.is_some()
+        || env::var("ONYX_PROVIDER")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+    if explicit_provider {
+        let cfg = resolve_llm_config(cli, workspace)?;
+        return Ok((Some(cfg), timeouts, project_instructions));
+    }
+
+    // 1. Si hay algún perfil `[[llm_profiles]]` ya disponible en el entorno, usarlo.
+    let probe = LlmProfileHandle::new_unconfigured(
+        profiles,
+        allow_custom_auth_host,
+        project_instructions.clone(),
+    );
+    let first_available = probe
+        .public_snapshot()
+        .profiles
+        .into_iter()
+        .find(|p| p.available);
+    if let Some(entry) = first_available {
+        if let Ok(target) = probe.switch_profile(&entry.id) {
+            let mut cfg = llm_config_from_target(&target);
+            cfg.timeouts = timeouts;
+            if let Some(m) = cli
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.model = m.to_string();
+            }
+            if let Some(e) = cli.effort {
+                cfg.effort = Some(e);
+            }
+            return Ok((Some(cfg), timeouts, project_instructions));
+        }
+    }
+
+    // 2. Autodetección honesta de credenciales presentes en el entorno (sin
+    //    imponer Gemini por defecto si no existe GEMINI_API_KEY).
+    let detected = if env::var("GEMINI_API_KEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        Some(LlmProvider::Gemini)
+    } else if env::var("OPENAI_API_KEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+        || env::var("OPENAI_API_BASE")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+        || env::var("OPENAI_BASE_URL")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        Some(LlmProvider::OpenAi)
+    } else if env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        Some(LlmProvider::Anthropic)
+    } else if cli
+        .api_base
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        Some(LlmProvider::OpenAi)
+    } else {
+        None
+    };
+
+    if let Some(provider) = detected {
+        let mut cli_with_provider = cli.clone();
+        cli_with_provider.provider = Some(provider);
+        let cfg = resolve_llm_config(&cli_with_provider, workspace)?;
+        return Ok((Some(cfg), timeouts, project_instructions));
+    }
+
+    Ok((None, timeouts, project_instructions))
+}
+
 /// Configuración LLM **leniente** para `replay`/`rewind --transcript`
 /// (`SDD-03` Fase 2): no se hace ninguna llamada LLM — solo se debe reproducir el
 /// estado modal `ws.llm.*`. Misma precedencia que [`resolve_llm_config`]
@@ -1358,15 +1459,32 @@ fn launch_interactive_chat(
                    (web UI) for non-interactive use";
         return Err(msg.to_string().into());
     }
-    let llm = resolve_llm_config(cli, &cli.workspace)?;
-    // `SDD-03` Fase 2: registro de perfiles + objetivo LLM dinámico (hot-swap en
-    // caliente). La telemetría se conmuta con `set_active_model` en cada cambio.
+    let (opt_llm, llm_timeouts, project_instructions) =
+        resolve_llm_config_interactive(cli, &cli.workspace, policy.llm_profiles())?;
+    // `SDD-03` Fase 2 + `add-llm-setup-manager`: registro de perfiles + objetivo LLM
+    // dinámico (arranca `unconfigured` si no se especificó ningún provider/perfil).
     let allow_custom_auth_host = cli.allow_custom_auth_host || allow_custom_auth_host_from_env();
-    let profile_handle = LlmProfileHandle::new(&llm, policy.llm_profiles(), allow_custom_auth_host);
+    let profile_handle = match &opt_llm {
+        Some(llm) => LlmProfileHandle::new(llm, policy.llm_profiles(), allow_custom_auth_host),
+        None => LlmProfileHandle::new_unconfigured(
+            policy.llm_profiles(),
+            allow_custom_auth_host,
+            project_instructions,
+        ),
+    };
     let startup_target = profile_handle.active_target();
-    let ctx_cfg = TieredContextConfig::for_model(&startup_target.model);
-    let telemetry =
-        SessionTelemetryHandle::new(&startup_target.model, startup_target.is_local_endpoint);
+    let startup_model = if profile_handle.is_configured() {
+        startup_target.model.clone()
+    } else {
+        "unconfigured".to_string()
+    };
+    let startup_effort = if profile_handle.is_configured() {
+        startup_target.effort
+    } else {
+        None
+    };
+    let ctx_cfg = TieredContextConfig::for_model(&startup_model);
+    let telemetry = SessionTelemetryHandle::new(&startup_model, startup_target.is_local_endpoint);
     let checkpoints = PendingCheckpoints::default();
     let chat_config = AgentConfig {
         default_max_steps: cli.max_steps.unwrap_or(128),
@@ -1432,7 +1550,7 @@ fn launch_interactive_chat(
             .as_ref()
             .map(|p| p.active_snapshot_dir.as_path()),
         auto_save,
-        Some(&llm.model),
+        Some(&startup_model),
         None,
         SystemTime::now(),
     );
@@ -1455,7 +1573,8 @@ fn launch_interactive_chat(
     let pending_notes = PendingSystemNotes::new();
     let mode_handle = WorkspaceModeHandle::new(WorkspaceMode::Build);
     let bridge_ready = Arc::new(AtomicBool::new(false));
-    let sub_llm = llm.clone();
+    let mut sub_llm = llm_config_from_target(&startup_target);
+    sub_llm.timeouts = llm_timeouts;
     // Los workers de subagente no llaman a `spawn_subagent` (sin recursión): sin driver ids
     // ni MCP (los subagentes no reciben tools `mcp__*` en su spec).
     let sub_factory: ResponderFactory =
@@ -1463,7 +1582,7 @@ fn launch_interactive_chat(
     let sub_manager = SubagentManager::new(policy.clone(), 1, sub_factory)
         .with_pinned_responder_factory(pin_subagent_responder_factory(
             profile_handle.clone(),
-            llm.timeouts,
+            llm_timeouts,
         ))
         .with_max_concurrent(resolve_max_subagents(cli.max_subagents))
         .with_ready_flag(Arc::clone(&bridge_ready))
@@ -1542,7 +1661,7 @@ fn launch_interactive_chat(
         .with_stream_preview(stream_preview.clone())
         .with_telemetry(telemetry.clone())
         .with_context_config(ctx_cfg)
-        .with_model_info(llm.model.clone(), llm.effort)
+        .with_model_info(startup_model.clone(), startup_effort)
         .with_llm_profile(profile_handle.clone())
         .with_session_storage(resolved_storage.session_label.clone(), shared_store.clone())
         .with_subagents(sub_handle.clone())
@@ -1610,7 +1729,7 @@ fn launch_interactive_chat(
         .with_time_debug(time_debug.clone())
         .with_external_driver_ids(driver_ids.to_vec())
         .with_mcp_schemas(Arc::clone(mcp_schemas))
-        .with_llm_timeouts(llm.timeouts)
+        .with_llm_timeouts(llm_timeouts)
         .with_restore_epoch(Arc::clone(&restore_epoch))
         .wrapping(sub_driver),
     );
@@ -1649,14 +1768,31 @@ fn launch_web_serve(
     // esperar Ctrl+C, por si el modo raw del terminal quedó activo (p. ej.
     // un TUI previo en el mismo proceso); en `serve` normalmente es un no-op.
     let _ = crossterm::terminal::disable_raw_mode();
-    let llm = resolve_llm_config(cli, &cli.workspace)?;
-    // `SDD-03` Fase 2: registro de perfiles + objetivo LLM dinámico (hot-swap en
-    // caliente), idéntico a `launch_interactive_chat`.
+    let (opt_llm, llm_timeouts, project_instructions) =
+        resolve_llm_config_interactive(cli, &cli.workspace, policy.llm_profiles())?;
+    // `SDD-03` Fase 2 + `add-llm-setup-manager`: registro de perfiles + objetivo LLM
+    // dinámico (arranca `unconfigured` si no se especificó ningún provider/perfil).
     let allow_custom_auth_host = cli.allow_custom_auth_host || allow_custom_auth_host_from_env();
-    let profile_handle = LlmProfileHandle::new(&llm, policy.llm_profiles(), allow_custom_auth_host);
+    let profile_handle = match &opt_llm {
+        Some(llm) => LlmProfileHandle::new(llm, policy.llm_profiles(), allow_custom_auth_host),
+        None => LlmProfileHandle::new_unconfigured(
+            policy.llm_profiles(),
+            allow_custom_auth_host,
+            project_instructions,
+        ),
+    };
     let startup_target = profile_handle.active_target();
-    let telemetry =
-        SessionTelemetryHandle::new(&startup_target.model, startup_target.is_local_endpoint);
+    let startup_model = if profile_handle.is_configured() {
+        startup_target.model.clone()
+    } else {
+        "unconfigured".to_string()
+    };
+    let startup_effort = if profile_handle.is_configured() {
+        startup_target.effort
+    } else {
+        None
+    };
+    let telemetry = SessionTelemetryHandle::new(&startup_model, startup_target.is_local_endpoint);
     let checkpoints = PendingCheckpoints::default();
     let serve_config = AgentConfig {
         default_max_steps: cli.max_steps.unwrap_or(128),
@@ -1716,7 +1852,7 @@ fn launch_web_serve(
             .as_ref()
             .map(|p| p.active_snapshot_dir.as_path()),
         auto_save,
-        Some(&llm.model),
+        Some(&startup_model),
         None,
         SystemTime::now(),
     );
@@ -1739,7 +1875,8 @@ fn launch_web_serve(
     let pending_notes = PendingSystemNotes::new();
     let mode_handle = WorkspaceModeHandle::new(WorkspaceMode::Build);
     let bridge_ready = Arc::new(AtomicBool::new(false));
-    let sub_llm = llm.clone();
+    let mut sub_llm = llm_config_from_target(&startup_target);
+    sub_llm.timeouts = llm_timeouts;
     // Los workers de subagente no llaman a `spawn_subagent` (sin recursión): sin driver ids
     // ni MCP (los subagentes no reciben tools `mcp__*` en su spec).
     let sub_factory: ResponderFactory =
@@ -1747,7 +1884,7 @@ fn launch_web_serve(
     let sub_manager = SubagentManager::new(policy.clone(), 1, sub_factory)
         .with_pinned_responder_factory(pin_subagent_responder_factory(
             profile_handle.clone(),
-            llm.timeouts,
+            llm_timeouts,
         ))
         .with_max_concurrent(resolve_max_subagents(cli.max_subagents))
         .with_ready_flag(Arc::clone(&bridge_ready))
@@ -1817,7 +1954,7 @@ fn launch_web_serve(
     .with_workspace_vocab(ws_vocab)
     .with_stream_preview(stream_preview.clone())
     .with_telemetry(telemetry.clone())
-    .with_model_info(llm.model.clone(), llm.effort)
+    .with_model_info(startup_model.clone(), startup_effort)
     .with_llm_profile(profile_handle.clone())
     .with_session_storage(resolved_storage.session_label.clone(), shared_store.clone())
     // `SDD-07` Fase 4A: paridad TimeFreeze en Web — el mismo estado del
@@ -1844,11 +1981,17 @@ fn launch_web_serve(
     println!("=== openOnyx Web UI (`serve`) ===");
     println!("  URL:        http://{bound}/");
     println!("  Workspace:  {}", cli.workspace.display());
-    println!(
-        "  Model:      {} (effort: {})",
-        llm.model,
-        llm.effort.map(ReasoningEffort::as_str).unwrap_or("auto")
-    );
+    if profile_handle.is_configured() {
+        println!(
+            "  Model:      {} (effort: {})",
+            startup_model,
+            startup_effort
+                .map(ReasoningEffort::as_str)
+                .unwrap_or("auto")
+        );
+    } else {
+        println!("  Model:      not configured (open Session -> LLM in the browser to configure)");
+    }
     println!("  Trust:      {}", policy.trust.status_label());
     if web_cfg.generated_key {
         println!(
@@ -1933,7 +2076,7 @@ fn launch_web_serve(
         .with_time_debug(time_debug.clone())
         .with_external_driver_ids(driver_ids.to_vec())
         .with_mcp_schemas(Arc::clone(mcp_schemas))
-        .with_llm_timeouts(llm.timeouts)
+        .with_llm_timeouts(llm_timeouts)
         .with_restore_epoch(Arc::clone(&restore_epoch))
         .wrapping(sub_driver),
     );

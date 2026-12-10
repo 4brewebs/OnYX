@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 use crate::context::{ReasoningEffort, SessionTelemetryHandle};
 use crate::gemini::StreamPreviewHandle;
 use crate::graph_proj::{CachedGraphProjection, project_graph};
-use crate::llm_profile::{LlmProfileHandle, LlmProvider};
+use crate::llm_profile::{
+    LlmProfileHandle, LlmProvider, SessionLlmSetup, delete_profile_metadata_from_path,
+    save_profile_metadata_to_path, user_global_config_path, validate_api_base,
+};
 use crate::pack::SharedPackStore;
 use crate::session::UiIdlePump;
 use crate::subagent::{
@@ -488,6 +491,7 @@ pub struct WebLlmProfileSnapshot {
     pub provider: String,
     pub model: String,
     pub effort: String,
+    pub api_base: Option<String>,
     pub available: bool,
     pub unavailable_reason: Option<String>,
 }
@@ -538,6 +542,11 @@ pub struct WebStateSnapshot {
     /// arranque estático y listas vacías.
     pub profile_id: String,
     pub provider: String,
+    /// `add-llm-setup-manager`: `false` cuando `serve` arrancó sin credenciales/perfil
+    /// (sin proveedor por defecto). Solo metadatos; **jamás** incluye `api_key`.
+    pub llm_configured: bool,
+    pub llm_api_base: Option<String>,
+    pub llm_has_key: bool,
     pub profiles: Vec<WebLlmProfileSnapshot>,
     pub available_providers: Vec<String>,
     pub vault_label: Option<String>,
@@ -1026,6 +1035,10 @@ struct WebHub {
     /// caliente vía `with_session_storage`; `Mutex` porque el `WebDriver`
     /// se construye antes del vault).
     graph_snapshot_store: Mutex<Option<SharedPackStore>>,
+    /// `add-llm-setup-manager`: handle vivo del objetivo LLM y telemetría para
+    /// `POST /api/v1/llm/config` (fuera de `/api/v1/command` y del grafo).
+    llm_profile: Mutex<Option<LlmProfileHandle>>,
+    telemetry: Mutex<Option<SessionTelemetryHandle>>,
     /// Watcher de solo lectura de cambios del workspace (`onyx.web.workspace.v1`).
     workspace_watch: Arc<WorkspaceWatch>,
 }
@@ -1161,6 +1174,8 @@ impl WebHub {
             graph_cv: Condvar::new(),
             session_tick: Arc::new(AtomicU64::new(0)),
             graph_snapshot_store: Mutex::new(None),
+            llm_profile: Mutex::new(None),
+            telemetry: Mutex::new(None),
             workspace_watch,
         }))
     }
@@ -1773,7 +1788,10 @@ impl WebDriver {
 
     pub fn with_telemetry(self, telemetry: SessionTelemetryHandle) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.telemetry = telemetry;
+            inner.telemetry = telemetry.clone();
+        }
+        if let Ok(mut guard) = self.hub.telemetry.lock() {
+            *guard = Some(telemetry);
         }
         self
     }
@@ -1796,7 +1814,10 @@ impl WebDriver {
     /// arranque estático de [`WebDriver::with_model_info`].
     pub fn with_llm_profile(self, profile: LlmProfileHandle) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.llm_profile = Some(profile);
+            inner.llm_profile = Some(profile.clone());
+        }
+        if let Ok(mut guard) = self.hub.llm_profile.lock() {
+            *guard = Some(profile);
         }
         self
     }
@@ -2255,38 +2276,54 @@ impl WebRuntimeInner {
             .llm_profile
             .as_ref()
             .map(|handle| handle.public_snapshot());
-        let (profile_id, provider, model, effort, profiles, available_providers) =
-            match llm.as_ref() {
-                Some(s) => (
-                    s.active_profile_id.clone(),
-                    s.provider.clone(),
-                    s.model.clone(),
-                    s.effort.clone(),
-                    s.profiles
-                        .iter()
-                        .map(|e| WebLlmProfileSnapshot {
-                            id: e.id.clone(),
-                            provider: e.provider.clone(),
-                            model: e.model.clone(),
-                            effort: e.effort.clone(),
-                            available: e.available,
-                            unavailable_reason: e.unavailable_reason.clone(),
-                        })
-                        .collect(),
-                    s.available_providers.clone(),
-                ),
-                None => (
-                    String::from("default"),
-                    String::new(),
-                    self.model_name.clone(),
-                    self.reasoning_effort
-                        .map(ReasoningEffort::as_str)
-                        .unwrap_or("auto")
-                        .to_string(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-            };
+        let (
+            llm_configured,
+            profile_id,
+            provider,
+            model,
+            effort,
+            llm_api_base,
+            llm_has_key,
+            profiles,
+            available_providers,
+        ) = match llm.as_ref() {
+            Some(s) => (
+                s.configured,
+                s.active_profile_id.clone(),
+                s.provider.clone(),
+                s.model.clone(),
+                s.effort.clone(),
+                s.api_base.clone(),
+                s.has_api_key,
+                s.profiles
+                    .iter()
+                    .map(|e| WebLlmProfileSnapshot {
+                        id: e.id.clone(),
+                        provider: e.provider.clone(),
+                        model: e.model.clone(),
+                        effort: e.effort.clone(),
+                        api_base: e.api_base.clone(),
+                        available: e.available,
+                        unavailable_reason: e.unavailable_reason.clone(),
+                    })
+                    .collect(),
+                s.available_providers.clone(),
+            ),
+            None => (
+                true,
+                String::from("default"),
+                String::new(),
+                self.model_name.clone(),
+                self.reasoning_effort
+                    .map(ReasoningEffort::as_str)
+                    .unwrap_or("auto")
+                    .to_string(),
+                None,
+                false,
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
         // `SDD-07` Fase 4A: paridad TimeFreeze. `agents` ya proyecta el
         // `preview_graph(cursor)` (0 reconstrucción en JS); `pending_revert_files`
         // sale de `live_effects` (grafo vivo) y `bench_hint` es la sinergia
@@ -2316,6 +2353,9 @@ impl WebRuntimeInner {
             effort,
             profile_id,
             provider,
+            llm_configured,
+            llm_api_base,
+            llm_has_key,
             profiles,
             available_providers,
             vault_label: self.active_session_label(),
@@ -3763,6 +3803,267 @@ fn dispatch_http_request<W: Write>(
                 br#"{"ok":true}"#,
                 &base_extra,
             )?;
+            Ok(None)
+        }
+        ("POST", "/api/v1/llm/config") => {
+            #[derive(Deserialize)]
+            struct LlmConfigRequest {
+                action: String,
+                #[serde(default)]
+                profile_id: Option<String>,
+                #[serde(default)]
+                provider: Option<String>,
+                #[serde(default)]
+                model: Option<String>,
+                #[serde(default)]
+                effort: Option<String>,
+                #[serde(default)]
+                api_base: Option<String>,
+                /// RAM-only session credential; NEVER written to disk, logs,
+                /// ticks, snapshots, or returned in any HTTP response.
+                #[serde(default)]
+                api_key: Option<String>,
+                /// Optional environment variable NAME for saved profiles.
+                #[serde(default)]
+                api_key_env: Option<String>,
+                #[serde(default)]
+                allow_custom_auth_host: bool,
+            }
+            let parsed: LlmConfigRequest = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => {
+                    write_json_error(
+                        out,
+                        400,
+                        "Bad Request",
+                        "invalid JSON body for /api/v1/llm/config",
+                        &base_extra,
+                    )?;
+                    return Ok(None);
+                }
+            };
+            let handle = hub.llm_profile.lock().ok().and_then(|g| g.clone());
+            let Some(handle) = handle else {
+                write_json_error(
+                    out,
+                    503,
+                    "Service Unavailable",
+                    "LLM profile manager is not attached to this session",
+                    &base_extra,
+                )?;
+                return Ok(None);
+            };
+            let update_telemetry = |target: &crate::llm_profile::ResolvedLlmTarget| {
+                if let Ok(g) = hub.telemetry.lock() {
+                    if let Some(tel) = g.as_ref() {
+                        tel.set_active_model(&target.model, target.is_local_endpoint);
+                    }
+                }
+            };
+
+            let result: Result<serde_json::Value, String> = match parsed.action.trim() {
+                "select_profile" => {
+                    let id = parsed.profile_id.as_deref().unwrap_or("").trim();
+                    if id.is_empty() {
+                        Err("`profile_id` is required".to_string())
+                    } else {
+                        handle.switch_profile(id).map(|t| {
+                            update_telemetry(&t);
+                            serde_json::json!({
+                                "ok": true,
+                                "configured": true,
+                                "profile_id": t.profile_id,
+                                "provider": t.provider.as_str(),
+                                "model": t.model,
+                            })
+                        })
+                    }
+                }
+                "configure" => {
+                    let raw_prov = parsed.provider.as_deref().unwrap_or("");
+                    let provider = LlmProvider::parse(raw_prov);
+                    let effort = match parsed
+                        .effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    {
+                        Some(raw) => ReasoningEffort::parse(raw).map(Some),
+                        None => Ok(None),
+                    };
+                    match (provider, effort) {
+                        (Ok(provider), Ok(effort)) => {
+                            let model = parsed
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| provider.default_model().to_string());
+                            handle
+                                .configure_session_target(SessionLlmSetup {
+                                    provider,
+                                    model,
+                                    effort,
+                                    thinking_budget: None,
+                                    api_base: parsed.api_base.clone(),
+                                    api_key: parsed.api_key.clone(),
+                                    api_key_env: parsed.api_key_env.clone(),
+                                    allow_custom_auth_host: parsed.allow_custom_auth_host,
+                                    profile_id: parsed.profile_id.clone(),
+                                })
+                                .map(|t| {
+                                    update_telemetry(&t);
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "configured": true,
+                                        "profile_id": t.profile_id,
+                                        "provider": t.provider.as_str(),
+                                        "model": t.model,
+                                    })
+                                })
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
+                }
+                "save_profile" => {
+                    let id = parsed
+                        .profile_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let raw_prov = parsed.provider.as_deref().unwrap_or("");
+                    let provider = LlmProvider::parse(raw_prov);
+                    let effort_opt = parsed
+                        .effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                        .map(str::to_ascii_lowercase);
+                    match provider {
+                        Err(e) => Err(e),
+                        Ok(provider) => {
+                            let model = parsed
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| provider.default_model().to_string());
+                            let raw_base = parsed
+                                .api_base
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let validated_base = match &raw_base {
+                                Some(b) => validate_api_base(
+                                    provider,
+                                    b,
+                                    true,
+                                    parsed.allow_custom_auth_host,
+                                )
+                                .map(Some),
+                                None => Ok(None),
+                            };
+                            match validated_base {
+                                Err(e) => Err(e),
+                                Ok(api_base) => {
+                                    let api_key_env = parsed
+                                        .api_key_env
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    let prof = onyx_workspace::LlmProfileConfig {
+                                        id: id.clone(),
+                                        provider: provider.as_str().to_string(),
+                                        model: model.clone(),
+                                        effort: effort_opt.clone(),
+                                        api_base: api_base.clone(),
+                                        api_key_env: api_key_env.clone(),
+                                    };
+                                    match user_global_config_path() {
+                                        None => Err(
+                                            "cannot determine home directory for `~/.onyx/config.toml`"
+                                                .to_string(),
+                                        ),
+                                        Some(path) => {
+                                            save_profile_metadata_to_path(&path, &prof).map(|()| {
+                                                handle.upsert_profile_metadata(
+                                                    &prof,
+                                                    parsed.allow_custom_auth_host,
+                                                );
+                                                // If a RAM session key or env var is available, also activate it now.
+                                                let effort_enum = effort_opt
+                                                    .as_deref()
+                                                    .and_then(|e| ReasoningEffort::parse(e).ok());
+                                                if let Ok(t) = handle.configure_session_target(
+                                                    SessionLlmSetup {
+                                                        provider,
+                                                        model,
+                                                        effort: effort_enum,
+                                                        thinking_budget: None,
+                                                        api_base,
+                                                        api_key: parsed.api_key.clone(),
+                                                        api_key_env,
+                                                        allow_custom_auth_host: parsed
+                                                            .allow_custom_auth_host,
+                                                        profile_id: Some(id.clone()),
+                                                    },
+                                                ) {
+                                                    update_telemetry(&t);
+                                                }
+                                                serde_json::json!({
+                                                    "ok": true,
+                                                    "saved": true,
+                                                    "profile_id": id,
+                                                    "configured": handle.is_configured(),
+                                                })
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "delete_profile" => {
+                    let id = parsed.profile_id.as_deref().unwrap_or("").trim();
+                    match user_global_config_path() {
+                        None => {
+                            Err("cannot determine home directory for `~/.onyx/config.toml`"
+                                .to_string())
+                        }
+                        Some(path) => delete_profile_metadata_from_path(&path, id).map(|deleted| {
+                            handle.remove_profile_metadata(id);
+                            serde_json::json!({ "ok": true, "deleted": deleted })
+                        }),
+                    }
+                }
+                other => Err(format!(
+                    "unknown action `{other}` (expected `configure`, `select_profile`, `save_profile`, or `delete_profile`)"
+                )),
+            };
+
+            hub.input_cv.notify_all();
+            match result {
+                Ok(val) => {
+                    let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                    write_http_response(
+                        out,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        &base_extra,
+                    )?;
+                }
+                Err(msg) => {
+                    write_json_error(out, 400, "Bad Request", &msg, &base_extra)?;
+                }
+            }
             Ok(None)
         }
         _ => {
@@ -7375,5 +7676,81 @@ mod tests {
         };
         assert_eq!(v2, v1 + 1);
         assert_eq!(tick2, 6);
+    }
+
+    #[test]
+    fn llm_config_endpoint_configures_ram_session_without_leaking_key_in_state() {
+        let host = AgentHost::builder(1).build().unwrap();
+        let handle = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        let (driver, hub) = gb_driver(&host);
+        let driver = driver.with_llm_profile(handle.clone());
+        let token = hub.api_key.clone();
+
+        // Initially unconfigured.
+        driver
+            .inner
+            .lock()
+            .unwrap()
+            .publish_snapshot(host.graph(), true);
+        let (st0, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(st0.starts_with("HTTP/1.1 200 OK"), "{st0}");
+        assert!(st0.contains("\"llm_configured\":false"), "{st0}");
+
+        // Reject unofficial remote host with key when allow_custom_auth_host is false.
+        let bad_body = r#"{"action":"configure","provider":"openai","model":"gpt-4.1-mini","api_base":"https://evil.example/v1","api_key":"sk-ram-secret-999","allow_custom_auth_host":false}"#;
+        let (bad_res, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "POST /api/v1/llm/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            ),
+        );
+        assert!(bad_res.starts_with("HTTP/1.1 400 Bad Request"), "{bad_res}");
+        assert!(!handle.is_configured());
+
+        // Configure valid session target in RAM.
+        let ok_body = r#"{"action":"configure","provider":"openai","model":"gpt-4.1-mini","api_base":"http://127.0.0.1:11434/v1","api_key":"sk-ram-secret-999","effort":"medium"}"#;
+        let (ok_res, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "POST /api/v1/llm/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ),
+        );
+        assert!(ok_res.starts_with("HTTP/1.1 200 OK"), "{ok_res}");
+        assert!(
+            !ok_res.contains("sk-ram-secret-999"),
+            "response must never echo key"
+        );
+        assert!(handle.is_configured());
+
+        // Snapshot reflects configured=true and NEVER leaks the RAM key or api_key_env.
+        driver
+            .inner
+            .lock()
+            .unwrap()
+            .publish_snapshot(host.graph(), true);
+        let (st1, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert!(st1.starts_with("HTTP/1.1 200 OK"), "{st1}");
+        assert!(st1.contains("\"llm_configured\":true"), "{st1}");
+        assert!(st1.contains("\"llm_has_key\":true"), "{st1}");
+        assert!(
+            !st1.contains("sk-ram-secret-999"),
+            "state must never leak RAM api_key"
+        );
+        assert!(
+            !st1.contains("api_key_env"),
+            "state must never leak api_key_env"
+        );
     }
 }

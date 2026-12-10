@@ -2832,6 +2832,65 @@ html:has(dialog[open]) {
   padding: 0.38rem 0.95rem;
 }
 
+/* Centralized LLM Setup banner & modal helpers (`add-llm-setup-manager`) */
+.llm-setup-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-block-end: 0.55rem;
+  padding: 0.65rem 0.9rem;
+  border: 1px solid color-mix(in oklab, var(--accent) 42%, transparent);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: var(--radius-md);
+  background: color-mix(in oklab, var(--bg-surface) 92%, var(--accent-soft));
+  color: var(--ink-primary);
+  font-size: 0.84rem;
+}
+
+.llm-profile-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.35rem;
+}
+
+.llm-profile-row .llm-profile-btn {
+  flex: 1 1 auto;
+}
+
+.llm-profile-del {
+  flex: none;
+  min-inline-size: 34px;
+}
+
+.llm-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.llm-save-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.5rem 0.65rem;
+  background: color-mix(in oklab, var(--bg-surface) 88%, transparent);
+}
+
+.llm-save-details > summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.llm-save-details[open] > summary {
+  margin-block-end: 0.6rem;
+}
+
 @media (min-width: 60rem) {
   .workspace-shell[data-sidebar="closed"] .agent-banner {
     padding-inline: max(1.25rem, calc(50% - 26rem + 1.25rem));

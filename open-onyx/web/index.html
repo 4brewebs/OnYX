@@ -251,6 +251,10 @@
         </section>
 
         <footer class="composer-wrap">
+          <div id="llm-unconfigured-banner" class="llm-setup-banner hidden">
+            <span>No LLM configured — choose a provider, model, and session credentials (RAM only, zero telemetry).</span>
+            <button id="llm-setup-open-btn" type="button" class="btn btn-primary">Configure LLM</button>
+          </div>
           <div id="queue-bar" class="queue-bar hidden">
             <span id="queue-label" class="queue-label">queued: 0</span>
             <button id="queue-clear-btn" type="button" class="chip-btn">Clear queue</button>
@@ -393,16 +397,16 @@
     </div>
   </dialog>
 
-  <!-- Native modal dialog: LLM target selector (SDD-03 Fase 4) -->
+  <!-- Native modal dialog: Centralized LLM Setup & Profile Manager (`add-llm-setup-manager`) -->
   <dialog id="llm-modal" closedby="any" aria-labelledby="llm-modal-title">
     <div class="sr-only" data-sr aria-live="polite" aria-atomic="true"></div>
     <div class="dialog-body">
       <div class="dialog-head-row">
-        <h2 id="llm-modal-title">LLM target</h2>
+        <h2 id="llm-modal-title">LLM Setup &amp; Profiles</h2>
         <button id="llm-modal-close" type="button" class="icon-btn" aria-label="Close">✕</button>
       </div>
       <p class="dialog-sub">
-        Applied through standard slash commands, sealed on the tick boundary (same tunnel as the TUI).
+        Configure any provider, endpoint, or profile for this session. API keys stay strictly in session RAM — never written to disk, ticks, transcripts, or snapshots.
       </p>
       <div>
         <p class="field-label" id="llm-profiles-label">Registered profiles</p>
@@ -412,8 +416,9 @@
         <div class="llm-field">
           <label class="field-label" for="llm-provider-select">Provider</label>
           <select id="llm-provider-select" class="text-input">
+            <option value="">Select provider…</option>
             <option value="gemini">gemini</option>
-            <option value="openai">openai</option>
+            <option value="openai">openai (or compatible local)</option>
             <option value="anthropic">anthropic</option>
           </select>
         </div>
@@ -432,16 +437,72 @@
             id="llm-model-input"
             class="text-input"
             type="text"
-            placeholder="model name"
+            placeholder="e.g. gpt-4.1-mini, gemini-2.5-pro, claude-sonnet-4-5"
             spellcheck="false"
             autocomplete="off"
           >
         </div>
+        <div class="llm-field llm-field-wide">
+          <label class="field-label" for="llm-api-base-input">Endpoint / API Base (optional)</label>
+          <input
+            id="llm-api-base-input"
+            class="text-input"
+            type="url"
+            placeholder="Official default, or e.g. http://127.0.0.1:11434/v1"
+            spellcheck="false"
+            autocomplete="off"
+          >
+        </div>
+        <div class="llm-field llm-field-wide">
+          <label class="field-label" for="llm-api-key-input">Session API Key (RAM only — never saved)</label>
+          <input
+            id="llm-api-key-input"
+            class="text-input"
+            type="password"
+            placeholder="Leave empty to use env var or local endpoint"
+            spellcheck="false"
+            autocomplete="off"
+          >
+        </div>
+        <label class="llm-checkbox-row llm-field-wide">
+          <input id="llm-allow-custom-host" type="checkbox">
+          <span>Allow sending API key to a custom remote endpoint</span>
+        </label>
       </div>
+      <details id="llm-save-profile-details" class="llm-save-details">
+        <summary>Save as reusable profile in ~/.onyx/config.toml (metadata only, no API key)</summary>
+        <div class="llm-fields">
+          <div class="llm-field">
+            <label class="field-label" for="llm-profile-id-input">Profile ID</label>
+            <input
+              id="llm-profile-id-input"
+              class="text-input"
+              type="text"
+              placeholder="e.g. local-ollama, fast"
+              spellcheck="false"
+              autocomplete="off"
+            >
+          </div>
+          <div class="llm-field">
+            <label class="field-label" for="llm-api-key-env-input">API Key Env Var Name (optional)</label>
+            <input
+              id="llm-api-key-env-input"
+              class="text-input"
+              type="text"
+              placeholder="e.g. OPENAI_API_KEY (name only)"
+              spellcheck="false"
+              autocomplete="off"
+            >
+          </div>
+          <div class="llm-field llm-field-wide">
+            <button id="llm-modal-save-profile" type="button" class="btn btn-ghost">Save profile metadata</button>
+          </div>
+        </div>
+      </details>
       <p id="llm-modal-status" class="form-error" aria-live="polite"></p>
       <div class="dialog-footer">
         <button id="llm-modal-cancel" type="button" class="btn btn-ghost">Cancel</button>
-        <button id="llm-modal-apply" type="button" class="btn btn-primary">Apply</button>
+        <button id="llm-modal-apply" type="button" class="btn btn-primary">Apply to session</button>
       </div>
     </div>
   </dialog>
