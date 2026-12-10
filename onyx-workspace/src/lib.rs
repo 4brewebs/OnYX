@@ -15,7 +15,9 @@ pub mod trust;
 pub mod verify;
 pub mod worktree;
 
-pub use bridge::{IsolatedWorktreeResult, IsolatedWorktreeState, WorkspaceToolBridge};
+pub use bridge::{
+    IsolatedWorktreeResult, IsolatedWorktreeState, ToolCompletionHook, WorkspaceToolBridge,
+};
 pub use external_driver::{
     builtin_external_driver_presets, load_external_drivers, merge_external_drivers,
     parse_external_drivers_toml,

@@ -1,12 +1,14 @@
 //! Tests de caja negra para `GET /api/v1/workspace/status` y las guardas Fetch Metadata/Origin
 //! (`add-workspace-status-endpoint`, D-6).
 
+mod common;
 mod common_web;
 
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use common::{FINISH_STOP, FakeOpenAi, Step, delta, json_string};
 use common_web::{ServeGuard, ServeOpts, build_request};
 
 fn git_in(dir: &Path, args: &[&str]) {
@@ -633,4 +635,417 @@ fn workspace_diff_redacts_secret_end_to_end() {
         diff.contains("+key = ██ redacted"),
         "expected redacted line with leading '+': {diff:?}"
     );
+}
+
+fn init_clean_repo(dir: &Path) {
+    git_in(dir, &["init", "-q"]);
+    git_in(dir, &["config", "user.name", "Test"]);
+    git_in(dir, &["config", "user.email", "test@example.com"]);
+    fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    git_in(dir, &["add", "a.txt"]);
+    git_in(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn step_text(t: &str) -> Step {
+    Step::Sse {
+        events: vec![delta(t), FINISH_STOP.to_string()],
+        done: true,
+    }
+}
+
+fn step_tool(name: &str, args: serde_json::Value) -> Step {
+    let chunk = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "function": {
+                        "name": name,
+                        "arguments": args.to_string()
+                    }
+                }]
+            },
+            "finish_reason": null
+        }]
+    })
+    .to_string();
+    let finish = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "tool_calls"
+        }]
+    })
+    .to_string();
+    Step::Sse {
+        events: vec![chunk, finish],
+        done: true,
+    }
+}
+
+fn post_cmd(srv: &ServeGuard, cmd: &str) {
+    let body = format!("{{\"command\":{}}}", json_string(cmd));
+    let r = srv.post(
+        "/api/v1/command",
+        &[
+            ("Authorization", &srv.bearer()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        &body,
+    );
+    assert_eq!(r.status, 200, "command `{cmd}` failed: {}", r.text());
+}
+
+struct LiveSseHolder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LiveSseHolder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Abre un cliente SSE `/api/v1/events` real y espera a recibir el primer frame `event: state`
+/// para garantizar que `sse_clients >= 1` durante el test.
+fn connect_chat_sse(srv: &ServeGuard) -> LiveSseHolder {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+
+    let mut stream = srv.connect();
+    let req = build_request(
+        "GET",
+        "/api/v1/events",
+        &[("Authorization", &srv.bearer())],
+        None,
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_state = false;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.trim() == "event: state" {
+                    saw_state = true;
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(saw_state, "SSE client did not receive initial state frame");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_cl = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_cl.load(std::sync::atomic::Ordering::Acquire) {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    });
+    LiveSseHolder {
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn wait_status(
+    srv: &ServeGuard,
+    within: std::time::Duration,
+    mut pred: impl FnMut(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    use std::time::{Duration, Instant};
+    let bearer = srv.bearer();
+    let deadline = Instant::now() + within;
+    let mut last = serde_json::Value::Null;
+    while Instant::now() < deadline {
+        let r = srv.get("/api/v1/workspace/status", &[("Authorization", &bearer)]);
+        if r.status == 200 {
+            last = r.json();
+            if pred(&last) {
+                return last;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    last
+}
+
+fn status_has_path(j: &serde_json::Value, path: &str) -> bool {
+    j["files"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|f| f["path"] == path))
+}
+
+#[test]
+fn status_updates_after_fs_write_without_fresh() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "notes.txt", "content": "hello from tool\n" }),
+        ),
+        step_text("done writing"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_trig_fswrite",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let _sse = connect_chat_sse(&srv);
+
+    let before = wait_status(&srv, Duration::from_secs(3), |j| j["available"] == true);
+    let rev0 = before["rev"].as_u64().unwrap();
+    assert_eq!(before["total"], 0);
+
+    post_cmd(&srv, "write notes.txt");
+    let after = wait_status(&srv, Duration::from_secs(5), |j| {
+        j["rev"].as_u64().unwrap_or(0) > rev0 && status_has_path(j, "notes.txt")
+    });
+    assert!(
+        status_has_path(&after, "notes.txt"),
+        "expected notes.txt without fresh: {after}"
+    );
+}
+
+#[test]
+fn status_updates_after_shell_exec_that_writes_a_file() {
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    let cmd = "touch made.txt";
+    #[cfg(windows)]
+    let cmd = "echo hi > made.txt";
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool("shell_exec", serde_json::json!({ "command": cmd })),
+        step_text("created made.txt"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_trig_shell",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let _sse = connect_chat_sse(&srv);
+
+    let before = wait_status(&srv, Duration::from_secs(3), |j| j["available"] == true);
+    let rev0 = before["rev"].as_u64().unwrap();
+
+    post_cmd(&srv, "make file");
+    let after = wait_status(&srv, Duration::from_secs(5), |j| {
+        j["rev"].as_u64().unwrap_or(0) > rev0 && status_has_path(j, "made.txt")
+    });
+    assert!(
+        status_has_path(&after, "made.txt"),
+        "expected made.txt without fresh: {after}"
+    );
+}
+
+#[test]
+fn status_unchanged_for_read_only_tools_and_token_streaming() {
+    use std::time::{Duration, Instant};
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool("fs_read", serde_json::json!({ "path": "a.txt" })),
+        Step::Sse {
+            events: vec![
+                delta("part1 "),
+                delta("part2 "),
+                delta("part3"),
+                FINISH_STOP.to_string(),
+            ],
+            done: true,
+        },
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_trig_ro",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let _sse = connect_chat_sse(&srv);
+
+    let before = wait_status(&srv, Duration::from_secs(3), |j| j["available"] == true);
+    let rev0 = before["rev"].as_u64().unwrap();
+
+    post_cmd(&srv, "read a.txt");
+    // Esperar a que el agente termine su respuesta.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let st = srv
+            .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+            .json();
+        let done = st["agents"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|a| a["memory"].as_array())
+            .is_some_and(|m| {
+                m.iter().any(|e| {
+                    e["kind"] == "say" && e["text"].as_str().unwrap_or("").contains("part3")
+                })
+            });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let after = srv
+        .get(
+            "/api/v1/workspace/status",
+            &[("Authorization", &srv.bearer())],
+        )
+        .json();
+    assert_eq!(after["rev"].as_u64().unwrap(), rev0);
+    assert_eq!(after["total"], 0);
+}
+
+#[test]
+fn status_updates_after_external_edit_on_next_tick() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![step_text("acknowledged")]);
+    let srv = ServeGuard::start_with(
+        "ws_trig_ext",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let _sse = connect_chat_sse(&srv);
+
+    let before = wait_status(&srv, Duration::from_secs(3), |j| j["available"] == true);
+    let rev0 = before["rev"].as_u64().unwrap();
+    assert_eq!(before["total"], 0);
+
+    // Edición externa fuera del agente.
+    fs::write(srv.ws.ws.join("external.txt"), "edited outside\n").unwrap();
+
+    // Un prompt hace avanzar ticks y el trigger `Tick` detecta el cambio sin `fresh`.
+    post_cmd(&srv, "hello");
+    let after = wait_status(&srv, Duration::from_secs(6), |j| {
+        j["rev"].as_u64().unwrap_or(0) > rev0 && status_has_path(j, "external.txt")
+    });
+    assert!(
+        status_has_path(&after, "external.txt"),
+        "expected external.txt on next tick without fresh: {after}"
+    );
+}
+
+#[test]
+fn status_updates_after_rewind() {
+    use std::time::{Duration, Instant};
+
+    let pack_dir = std::env::temp_dir().join(format!("onyx_ws_rewind_pack_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&pack_dir);
+    fs::create_dir_all(&pack_dir).unwrap();
+    let pack_path = pack_dir.join("session.onyxpack");
+
+    let fake = FakeOpenAi::start(vec![
+        step_text("ready"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "notes.txt", "content": "to be rewound\n" }),
+        ),
+        step_text("wrote notes"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_trig_rewind",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &[
+                "--snapshot-dir",
+                pack_path.to_str().unwrap(),
+                "--auto-approve",
+                "--sandbox",
+                "off",
+            ],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let _sse = connect_chat_sse(&srv);
+
+    let _initial = wait_status(&srv, Duration::from_secs(3), |j| j["available"] == true);
+
+    let wait_say = |needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            let st = srv
+                .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+                .json();
+            let done = st["agents"]
+                .as_array()
+                .and_then(|a| a.first())
+                .is_some_and(|a| {
+                    a["state"] == "done"
+                        && a["memory"].as_array().is_some_and(|m| {
+                            m.iter().any(|e| {
+                                e["kind"] == "say"
+                                    && e["text"].as_str().unwrap_or("").contains(needle)
+                            })
+                        })
+                });
+            if done {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        panic!("timed out waiting for say `{needle}`");
+    };
+
+    post_cmd(&srv, "turn 1");
+    let state_before_write = wait_say("ready");
+    let tick_before_write = state_before_write["tick"].as_u64().unwrap();
+
+    post_cmd(&srv, "write notes");
+    let _ = wait_say("wrote notes");
+
+    let after_write = wait_status(&srv, Duration::from_secs(5), |j| {
+        status_has_path(j, "notes.txt")
+    });
+    assert!(status_has_path(&after_write, "notes.txt"));
+
+    let rev_before_rewind = after_write["rev"].as_u64().unwrap();
+    post_cmd(&srv, &format!("/rewind {tick_before_write}"));
+
+    let after_rewind = wait_status(&srv, Duration::from_secs(5), |j| {
+        j["rev"].as_u64().unwrap_or(0) > rev_before_rewind && !status_has_path(j, "notes.txt")
+    });
+    assert!(
+        !status_has_path(&after_rewind, "notes.txt"),
+        "expected notes.txt removed after rewind without fresh: {after_rewind}"
+    );
+    let _ = fs::remove_dir_all(&pack_dir);
 }

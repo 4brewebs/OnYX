@@ -50,8 +50,8 @@ use onyx_workspace::{
     McpRegistry, McpServerStatus, NetworkPolicy, PendingCheckpoints, SandboxDriverKind,
     SandboxMode, ToolSchema, WorkspaceMode, WorkspaceModeHandle, WorkspacePolicy,
     WorkspaceToolBridge, WorkspaceTools, detect_sandbox_capabilities, evaluate_workspace_trust,
-    graph_workspace_mode, list_trusted_workspaces, load_mcp_config, revoke_workspace_trust,
-    trust_workspace,
+    graph_workspace_mode, is_mutating_tool, list_trusted_workspaces, load_mcp_config,
+    revoke_workspace_trust, trust_workspace,
 };
 use openai::{DEFAULT_OPENAI_MODEL, OpenAiResponder};
 use ops::{reconcile_rewind_effects, run_doctor, run_inspect};
@@ -1862,6 +1862,9 @@ fn launch_web_serve(
     // las capas con registros que solo crecen reusan el handle y lo leen
     // en `present()`.
     let restore_epoch = host.restore_epoch_handle();
+    let web_driver = web_driver.with_restore_epoch(Arc::clone(&restore_epoch));
+    let ws_watch_for_hook = web_driver.workspace_watch();
+    let ws_tick_for_hook = web_driver.session_tick();
     let action_ctx = SessionActionContext {
         workspace_root: cli.workspace.clone(),
         config: serve_config,
@@ -1884,6 +1887,14 @@ fn launch_web_serve(
         .with_ready_flag(Arc::clone(&bridge_ready))
         .require_read_before_edit(true)
         .with_restore_epoch(Arc::clone(&restore_epoch))
+        .with_tool_completion_hook(Arc::new(move |tool: &str| {
+            if is_mutating_tool(tool) || tool.starts_with("mcp__") {
+                ws_watch_for_hook.trigger(
+                    workspace_view::WsCause::Tool,
+                    ws_tick_for_hook.load(std::sync::atomic::Ordering::Acquire),
+                );
+            }
+        }))
         .wrapping(web_driver);
     let sub_driver = SubagentManagerDriver::new(host.vocab(), sub_handle)
         .with_policy(policy.clone())

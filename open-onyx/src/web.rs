@@ -45,8 +45,8 @@ use crate::time_debug::TimeDebugState;
 use crate::tui_input::WorkspaceFileIndex;
 use crate::vault::session_display_label;
 use crate::workspace_view::{
-    DiffError, GitRunner, StatusResult, WS_FRESH_WAIT_MS, WorkspaceWatch, WsView, compute_diff,
-    serialize_live_diff, serialize_live_status, validate_rel_path,
+    DiffError, GitRunner, StatusResult, WS_FRESH_WAIT_MS, WorkspaceWatch, WsCause, WsView,
+    compute_diff, serialize_live_diff, serialize_live_status, validate_rel_path,
 };
 
 pub const DEFAULT_WEB_BIND: &str = "127.0.0.1:8787";
@@ -662,7 +662,7 @@ struct WebHub {
     state_cv: Condvar,
     input_cv: Condvar,
     quit: Arc<AtomicBool>,
-    sse_clients: AtomicUsize,
+    sse_clients: Arc<AtomicUsize>,
     /// `SDD-07` Fase 4A: depurador temporal (mismo estado del bucle de
     /// sesión): `POST /api/v1/time/scrub` y el 409 de `POST /api/v1/command`
     /// bajo freeze lo leen directamente del hub. `Mutex` porque el
@@ -768,8 +768,13 @@ impl WebHub {
         policy: Option<WorkspacePolicy>,
     ) -> Result<Arc<Self>, String> {
         let quit = Arc::new(AtomicBool::new(false));
-        let workspace_watch =
-            WorkspaceWatch::spawn_live(workspace_root.clone(), policy.clone(), Arc::clone(&quit))?;
+        let sse_clients = Arc::new(AtomicUsize::new(0));
+        let workspace_watch = WorkspaceWatch::spawn_live(
+            workspace_root.clone(),
+            policy.clone(),
+            Arc::clone(&quit),
+            Arc::clone(&sse_clients),
+        )?;
         Ok(Arc::new(Self {
             api_key: config.api_key.clone(),
             sessions: Mutex::new(Vec::new()),
@@ -798,7 +803,7 @@ impl WebHub {
             state_cv: Condvar::new(),
             input_cv: Condvar::new(),
             quit,
-            sse_clients: AtomicUsize::new(0),
+            sse_clients,
             time_debug: Mutex::new(None),
             time_scrub_dirty: AtomicBool::new(false),
             graph_subscribers: AtomicUsize::new(0),
@@ -1149,6 +1154,9 @@ struct WebRuntimeInner {
     /// `WebStateSnapshot.time_debug`, proyección del `preview_graph(cursor)`
     /// + `pending_revert_files` desde `live_effects`).
     time_debug: Option<TimeDebugState>,
+    restore_epoch: Option<Arc<AtomicU64>>,
+    last_restore_epoch: u64,
+    last_ws_session_tick: Option<u64>,
     native_driver: SandboxDriverKind,
     hub: Arc<WebHub>,
     cached_approval_diff: Option<String>,
@@ -1334,6 +1342,9 @@ impl WebDriver {
             session_label: None,
             snapshot_store: None,
             time_debug: None,
+            restore_epoch: None,
+            last_restore_epoch: 0,
+            last_ws_session_tick: None,
             native_driver,
             hub: Arc::clone(&hub),
             cached_approval_diff: None,
@@ -1451,6 +1462,21 @@ impl WebDriver {
     /// `SDD-12` Fase 2: handle del tick real del motor. `main.rs` lo siembra
     /// tras un `--resume` (el host arranca en el tick objetivo antes de la
     /// primera `step_with` del bucle de sesión).
+    /// Conecta la época de restauración del host (`FIX-01`) para disparar
+    /// `WsCause::Rewind` al restaurar el workspace con `/rewind`.
+    pub fn with_restore_epoch(self, restore_epoch: Arc<AtomicU64>) -> Self {
+        let initial = restore_epoch.load(Ordering::Acquire);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.restore_epoch = Some(restore_epoch);
+            inner.last_restore_epoch = initial;
+        }
+        self
+    }
+
+    pub fn workspace_watch(&self) -> Arc<WorkspaceWatch> {
+        Arc::clone(&self.hub.workspace_watch)
+    }
+
     pub fn session_tick(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.hub.session_tick)
     }
@@ -1620,6 +1646,30 @@ impl WebRuntimeInner {
     }
 
     fn publish_snapshot(&mut self, graph: &dyn GraphView, force_notify: bool) {
+        let cur_session_tick = self.hub.session_tick.load(Ordering::Acquire);
+        if let Some(ref ep) = self.restore_epoch {
+            let epoch = ep.load(Ordering::Acquire);
+            if epoch != self.last_restore_epoch {
+                self.last_restore_epoch = epoch;
+                self.last_ws_session_tick = Some(cur_session_tick);
+                self.hub
+                    .workspace_watch
+                    .trigger(WsCause::Rewind, cur_session_tick);
+            }
+        }
+        match self.last_ws_session_tick {
+            None => {
+                self.last_ws_session_tick = Some(cur_session_tick);
+            }
+            Some(prev) if prev != cur_session_tick => {
+                self.last_ws_session_tick = Some(cur_session_tick);
+                self.hub
+                    .workspace_watch
+                    .trigger(WsCause::Tick, cur_session_tick);
+            }
+            Some(_) => {}
+        }
+
         let agents = collect_agents(graph, &self.vocab);
         let root_busy = is_root_agent_busy(graph, &self.vocab);
 
@@ -3139,6 +3189,7 @@ fn handle_sse_stream(
         }
     }
     let _guard = SseGuard(Arc::clone(&hub));
+    hub.workspace_watch.on_subscriber_connected();
 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     // FIX-66: `X-Accel-Buffering: no` solo en el stream (no en `write_http_response`

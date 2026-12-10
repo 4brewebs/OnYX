@@ -23,6 +23,11 @@ use crate::worktree::{
     SubagentNetworkPolicy, SubagentProposal, WorktreeHandle, WorktreeManager, WorktreeMergeOutcome,
 };
 
+/// Hook invocado tras completar una herramienta ejecutada en el workspace raíz
+/// (después de `push_reply`, solo cuando `validate_policy` devolvió `Ok`; nunca para
+/// llamadas denegadas ni para herramientas en worktrees aislados).
+pub type ToolCompletionHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Driver que observa agentes en `AgentState::Acting` con herramientas del
 /// workspace pendientes, valida políticas de modo/lectura previa, las ejecuta
 /// bajo `WorkspacePolicy` y devuelve `Reply::observe` / `Reply::tool_error` en el
@@ -65,6 +70,7 @@ pub struct WorkspaceToolBridge {
     /// (claves (agent, request) de la línea temporal anterior).
     restore_epoch: Option<Arc<AtomicU64>>,
     last_restore_epoch: u64,
+    tool_completion_hook: Option<ToolCompletionHook>,
 }
 
 /// Slot de un subagente hijo aislado: su *worktree* y las herramientas re-enraizadas
@@ -135,7 +141,14 @@ impl WorkspaceToolBridge {
             isolated_seq: 1,
             restore_epoch: None,
             last_restore_epoch: 0,
+            tool_completion_hook: None,
         }
+    }
+
+    /// Registra un hook de notificación ligera tras ejecutar herramientas en el workspace raíz.
+    pub fn with_tool_completion_hook(mut self, hook: ToolCompletionHook) -> Self {
+        self.tool_completion_hook = Some(hook);
+        self
     }
 
     /// Override explícito del directorio base de los *worktrees* de subagentes aislados
@@ -885,8 +898,10 @@ impl PlatformDriver for WorkspaceToolBridge {
                 continue;
             }
 
+            let mut executed = false;
             let outcome = match self.validate_policy(graph, &pending.tool, &pending.args) {
                 Ok(()) => {
+                    executed = true;
                     let captured_ckpt = if matches!(pending.tool.as_str(), "fs_write" | "fs_edit") {
                         let ckpt = capture_git_tree_checkpoint(&self.tools.policy().root);
                         if let (Some((head, tree)), Some(cp_map)) = (&ckpt, &self.checkpoints) {
@@ -948,6 +963,11 @@ impl PlatformDriver for WorkspaceToolBridge {
                 reply = reply.with_call_id(cid);
             }
             self.push_reply(reply);
+            if executed {
+                if let Some(ref hook) = self.tool_completion_hook {
+                    hook(&pending.tool);
+                }
+            }
         }
     }
 }
