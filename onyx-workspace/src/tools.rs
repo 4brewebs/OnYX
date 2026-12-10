@@ -367,6 +367,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "fs_batch_edit",
                 "scent_outline",
                 "scent_impact",
                 "scent_references",
@@ -379,6 +380,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_batch_edit",
                 "fs_delete",
                 "code_search",
                 "glob_files",
@@ -404,6 +406,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_batch_edit",
                 "fs_delete",
                 "code_search",
                 "glob_files",
@@ -417,6 +420,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "fs_batch_edit",
                 "scent_outline",
                 "scent_impact",
                 "scent_references",
@@ -448,6 +452,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "fs_batch_edit",
                 "spawn_agent",
                 "spawn_subagent",
                 "subagent_status",
@@ -471,6 +476,7 @@ impl WorkspaceTools {
         &[
             "fs_write",
             "fs_edit",
+            "fs_batch_edit",
             "fs_delete",
             "shell_exec",
             "service_start",
@@ -667,6 +673,41 @@ impl WorkspaceTools {
                         }
                     },
                     "required": ["path"]
+                }),
+                requires_approval: true,
+            },
+            ToolSchema {
+                name: "fs_batch_edit".into(),
+                description: "Apply coordinated edits to multiple files transactionally: every `files[]` entry is applied all-or-nothing across the whole batch. An entry with `edits` uses `fs_edit` semantics (file must exist); an entry with `content` uses `fs_write` semantics (may create the file). Provide either `edits` or `content` per entry, never both.".into(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": {
+                        "files": {
+                            "type": "ARRAY",
+                            "description": "Ordered file entries applied as one transaction (all-or-nothing).",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "path": { "type": "STRING", "description": "Relative path inside the workspace." },
+                                    "edits": {
+                                        "type": "ARRAY",
+                                        "description": "Sequential `{ old_text, new_text }` hunks applied atomically in order (`fs_edit` semantics; the file must exist). Provide either `edits` or `content`, never both.",
+                                        "items": {
+                                            "type": "OBJECT",
+                                            "properties": {
+                                                "old_text": { "type": "STRING", "description": "Exact text to replace." },
+                                                "new_text": { "type": "STRING", "description": "Replacement text." }
+                                            },
+                                            "required": ["old_text", "new_text"]
+                                        }
+                                    },
+                                    "content": { "type": "STRING", "description": "Full file contents to write (`fs_write` semantics; may create the file). Provide either `edits` or `content`, never both." }
+                                },
+                                "required": ["path"]
+                            }
+                        }
+                    },
+                    "required": ["files"]
                 }),
                 requires_approval: true,
             },
@@ -942,6 +983,11 @@ impl WorkspaceTools {
                 let args: FsEditArgs =
                     serde_json::from_str(raw).map_err(|e| format!("invalid fs_edit args: {e}"))?;
                 self.fs_edit(args)
+            }
+            "fs_batch_edit" => {
+                let args: FsBatchEditArgs = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid fs_batch_edit args: {e}"))?;
+                self.fs_batch_edit(args)
             }
             "fs_delete" => {
                 let args: FsDeleteArgs = serde_json::from_str(raw)
@@ -1337,6 +1383,152 @@ impl WorkspaceTools {
             obs.push_str(&block);
         }
         Ok(obs)
+    }
+
+    /// `atomic-batch-edit` (task 1.2): executor transaccional de `fs_batch_edit`.
+    ///
+    /// **Fase 1 (dry-run):** para cada entry se aplican las mismas guardas que
+    /// `fs_edit`/`fs_write` (Control Plane raw + resolved, `resolve_existing`
+    /// para `edits`, `resolve_for_write` para `content`) y se calculan los
+    /// bytes finales **en memoria**, capturando el contenido original de cada
+    /// archivo sin tocar disco.
+    /// **Fase 2 (commit):** solo si la fase 1 pasó para todo el batch se
+    /// escribe cada archivo vía `atomic_write`. Si alguna escritura falla, los
+    /// archivos ya comprometidos se restauran con sus bytes pre-batch
+    /// (o se eliminan si el entry creó un archivo nuevo).
+    fn fs_batch_edit(&self, args: FsBatchEditArgs) -> Result<String, String> {
+        if args.files.is_empty() {
+            return Err(
+                "fs_batch_edit: `files` must contain at least one entry".to_string(),
+            );
+        }
+
+        struct Prepared {
+            path: PathBuf,
+            final_bytes: Vec<u8>,
+            /// `None` ⇒ el entry `content` crea un archivo nuevo (rollback = borrar).
+            original_bytes: Option<Vec<u8>>,
+            rel: String,
+            hunk_count: Option<usize>,
+        }
+
+        let mut prepared: Vec<Prepared> = Vec::with_capacity(args.files.len());
+
+        // ---------------- Fase 1: dry-run (cero escrituras a disco) ----------------
+        for (idx, entry) in args.files.iter().enumerate() {
+            let label = format!("[{idx}] {}", entry.path);
+            match (&entry.edits, &entry.content) {
+                (Some(_), Some(_)) => {
+                    return Err(format!("{label}: provide either `edits` or `content`, never both"))
+                }
+                (None, None) => {
+                    return Err(format!("{label}: provide either `edits` or `content`"))
+                }
+                (Some(hunks), None) => {
+                    self.policy
+                        .check_control_plane_write(&entry.path)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    let path = self
+                        .policy
+                        .resolve_existing(&entry.path)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    // `FIX-05`: la guarda de control plane también sobre la ruta resuelta.
+                    self.policy
+                        .check_control_plane_write_resolved(&path)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    let original = fs::read_to_string(&path)
+                        .map_err(|e| format!("{label}: failed to read: {e}"))?;
+                    let mut content = original.clone();
+                    for (hi, hunk) in hunks.iter().enumerate() {
+                        let (updated, _used_trimmed) =
+                            apply_single_edit_in_memory(&content, &hunk.old_text, &hunk.new_text)
+                                .map_err(|reason| format!("{label}: hunk {hi}: {reason}"))?;
+                        content = updated;
+                    }
+                    prepared.push(Prepared {
+                        rel: path
+                            .strip_prefix(&self.policy.root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        path,
+                        final_bytes: content.into_bytes(),
+                        original_bytes: Some(original.into_bytes()),
+                        hunk_count: Some(hunks.len()),
+                    });
+                }
+                (None, Some(content)) => {
+                    self.policy
+                        .check_control_plane_write(&entry.path)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    let path = self
+                        .policy
+                        .resolve_for_write(&entry.path)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    // `FIX-05`: la guarda de control plane también sobre la ruta resuelta.
+                    self.policy
+                        .check_control_plane_write_resolved(&path)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    if fs::symlink_metadata(&path)
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_symlink())
+                    {
+                        return Err(format!("{label}: cannot write through existing symlink"));
+                    }
+                    prepared.push(Prepared {
+                        rel: path
+                            .strip_prefix(&self.policy.root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        path,
+                        final_bytes: content.as_bytes().to_vec(),
+                        original_bytes: None,
+                        hunk_count: None,
+                    });
+                }
+            }
+        }
+
+        // ---------------- Fase 2: commit atómico (con rollback) ----------------
+        for (i, p) in prepared.iter().enumerate() {
+            if let Err(e) = atomic_write(&p.path, &p.final_bytes) {
+                // Rollback de todo lo comprometido hasta ahora (incluido el fallido,
+                // que `atomic_write` deja con temp-file limpio).
+                for k in 0..=i {
+                    let entry = &prepared[k];
+                    let _ = match &entry.original_bytes {
+                        Some(original) => atomic_write(&entry.path, original),
+                        None => fs::remove_file(&entry.path),
+                    };
+                }
+                return Err(format!(
+                    "fs_batch_edit: batch rolled back (0 files left modified); [{i}] {}: {e}",
+                    args.files[i].path
+                ));
+            }
+        }
+
+        // Comprometido: mantener coherente el estado post-escritura (como `fs_edit`/`fs_write`).
+        let mut obs = String::new();
+        for p in &prepared {
+            let bytes = p.final_bytes.len();
+            match p.hunk_count {
+                Some(n) => {
+                    self.invalidate_seen_file(&p.path);
+                    // `SDD-05` REQ-05.4: verificación post-edición (solo entries con hunks).
+                    if let Some(block) = self.verify_after_edit(&p.path, None) {
+                        obs.push_str(&block);
+                    }
+                    obs.push_str(&format!("edited {} ({} hunks applied)\n", p.rel, n));
+                }
+                None => {
+                    self.invalidate_seen_file(&p.path);
+                    obs.push_str(&format!("wrote {} ({} bytes)\n", p.rel, bytes));
+                }
+            }
+        }
+        Ok(obs.trim_end().to_string())
     }
 
     /// Bucle Verify-on-Edit tras una mutación exitosa (`SDD-05` REQ-05.4). Devuelve el
@@ -2115,6 +2307,23 @@ struct FsEditArgs {
     new_text: Option<String>,
     #[serde(default)]
     edits: Option<Vec<FsEditHunk>>,
+}
+
+/// `atomic-batch-edit`: una entrada del batch. `edits` reutiliza la semántica de
+/// `fs_edit` (el archivo debe existir) y `content` la de `fs_write` (puede
+/// crear el archivo); se permite exactamente uno de los dos por entrada.
+#[derive(Deserialize)]
+struct FsBatchEditEntry {
+    path: String,
+    #[serde(default)]
+    edits: Option<Vec<FsEditHunk>>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FsBatchEditArgs {
+    files: Vec<FsBatchEditEntry>,
 }
 
 #[derive(Deserialize)]
