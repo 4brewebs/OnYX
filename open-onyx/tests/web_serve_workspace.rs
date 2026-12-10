@@ -1049,3 +1049,647 @@ fn status_updates_after_rewind() {
     );
     let _ = fs::remove_dir_all(&pack_dir);
 }
+
+struct SseClient {
+    rx: std::sync::mpsc::Receiver<(String, String)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SseClient {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl SseClient {
+    fn open(srv: &ServeGuard, path: &str) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::Duration;
+
+        let mut stream = srv.connect();
+        let req = build_request("GET", path, &[("Authorization", &srv.bearer())], None);
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut status = String::new();
+        loop {
+            match reader.read_line(&mut status) {
+                Ok(0) => panic!("EOF reading SSE status for {path}"),
+                Ok(_) => break,
+                Err(_) => {}
+            }
+        }
+        assert!(status.contains("200"), "SSE {path} status: {status}");
+        loop {
+            let mut h = String::new();
+            match reader.read_line(&mut h) {
+                Ok(0) => break,
+                Ok(_) if h == "\r\n" || h == "\n" => break,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_cl = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut event_name = String::new();
+            let mut data_lines: Vec<String> = Vec::new();
+            while !stop_cl.load(std::sync::atomic::Ordering::Acquire) {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            if !event_name.is_empty() || !data_lines.is_empty() {
+                                let ev = std::mem::take(&mut event_name);
+                                let data = std::mem::take(&mut data_lines).join("\n");
+                                if tx.send((ev, data)).is_err() {
+                                    break;
+                                }
+                            }
+                        } else if let Some(rest) = trimmed.strip_prefix("event:") {
+                            event_name = rest.trim().to_string();
+                        } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                            data_lines.push(rest.trim_start().to_string());
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+
+        Self {
+            rx,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn next_matching(
+        &self,
+        timeout: std::time::Duration,
+        mut pred: impl FnMut(&str, &str) -> bool,
+    ) -> Option<(String, String)> {
+        use std::time::Instant;
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(rem) {
+                Ok((ev, data)) => {
+                    if pred(&ev, &data) {
+                        return Some((ev, data));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        None
+    }
+
+    fn next_workspace_matching(
+        &self,
+        timeout: std::time::Duration,
+        mut pred: impl FnMut(&serde_json::Value) -> bool,
+    ) -> Option<serde_json::Value> {
+        self.next_matching(timeout, |ev, data| {
+            if ev != "workspace" {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(data)
+                .ok()
+                .is_some_and(|v| pred(&v))
+        })
+        .map(|(_, data)| serde_json::from_str(&data).unwrap())
+    }
+
+    fn collect_for(&self, dur: std::time::Duration) -> Vec<(String, String)> {
+        use std::time::Instant;
+        let deadline = Instant::now() + dur;
+        let mut out = Vec::new();
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(rem) {
+                Ok(frame) => out.push(frame),
+                Err(_) => break,
+            }
+        }
+        out
+    }
+}
+
+fn wait_agent_say(srv: &ServeGuard, needle: &str) -> serde_json::Value {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let st = srv
+            .get("/api/v1/state", &[("Authorization", &srv.bearer())])
+            .json();
+        let done = st["agents"]
+            .as_array()
+            .and_then(|a| a.first())
+            .is_some_and(|a| {
+                a["state"] == "done"
+                    && a["memory"].as_array().is_some_and(|m| {
+                        m.iter().any(|e| {
+                            e["kind"] == "say" && e["text"].as_str().unwrap_or("").contains(needle)
+                        })
+                    })
+            });
+        if done {
+            return st;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    panic!("timed out waiting for agent say `{needle}`");
+}
+
+#[test]
+fn sse_emits_workspace_event_on_connect() {
+    use std::time::Duration;
+
+    let srv = ServeGuard::start_with(
+        "ws_sse_connect",
+        ServeOpts {
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+
+    let first_state = sse.next_matching(Duration::from_secs(3), |ev, _| ev == "state");
+    assert!(first_state.is_some(), "expected initial state event");
+
+    let ws = sse
+        .next_workspace_matching(Duration::from_secs(4), |v| {
+            v["rev"].as_u64().unwrap_or(0) >= 1
+        })
+        .expect("expected initial workspace event after connect");
+    assert_eq!(ws["schema"], "onyx.web.workspace.v1");
+    assert_eq!(ws["available"], true);
+    assert_eq!(ws["boot"].as_str().unwrap().len(), 16);
+    assert_eq!(ws["summary"]["files"], 0);
+}
+
+#[test]
+fn sse_emits_workspace_event_after_fs_write_within_2s() {
+    use std::time::{Duration, Instant};
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "notes.txt", "content": "one\ntwo\n" }),
+        ),
+        step_text("wrote notes"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_fswrite",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+    let rev0 = initial["rev"].as_u64().unwrap();
+
+    let t0 = Instant::now();
+    post_cmd(&srv, "write notes.txt");
+    let updated = sse
+        .next_workspace_matching(Duration::from_secs(3), |v| {
+            v["rev"].as_u64().unwrap_or(0) > rev0 && v["summary"]["files"].as_u64() == Some(1)
+        })
+        .expect("expected workspace SSE event after fs_write");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "workspace event took too long: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(updated["summary"]["added"], 2);
+    assert_eq!(updated["summary"]["removed"], 0);
+}
+
+#[test]
+fn sse_emits_workspace_event_after_shell_exec_that_writes_a_file() {
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    let cmd = "touch made.txt";
+    #[cfg(windows)]
+    let cmd = "echo hi > made.txt";
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool("shell_exec", serde_json::json!({ "command": cmd })),
+        step_text("made it"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_shell",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+    let rev0 = initial["rev"].as_u64().unwrap();
+
+    post_cmd(&srv, "run shell");
+    let updated = sse
+        .next_workspace_matching(Duration::from_secs(4), |v| {
+            v["rev"].as_u64().unwrap_or(0) > rev0 && v["summary"]["files"].as_u64() == Some(1)
+        })
+        .expect("expected workspace SSE event after shell_exec write");
+    assert_eq!(updated["summary"]["files"], 1);
+}
+
+#[test]
+fn sse_does_not_emit_workspace_event_for_read_only_tools_or_token_streaming() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool("fs_read", serde_json::json!({ "path": "a.txt" })),
+        Step::Sse {
+            events: vec![
+                delta("tok1 "),
+                delta("tok2 "),
+                delta("tok3"),
+                FINISH_STOP.to_string(),
+            ],
+            done: true,
+        },
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_ro",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let _initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+
+    post_cmd(&srv, "read a.txt");
+    let _ = wait_agent_say(&srv, "tok3");
+
+    let frames = sse.collect_for(Duration::from_millis(600));
+    let ws_frames: Vec<_> = frames.iter().filter(|(ev, _)| ev == "workspace").collect();
+    assert!(
+        ws_frames.is_empty(),
+        "read-only tool + streaming must not emit workspace events: {ws_frames:?}"
+    );
+}
+
+#[test]
+fn sse_emits_workspace_event_after_external_edit_on_next_tick() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![step_text("ack")]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_ext",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+    let rev0 = initial["rev"].as_u64().unwrap();
+
+    fs::write(srv.ws.ws.join("ext.txt"), "outside\n").unwrap();
+    post_cmd(&srv, "ping");
+
+    let updated = sse
+        .next_workspace_matching(Duration::from_secs(5), |v| {
+            v["rev"].as_u64().unwrap_or(0) > rev0 && v["summary"]["files"].as_u64() == Some(1)
+        })
+        .expect("expected workspace SSE event on next tick after external edit");
+    assert_eq!(updated["summary"]["files"], 1);
+}
+
+#[test]
+fn sse_emits_workspace_event_after_rewind_and_truncates_history() {
+    use std::time::Duration;
+
+    let pack_dir =
+        std::env::temp_dir().join(format!("onyx_ws_sse_rewind_pack_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&pack_dir);
+    fs::create_dir_all(&pack_dir).unwrap();
+    let pack_path = pack_dir.join("session.onyxpack");
+
+    let fake = FakeOpenAi::start(vec![
+        step_text("ready"),
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "notes.txt", "content": "rewound\n" }),
+        ),
+        step_text("wrote notes"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_rewind",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &[
+                "--snapshot-dir",
+                pack_path.to_str().unwrap(),
+                "--auto-approve",
+                "--sandbox",
+                "off",
+            ],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let _initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+
+    post_cmd(&srv, "turn 1");
+    let st_before = wait_agent_say(&srv, "ready");
+    let tick_before = st_before["tick"].as_u64().unwrap();
+
+    post_cmd(&srv, "write notes");
+    let _ = wait_agent_say(&srv, "wrote notes");
+    let after_write = sse
+        .next_workspace_matching(Duration::from_secs(4), |v| {
+            v["summary"]["files"].as_u64() == Some(1)
+        })
+        .expect("workspace event after write");
+    let write_rev = after_write["rev"].as_u64().unwrap();
+
+    post_cmd(&srv, &format!("/rewind {tick_before}"));
+    let after_rewind = sse
+        .next_workspace_matching(Duration::from_secs(5), |v| {
+            v["cause"] == "rewind"
+                || (v["rev"].as_u64().unwrap_or(0) > write_rev && v["summary"]["files"] == 0)
+        })
+        .expect("workspace event after rewind");
+    assert_eq!(after_rewind["summary"]["files"], 0);
+    let hist = after_rewind["history"].as_array().unwrap();
+    assert!(
+        hist.iter()
+            .all(|e| e["tick"].as_u64().unwrap() <= tick_before),
+        "history must drop entries with tick > {tick_before}: {hist:?}"
+    );
+    let _ = fs::remove_dir_all(&pack_dir);
+}
+
+#[test]
+fn sse_workspace_event_has_no_paths_or_content() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({
+                "path": "zebra-canary-5512.txt",
+                "content": "CONTENT-CANARY\n"
+            }),
+        ),
+        step_text("done"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_nopath",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+    let rev0 = initial["rev"].as_u64().unwrap();
+
+    post_cmd(&srv, "write canary");
+    let (_, raw_data) = sse
+        .next_matching(Duration::from_secs(4), |ev, data| {
+            ev == "workspace"
+                && serde_json::from_str::<serde_json::Value>(data)
+                    .ok()
+                    .is_some_and(|v| v["rev"].as_u64().unwrap_or(0) > rev0)
+        })
+        .expect("expected workspace event");
+    assert!(!raw_data.contains("zebra-canary-5512"));
+    assert!(!raw_data.contains("CONTENT-CANARY"));
+}
+
+#[test]
+fn sse_workspace_rev_compares_with_boot_after_restart() {
+    use std::time::Duration;
+
+    let srv1 = ServeGuard::start_with(
+        "ws_sse_boot1",
+        ServeOpts {
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse1 = SseClient::open(&srv1, "/api/v1/events");
+    let ev1 = sse1
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("first boot event");
+    let boot1 = ev1["boot"].as_str().unwrap().to_string();
+    drop(sse1);
+    drop(srv1);
+
+    let srv2 = ServeGuard::start_with(
+        "ws_sse_boot2",
+        ServeOpts {
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse2 = SseClient::open(&srv2, "/api/v1/events");
+    let ev2 = sse2
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("second boot event");
+    let boot2 = ev2["boot"].as_str().unwrap().to_string();
+
+    assert_ne!(boot1, boot2);
+    assert_eq!(ev2["rev"], 1);
+}
+
+#[test]
+fn history_anchor_tick_places_block_after_tool_observation() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "anchored.txt", "content": "anchor\n" }),
+        ),
+        step_text("anchored"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_anchor",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+    let rev0 = initial["rev"].as_u64().unwrap();
+
+    post_cmd(&srv, "write anchored.txt");
+    let st = wait_agent_say(&srv, "anchored");
+    let updated = sse
+        .next_workspace_matching(Duration::from_secs(4), |v| {
+            v["rev"].as_u64().unwrap_or(0) > rev0
+        })
+        .expect("workspace event after fs_write");
+
+    let obs_tick = st["agents"][0]["memory"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "observe")
+        .and_then(|e| e["tick"].as_u64())
+        .expect("observe memory entry with tick");
+
+    let hist = updated["history"].as_array().unwrap();
+    let tool_entry = hist
+        .iter()
+        .find(|e| e["cause"] == "tool")
+        .expect("tool history entry");
+    let entry_tick = tool_entry["tick"].as_u64().unwrap();
+    let anchor_tick = tool_entry["anchor_tick"].as_u64().unwrap();
+    assert_eq!(anchor_tick, entry_tick + 1);
+    assert!(
+        anchor_tick >= obs_tick,
+        "anchor_tick ({anchor_tick}) must place block at/after tool observation tick ({obs_tick}); history={hist:?}"
+    );
+}
+
+#[test]
+fn sse_emits_workspace_event_after_det_shell_write() {
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    let det_cmd = "! touch det_created.txt";
+    #[cfg(windows)]
+    let det_cmd = "! echo hi > det_created.txt";
+
+    let srv = ServeGuard::start_with(
+        "ws_sse_detshell",
+        ServeOpts {
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    let initial = sse
+        .next_workspace_matching(Duration::from_secs(4), |_| true)
+        .expect("initial workspace event");
+    let rev0 = initial["rev"].as_u64().unwrap();
+
+    post_cmd(&srv, det_cmd);
+    let updated = sse
+        .next_workspace_matching(Duration::from_secs(5), |v| {
+            v["rev"].as_u64().unwrap_or(0) > rev0 && v["summary"]["files"].as_u64() == Some(1)
+        })
+        .expect("expected workspace SSE event after ! det-shell write");
+    assert_eq!(updated["summary"]["files"], 1);
+}
+
+#[test]
+fn chat_stream_event_names_allowlist() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "allowlist.txt", "content": "ok\n" }),
+        ),
+        step_text("done allowlist"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_sse_allowlist",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let sse = SseClient::open(&srv, "/api/v1/events");
+    post_cmd(&srv, "write allowlist");
+    let _ = wait_agent_say(&srv, "done allowlist");
+
+    let frames = sse.collect_for(Duration::from_millis(800));
+    assert!(!frames.is_empty());
+    for (ev, _) in &frames {
+        assert!(
+            matches!(ev.as_str(), "state" | "stream" | "ping" | "workspace"),
+            "unexpected chat SSE event name: `{ev}`"
+        );
+    }
+}
+
+#[test]
+fn graph_sse_does_not_carry_workspace_events() {
+    use std::time::Duration;
+
+    let fake = FakeOpenAi::start(vec![
+        step_tool(
+            "fs_write",
+            serde_json::json!({ "path": "graph_iso.txt", "content": "x\n" }),
+        ),
+        step_text("done graph"),
+    ]);
+    let srv = ServeGuard::start_with(
+        "ws_graph_no_ws",
+        ServeOpts {
+            api_base: Some(&fake.base_url()),
+            extra_args: &["--auto-approve", "--sandbox", "off"],
+            prepare: Some(&init_clean_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let _chat_sse = SseClient::open(&srv, "/api/v1/events");
+    let graph_sse = SseClient::open(&srv, "/api/v1/graph/events");
+
+    post_cmd(&srv, "write graph_iso");
+    let _ = wait_agent_say(&srv, "done graph");
+
+    let frames = graph_sse.collect_for(Duration::from_millis(800));
+    assert!(
+        frames.iter().all(|(ev, _)| ev != "workspace"),
+        "graph SSE must never carry `event: workspace`: {frames:?}"
+    );
+}

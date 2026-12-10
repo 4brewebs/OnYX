@@ -11,7 +11,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::Read;
@@ -1107,6 +1107,94 @@ pub enum WsCause {
     Fresh,
 }
 
+impl WsCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Tool => "tool",
+            Self::Tick => "tick",
+            Self::Rewind => "rewind",
+            Self::Fresh => "fresh",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WsEventSummary {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+    pub hidden: u64,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WsHistoryEntry {
+    pub rev: u64,
+    pub tick: u64,
+    pub anchor_tick: u64,
+    pub cause: &'static str,
+    pub available: bool,
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+}
+
+#[derive(Serialize)]
+struct WsEventPayload<'a> {
+    schema: &'static str,
+    boot: &'a str,
+    rev: u64,
+    tick: u64,
+    cause: &'static str,
+    available: bool,
+    reason: Option<&'static str>,
+    summary: WsEventSummary,
+    history: &'a VecDeque<WsHistoryEntry>,
+}
+
+pub type WsEventSink = Arc<dyn Fn(String) + Send + Sync>;
+
+fn summarize_result(result: &StatusResult) -> WsEventSummary {
+    let mut added = 0u64;
+    let mut removed = 0u64;
+    for f in &result.files {
+        if f.kind == WsKind::Text {
+            added = added.saturating_add(f.added.unwrap_or(0));
+            removed = removed.saturating_add(f.removed.unwrap_or(0));
+        }
+    }
+    WsEventSummary {
+        files: result.total,
+        added,
+        removed,
+        hidden: result.hidden,
+        truncated: result.truncated,
+    }
+}
+
+pub fn serialize_workspace_event(
+    boot: &str,
+    rev: u64,
+    tick: u64,
+    cause: WsCause,
+    result: &StatusResult,
+    history: &VecDeque<WsHistoryEntry>,
+) -> String {
+    let payload = WsEventPayload {
+        schema: "onyx.web.workspace.v1",
+        boot,
+        rev,
+        tick,
+        cause: cause.as_str(),
+        available: result.available,
+        reason: result.reason,
+        summary: summarize_result(result),
+        history,
+    };
+    serde_json::to_string(&payload).expect("serialize onyx.web.workspace.v1 event")
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveSnapshot {
     pub boot: String,
@@ -1190,6 +1278,8 @@ struct WatchState {
     completed_seq: u64,
     rev: u64,
     snapshot: Option<Arc<LiveSnapshot>>,
+    history: VecDeque<WsHistoryEntry>,
+    last_event_json: Option<String>,
     last_tick_run_at: Option<Instant>,
     last_computed_at: Option<Instant>,
 }
@@ -1212,6 +1302,16 @@ impl WorkspaceWatch {
         quit: Arc<AtomicBool>,
         sse_clients: Arc<AtomicUsize>,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_live_with_sink(workspace_root, policy, quit, sse_clients, None)
+    }
+
+    pub fn spawn_live_with_sink(
+        workspace_root: Option<PathBuf>,
+        policy: Option<WorkspacePolicy>,
+        quit: Arc<AtomicBool>,
+        sse_clients: Arc<AtomicUsize>,
+        event_sink: Option<WsEventSink>,
+    ) -> Result<Arc<Self>, String> {
         let boot = generate_boot_id()?;
         let compute: Box<dyn Fn(&WsView) -> StatusResult + Send> = Box::new(move |view| {
             let Some(ref root) = workspace_root else {
@@ -1220,11 +1320,12 @@ impl WorkspaceWatch {
             let runner = GitRunner::new(root.clone());
             compute_status(&runner, policy.as_ref(), view)
         });
-        Self::spawn_with_viewers(
+        Self::spawn_with_options(
             boot,
             quit,
             sse_clients,
             Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            event_sink,
             compute,
             Box::new(Instant::now),
         )
@@ -1254,6 +1355,26 @@ impl WorkspaceWatch {
         compute: Box<dyn Fn(&WsView) -> StatusResult + Send>,
         clock: Box<dyn Fn() -> Instant + Send>,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_with_options(
+            boot,
+            quit,
+            sse_clients,
+            tick_min_interval,
+            None,
+            compute,
+            clock,
+        )
+    }
+
+    pub fn spawn_with_options(
+        boot: String,
+        quit: Arc<AtomicBool>,
+        sse_clients: Arc<AtomicUsize>,
+        tick_min_interval: Duration,
+        event_sink: Option<WsEventSink>,
+        compute: Box<dyn Fn(&WsView) -> StatusResult + Send>,
+        clock: Box<dyn Fn() -> Instant + Send>,
+    ) -> Result<Arc<Self>, String> {
         let state = Arc::new(Mutex::new(WatchState {
             pending_urgent: false,
             pending_tick: false,
@@ -1264,6 +1385,8 @@ impl WorkspaceWatch {
             completed_seq: 0,
             rev: 0,
             snapshot: None,
+            history: VecDeque::new(),
+            last_event_json: None,
             last_tick_run_at: None,
             last_computed_at: None,
         }));
@@ -1280,7 +1403,7 @@ impl WorkspaceWatch {
             .name("onyx-ws-watch".into())
             .spawn(move || {
                 loop {
-                    let (target_seq, cause_ran) = {
+                    let (target_seq, cause_ran, tick_ran) = {
                         let mut guard = match w_state.lock() {
                             Ok(g) => g,
                             Err(poisoned) => poisoned.into_inner(),
@@ -1294,7 +1417,8 @@ impl WorkspaceWatch {
                                 guard.pending_tick = false;
                                 guard.dirty = false;
                                 let cause = guard.pending_cause.take().unwrap_or(WsCause::Fresh);
-                                break (guard.request_seq, cause);
+                                let tick = guard.pending_tick_num;
+                                break (guard.request_seq, cause, tick);
                             }
                             if guard.pending_tick {
                                 let now = clock();
@@ -1307,7 +1431,8 @@ impl WorkspaceWatch {
                                     guard.pending_tick = false;
                                     guard.dirty = false;
                                     let cause = guard.pending_cause.take().unwrap_or(WsCause::Tick);
-                                    break (guard.request_seq, cause);
+                                    let tick = guard.pending_tick_num;
+                                    break (guard.request_seq, cause, tick);
                                 }
                                 let (next_guard, _) = match w_cv.wait_timeout(guard, wait_for) {
                                     Ok(pair) => pair,
@@ -1323,6 +1448,15 @@ impl WorkspaceWatch {
                         }
                     };
 
+                    // En Rewind: recortar historial posterior al tick antes del recálculo.
+                    if cause_ran == WsCause::Rewind {
+                        let mut guard = match w_state.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.history.retain(|entry| entry.tick <= tick_ran);
+                    }
+
                     // Un solo proceso git del panel a la vez.
                     let result = {
                         let _git_guard = match w_git.lock() {
@@ -1333,33 +1467,74 @@ impl WorkspaceWatch {
                     };
                     let now = clock();
 
-                    let mut guard = match w_state.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
+                    let emit_json: Option<String> = {
+                        let mut guard = match w_state.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        let changed = match guard.snapshot.as_ref() {
+                            None => true,
+                            Some(prev) => prev.result.digest != result.digest,
+                        };
+                        if changed {
+                            guard.rev = guard.rev.saturating_add(1);
+                            let new_rev = guard.rev;
+                            let summary = summarize_result(&result);
+                            let anchor_tick = if cause_ran == WsCause::Tool {
+                                tick_ran.saturating_add(1)
+                            } else {
+                                tick_ran
+                            };
+                            guard.history.push_back(WsHistoryEntry {
+                                rev: new_rev,
+                                tick: tick_ran,
+                                anchor_tick,
+                                cause: cause_ran.as_str(),
+                                available: result.available,
+                                files: summary.files,
+                                added: summary.added,
+                                removed: summary.removed,
+                            });
+                            while guard.history.len() > WS_HISTORY_CAP {
+                                guard.history.pop_front();
+                            }
+                        }
+                        let rev = guard.rev;
+                        let json = serialize_live_status(&w_boot, rev, &result);
+                        let event_out = if changed || cause_ran == WsCause::Rewind {
+                            let ev = serialize_workspace_event(
+                                &w_boot,
+                                rev,
+                                tick_ran,
+                                cause_ran,
+                                &result,
+                                &guard.history,
+                            );
+                            guard.last_event_json = Some(ev.clone());
+                            Some(ev)
+                        } else {
+                            None
+                        };
+                        guard.snapshot = Some(Arc::new(LiveSnapshot {
+                            boot: w_boot.clone(),
+                            rev,
+                            result,
+                            json,
+                        }));
+                        guard.last_computed_at = Some(now);
+                        if cause_ran == WsCause::Tick {
+                            guard.last_tick_run_at = Some(now);
+                        }
+                        if target_seq > guard.completed_seq {
+                            guard.completed_seq = target_seq;
+                        }
+                        w_cv.notify_all();
+                        event_out
                     };
-                    let changed = match guard.snapshot.as_ref() {
-                        None => true,
-                        Some(prev) => prev.result.digest != result.digest,
-                    };
-                    if changed {
-                        guard.rev = guard.rev.saturating_add(1);
+
+                    if let (Some(ev), Some(sink)) = (emit_json, event_sink.as_ref()) {
+                        sink(ev);
                     }
-                    let rev = guard.rev;
-                    let json = serialize_live_status(&w_boot, rev, &result);
-                    guard.snapshot = Some(Arc::new(LiveSnapshot {
-                        boot: w_boot.clone(),
-                        rev,
-                        result,
-                        json,
-                    }));
-                    guard.last_computed_at = Some(now);
-                    if cause_ran == WsCause::Tick {
-                        guard.last_tick_run_at = Some(now);
-                    }
-                    if target_seq > guard.completed_seq {
-                        guard.completed_seq = target_seq;
-                    }
-                    w_cv.notify_all();
                 }
             })
             .map_err(|e| format!("failed to spawn onyx-ws-watch thread: {e}"))?;
@@ -1373,6 +1548,14 @@ impl WorkspaceWatch {
             quit,
             worker: Mutex::new(Some(handle)),
         }))
+    }
+
+    pub fn last_event_json(&self) -> Option<String> {
+        let guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.last_event_json.clone()
     }
 
     pub fn boot(&self) -> &str {
@@ -2918,5 +3101,225 @@ mod tests {
         quit.store(true, Ordering::Release);
         watch.notify_shutdown();
         watch.join();
+    }
+
+    #[test]
+    fn changed_digest_bumps_rev_and_appends_history() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let step = Arc::new(AtomicU64::new(0));
+        let step_cl = Arc::clone(&step);
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cl = Arc::clone(&events);
+
+        let watch = WorkspaceWatch::spawn_with_options(
+            "3f9a1c0d5e7b2a64".to_string(),
+            Arc::clone(&quit),
+            Arc::new(AtomicUsize::new(1)),
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            Some(Arc::new(move |ev| {
+                events_cl.lock().unwrap().push(ev);
+            })),
+            Box::new(move |_| {
+                let n = step_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(n, "aaaaaaaaaaaaaaaa")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        watch.trigger(WsCause::Initial, 0);
+        assert!(wait_calls(&step, 1, Duration::from_secs(2)));
+        watch.trigger(WsCause::Tool, 42);
+        assert!(wait_calls(&step, 2, Duration::from_secs(2)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && events.lock().unwrap().len() < 2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 2);
+        let parsed: serde_json::Value = serde_json::from_str(&evs[1]).unwrap();
+        assert_eq!(parsed["schema"], "onyx.web.workspace.v1");
+        assert_eq!(parsed["boot"], "3f9a1c0d5e7b2a64");
+        assert_eq!(parsed["rev"], 2);
+        assert_eq!(parsed["tick"], 42);
+        assert_eq!(parsed["cause"], "tool");
+        let hist = parsed["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["rev"], 1);
+        assert_eq!(hist[0]["tick"], 0);
+        assert_eq!(hist[0]["anchor_tick"], 0);
+        assert_eq!(hist[1]["rev"], 2);
+        assert_eq!(hist[1]["tick"], 42);
+        assert_eq!(hist[1]["anchor_tick"], 43);
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn history_is_capped_at_128() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let step = Arc::new(AtomicU64::new(0));
+        let step_cl = Arc::clone(&step);
+
+        let watch = WorkspaceWatch::spawn_with_options(
+            "1111000022220000".to_string(),
+            Arc::clone(&quit),
+            Arc::new(AtomicUsize::new(1)),
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            None,
+            Box::new(move |_| {
+                let n = step_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(n, "bbbbbbbbbbbbbbbb")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        for i in 1..=130u64 {
+            let snap = watch.fresh(Duration::from_secs(2)).unwrap();
+            assert_eq!(snap.rev, i);
+        }
+        let ev: serde_json::Value =
+            serde_json::from_str(&watch.last_event_json().unwrap()).unwrap();
+        let hist = ev["history"].as_array().unwrap();
+        assert_eq!(hist.len(), WS_HISTORY_CAP);
+        assert_eq!(hist.first().unwrap()["rev"], 3);
+        assert_eq!(hist.last().unwrap()["rev"], 130);
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn rewind_truncates_history_after_tick_and_emits_once() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let current_hidden = Arc::new(AtomicU64::new(0));
+        let hidden_cl = Arc::clone(&current_hidden);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cl = Arc::clone(&events);
+
+        let watch = WorkspaceWatch::spawn_with_options(
+            "2222000033330000".to_string(),
+            Arc::clone(&quit),
+            Arc::new(AtomicUsize::new(1)),
+            Duration::from_millis(WS_TICK_MIN_INTERVAL_MS),
+            Some(Arc::new(move |ev| {
+                events_cl.lock().unwrap().push(ev);
+            })),
+            Box::new(move |_| {
+                calls_cl.fetch_add(1, Ordering::SeqCst);
+                fake_result(hidden_cl.load(Ordering::SeqCst), "cccccccccccccccc")
+            }),
+            Box::new(Instant::now),
+        )
+        .unwrap();
+
+        // Crear entradas en ticks 10, 20 y 30.
+        for (idx, tick) in [10u64, 20, 30].into_iter().enumerate() {
+            current_hidden.store((idx + 1) as u64, Ordering::SeqCst);
+            watch.trigger(WsCause::Tool, tick);
+            assert!(wait_calls(&calls, (idx + 1) as u64, Duration::from_secs(2)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && events.lock().unwrap().len() < 3 {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Rewind a tick 15 SIN cambiar el digest → debe truncar >15 y emitir exactamente 1 evento.
+        watch.trigger(WsCause::Rewind, 15);
+        assert!(wait_calls(&calls, 4, Duration::from_secs(2)));
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 && events.lock().unwrap().len() < 4 {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 4);
+        let parsed: serde_json::Value = serde_json::from_str(&evs[3]).unwrap();
+        assert_eq!(parsed["cause"], "rewind");
+        assert_eq!(parsed["rev"], 3, "unchanged digest keeps rev");
+        let hist = parsed["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["tick"], 10);
+
+        quit.store(true, Ordering::Release);
+        watch.notify_shutdown();
+        watch.join();
+    }
+
+    #[test]
+    fn event_json_has_no_paths() {
+        let mut res = StatusResult {
+            available: true,
+            reason: None,
+            base: "HEAD",
+            head_oid: Some("deadbeef".to_string()),
+            files: vec![
+                WsFile {
+                    path: "zebra-canary-5512.txt".to_string(),
+                    status: WsStatus::Added,
+                    kind: WsKind::Text,
+                    size: Some(20),
+                    added: Some(5),
+                    removed: Some(0),
+                    fp: "0123456789abcdef".to_string(),
+                    mtime_ns: None,
+                    untracked: true,
+                },
+                WsFile {
+                    path: "img.png".to_string(),
+                    status: WsStatus::Modified,
+                    kind: WsKind::Binary,
+                    size: Some(100),
+                    added: Some(99),
+                    removed: Some(99),
+                    fp: "fedcba9876543210".to_string(),
+                    mtime_ns: None,
+                    untracked: false,
+                },
+            ],
+            total: 2,
+            truncated: false,
+            hidden: 1,
+            digest: [0u8; 32],
+        };
+        res.digest = compute_digest(&res);
+        let hist = VecDeque::new();
+        let json = serialize_workspace_event("aaaaaaaaaaaaaaaa", 1, 7, WsCause::Tool, &res, &hist);
+        assert!(!json.contains("zebra-canary-5512"));
+        assert!(!json.contains("img.png"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // Solo cuenta added/removed de ficheros Text (5/0, no los 99 del Binary).
+        assert_eq!(parsed["summary"]["files"], 2);
+        assert_eq!(parsed["summary"]["added"], 5);
+        assert_eq!(parsed["summary"]["removed"], 0);
+        assert_eq!(parsed["summary"]["hidden"], 1);
+        assert_eq!(parsed["summary"]["truncated"], false);
+        let keys: BTreeSet<&str> = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: BTreeSet<&str> = [
+            "schema",
+            "boot",
+            "rev",
+            "tick",
+            "cause",
+            "available",
+            "reason",
+            "summary",
+            "history",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected);
     }
 }
