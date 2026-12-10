@@ -1689,11 +1689,10 @@ fn redact_and_bound_diff(raw: &str) -> (String, bool, bool) {
     let mut out = String::new();
     let mut redacted = false;
     let mut truncated = false;
-    let mut emitted_lines = 0usize;
     let suffix_chars = LINE_TRUNCATED_SUFFIX.chars().count();
     let max_prefix_chars = MAX_WS_LINE_CHARS.saturating_sub(suffix_chars);
 
-    for line in raw.lines() {
+    for (emitted_lines, line) in raw.lines().enumerate() {
         // 1. Redactar secretos por línea manteniendo el signo inicial (`+`, `-`, ` `).
         let (prefix, content) =
             if line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
@@ -1729,7 +1728,6 @@ fn redact_and_bound_diff(raw: &str) -> (String, bool, bool) {
         }
         out.push_str(&rendered);
         out.push('\n');
-        emitted_lines += 1;
     }
 
     (out, redacted, truncated)

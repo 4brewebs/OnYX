@@ -315,3 +315,322 @@ fn existing_get_routes_are_not_affected_by_the_new_guard() {
         r.text()
     );
 }
+
+#[test]
+fn workspace_diff_requires_rev_and_returns_409_when_stale() {
+    let srv = ServeGuard::start_with(
+        "ws_diff_rev",
+        ServeOpts {
+            prepare: Some(&init_sample_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let bearer = srv.bearer();
+
+    let st1 = srv.get(
+        "/api/v1/workspace/status?fresh=1",
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(st1.status, 200);
+    let j1 = st1.json();
+    let boot = j1["boot"].as_str().unwrap().to_string();
+    let rev1 = j1["rev"].as_u64().unwrap();
+
+    // Sin `rev` → 400.
+    let no_rev = srv.get(
+        "/api/v1/workspace/diff?path=stats.py",
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(no_rev.status, 400, "{}", no_rev.text());
+
+    // Con `rev` actual → 200 y diff sin cabeceras empezando en `@@`.
+    let ok = srv.get(
+        &format!("/api/v1/workspace/diff?path=stats.py&rev={rev1}"),
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    let ok_json = ok.json();
+    assert_eq!(ok_json["schema"], "onyx.web.workspace.v1");
+    assert_eq!(ok_json["boot"], boot);
+    assert_eq!(ok_json["rev"], rev1);
+    assert_eq!(ok_json["view_id"], format!("live:{boot}:{rev1}"));
+    assert_eq!(ok_json["path"], "stats.py");
+    assert_eq!(ok_json["status"], "modified");
+    assert_eq!(ok_json["kind"], "text");
+    assert_eq!(ok_json["truncated"], false);
+    assert_eq!(ok_json["redacted"], false);
+    let diff = ok_json["diff"].as_str().expect("diff string");
+    assert!(diff.starts_with("@@ "), "got diff: {diff:?}");
+
+    // Fichero no cambiado → 404 not_changed.
+    let not_changed = srv.get(
+        &format!("/api/v1/workspace/diff?path=missing.py&rev={rev1}"),
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(not_changed.status, 404, "{}", not_changed.text());
+    assert_eq!(not_changed.json()["error"], "not_changed");
+
+    // Modificar disco y refrescar para subir `rev`.
+    fs::write(srv.ws.ws.join("stats.py"), "a = 1\nb = 999\n").unwrap();
+    let st2 = srv.get(
+        "/api/v1/workspace/status?fresh=1",
+        &[("Authorization", &bearer)],
+    );
+    let rev2 = st2.json()["rev"].as_u64().unwrap();
+    assert!(rev2 > rev1);
+
+    // Pedir diff con `rev1` obsoleto → 409 stale con boot y rev2 actuales.
+    let stale = srv.get(
+        &format!("/api/v1/workspace/diff?path=stats.py&rev={rev1}"),
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(stale.status, 409, "{}", stale.text());
+    let sj = stale.json();
+    assert_eq!(sj["schema"], "onyx.web.workspace.v1");
+    assert_eq!(sj["error"], "stale");
+    assert_eq!(sj["boot"], boot);
+    assert_eq!(sj["rev"], rev2);
+}
+
+#[test]
+fn workspace_diff_traversal_and_absolute_paths_never_leak_canary() {
+    let canary = "OUTSIDE-DIFF-CANARY-9912";
+    let srv = ServeGuard::start_with(
+        "ws_diff_traversal",
+        ServeOpts {
+            prepare: Some(&|dir| {
+                init_sample_repo(dir);
+                fs::write(
+                    dir.parent().unwrap().join("secret.txt"),
+                    format!("{canary}\n"),
+                )
+                .unwrap();
+            }),
+            ..ServeOpts::default()
+        },
+    );
+    let bearer = srv.bearer();
+    let st = srv.get(
+        "/api/v1/workspace/status?fresh=1",
+        &[("Authorization", &bearer)],
+    );
+    let rev = st.json()["rev"].as_u64().unwrap();
+
+    for raw_path in [
+        "../secret.txt",
+        "a/../secret.txt",
+        "./stats.py",
+        "/etc/passwd",
+        "%2e%2e%2fsecret.txt",
+        "%252e%252e%252fsecret.txt",
+    ] {
+        let r = srv.get(
+            &format!("/api/v1/workspace/diff?path={raw_path}&rev={rev}"),
+            &[("Authorization", &bearer)],
+        );
+        assert_eq!(r.status, 400, "path={raw_path}: {}", r.text());
+        assert_eq!(r.json()["error"], "bad_path", "path={raw_path}");
+        assert!(
+            !r.text().contains(canary),
+            "canary leaked for path={raw_path}"
+        );
+    }
+}
+
+#[test]
+fn workspace_diff_option_like_path_is_not_interpreted_by_git() {
+    let srv = ServeGuard::start_with(
+        "ws_diff_opt",
+        ServeOpts {
+            prepare: Some(&init_sample_repo),
+            ..ServeOpts::default()
+        },
+    );
+    let bearer = srv.bearer();
+    let st = srv.get(
+        "/api/v1/workspace/status?fresh=1",
+        &[("Authorization", &bearer)],
+    );
+    let rev = st.json()["rev"].as_u64().unwrap();
+
+    let out_file = srv.ws.root.join("should_not_exist");
+    let flag_path = format!("--output={}", out_file.to_string_lossy().replace('\\', "/"));
+
+    for bad in ["-x", &flag_path] {
+        let r = srv.get(
+            &format!("/api/v1/workspace/diff?path={bad}&rev={rev}"),
+            &[("Authorization", &bearer)],
+        );
+        assert_eq!(r.status, 400, "bad={bad}: {}", r.text());
+        assert_eq!(r.json()["error"], "bad_path");
+    }
+    assert!(
+        !out_file.exists(),
+        "git must never interpret option-like path and create output file"
+    );
+}
+
+#[test]
+fn workspace_busy_returns_503_with_retry_after() {
+    use std::time::{Duration, Instant};
+
+    let tmp_bin = std::env::temp_dir().join(format!("onyx_ws_busy_bin_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_bin);
+    fs::create_dir_all(&tmp_bin).unwrap();
+
+    let sleep_flag = tmp_bin.join("slow.flag");
+    let holding_ready = tmp_bin.join("holding.ready");
+
+    let sys_path = std::env::var_os("PATH").expect("PATH must be set");
+    let real_git = std::env::split_paths(&sys_path)
+        .find_map(|d| {
+            #[cfg(windows)]
+            let cands = ["git.exe", "git.cmd", "git"];
+            #[cfg(not(windows))]
+            let cands = ["git"];
+            for name in cands {
+                let p = d.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .expect("real git binary on PATH");
+
+    #[cfg(unix)]
+    {
+        let wrapper = tmp_bin.join("git");
+        let script = format!(
+            "#!/bin/sh\nif [ -f \"{}\" ]; then\n  touch \"{}\"\n  sleep 2\nfi\nexec \"{}\" \"$@\"\n",
+            sleep_flag.display(),
+            holding_ready.display(),
+            real_git.display()
+        );
+        fs::write(&wrapper, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let wrapper = tmp_bin.join("git.cmd");
+        let script = format!(
+            "@echo off\r\nif exist \"{}\" (\r\n  echo ready > \"{}\"\r\n  ping -n 3 127.0.0.1 >nul\r\n)\r\n\"{}\" %*\r\n",
+            sleep_flag.display(),
+            holding_ready.display(),
+            real_git.display()
+        );
+        fs::write(&wrapper, script).unwrap();
+    }
+
+    let mut path_list = vec![tmp_bin.clone()];
+    path_list.extend(std::env::split_paths(&sys_path));
+    let joined_path = std::env::join_paths(path_list)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let srv = ServeGuard::start_with(
+        "ws_diff_busy",
+        ServeOpts {
+            prepare: Some(&init_sample_repo),
+            extra_env: &[("PATH", &joined_path)],
+            ..ServeOpts::default()
+        },
+    );
+    let bearer = srv.bearer();
+
+    let st = srv.get(
+        "/api/v1/workspace/status?fresh=1",
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(st.status, 200, "{}", st.text());
+    let rev = st.json()["rev"].as_u64().unwrap();
+
+    fs::write(&sleep_flag, "1").unwrap();
+    let addr = srv.addr;
+    let bearer_bg = bearer.clone();
+    let bg = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok(mut stream) = std::net::TcpStream::connect(addr) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let req = build_request(
+                "GET",
+                "/api/v1/workspace/status?fresh=1",
+                &[("Authorization", &bearer_bg)],
+                None,
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink);
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !holding_ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        holding_ready.exists(),
+        "slow git wrapper never entered the panel git mutex"
+    );
+
+    let busy = srv.get(
+        &format!("/api/v1/workspace/diff?path=stats.py&rev={rev}"),
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(busy.status, 503, "{}", busy.text());
+    assert_eq!(busy.header("retry-after"), Some("1"));
+    assert_eq!(busy.json()["error"], "busy");
+
+    let _ = fs::remove_file(&sleep_flag);
+    let _ = bg.join();
+    let _ = fs::remove_dir_all(&tmp_bin);
+}
+
+#[test]
+fn workspace_diff_redacts_secret_end_to_end() {
+    let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+    let srv = ServeGuard::start_with(
+        "ws_diff_redact",
+        ServeOpts {
+            prepare: Some(&|dir| {
+                git_in(dir, &["init", "-q"]);
+                git_in(dir, &["config", "user.name", "Test"]);
+                git_in(dir, &["config", "user.email", "test@example.com"]);
+                fs::write(dir.join("config.py"), "key = empty\n").unwrap();
+                git_in(dir, &["add", "config.py"]);
+                git_in(dir, &["commit", "-q", "-m", "init"]);
+                fs::write(dir.join("config.py"), format!("key = {secret}\n")).unwrap();
+            }),
+            ..ServeOpts::default()
+        },
+    );
+    let bearer = srv.bearer();
+    let st = srv.get(
+        "/api/v1/workspace/status?fresh=1",
+        &[("Authorization", &bearer)],
+    );
+    let rev = st.json()["rev"].as_u64().unwrap();
+
+    let r = srv.get(
+        &format!("/api/v1/workspace/diff?path=config.py&rev={rev}"),
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let body = r.text();
+    assert!(!body.contains(secret), "raw secret leaked in body: {body}");
+    assert!(
+        !body.contains("[REDACTED]"),
+        "literal [REDACTED] must be replaced by presentation mark: {body}"
+    );
+    let j = r.json();
+    assert_eq!(j["redacted"], true);
+    let diff = j["diff"].as_str().expect("diff string");
+    assert!(
+        diff.contains("+key = ██ redacted"),
+        "expected redacted line with leading '+': {diff:?}"
+    );
+}

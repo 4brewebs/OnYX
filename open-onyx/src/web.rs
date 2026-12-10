@@ -45,7 +45,8 @@ use crate::time_debug::TimeDebugState;
 use crate::tui_input::WorkspaceFileIndex;
 use crate::vault::session_display_label;
 use crate::workspace_view::{
-    StatusResult, WS_FRESH_WAIT_MS, WorkspaceWatch, serialize_live_status,
+    DiffError, GitRunner, StatusResult, WS_FRESH_WAIT_MS, WorkspaceWatch, WsView, compute_diff,
+    serialize_live_diff, serialize_live_status, validate_rel_path,
 };
 
 pub const DEFAULT_WEB_BIND: &str = "127.0.0.1:8787";
@@ -2781,6 +2782,114 @@ fn dispatch_http_request<W: Write>(
                 body.as_bytes(),
                 &base_extra,
             )?;
+            Ok(None)
+        }
+        ("GET", "/api/v1/workspace/diff") => {
+            let Some(path) = parse_query_param(&req.query, "path") else {
+                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                return Ok(None);
+            };
+            if validate_rel_path(&path).is_err() {
+                write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                return Ok(None);
+            }
+            let Some(req_rev) =
+                parse_query_param(&req.query, "rev").and_then(|v| v.parse::<u64>().ok())
+            else {
+                write_json_error(out, 400, "Bad Request", "bad_rev", &base_extra)?;
+                return Ok(None);
+            };
+
+            let snap = hub.workspace_watch.current();
+            let Some(snap) = snap else {
+                let body = serde_json::json!({
+                    "schema": "onyx.web.workspace.v1",
+                    "error": "stale",
+                    "boot": hub.workspace_watch.boot(),
+                    "rev": 0,
+                })
+                .to_string();
+                write_http_response(
+                    out,
+                    409,
+                    "Conflict",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            };
+            if snap.rev != req_rev {
+                let body = serde_json::json!({
+                    "schema": "onyx.web.workspace.v1",
+                    "error": "stale",
+                    "boot": snap.boot,
+                    "rev": snap.rev,
+                })
+                .to_string();
+                write_http_response(
+                    out,
+                    409,
+                    "Conflict",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    &base_extra,
+                )?;
+                return Ok(None);
+            }
+
+            if !snap.result.available || !snap.result.files.iter().any(|f| f.path == path) {
+                write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                return Ok(None);
+            }
+
+            let Some(ref root) = hub.workspace_root else {
+                write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                return Ok(None);
+            };
+
+            let _git_guard = match hub.workspace_watch.git_lock().try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let mut extra = vec![("Retry-After", "1".to_string())];
+                    extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                    write_json_error(out, 503, "Service Unavailable", "busy", &extra)?;
+                    return Ok(None);
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            };
+
+            let runner = GitRunner::new(root.clone());
+            match compute_diff(
+                &runner,
+                hub.policy.as_ref(),
+                &WsView::Live,
+                &snap.result,
+                &path,
+            ) {
+                Ok(diff_res) => {
+                    let body = serialize_live_diff(&snap.boot, snap.rev, &diff_res);
+                    write_http_response(
+                        out,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        &base_extra,
+                    )?;
+                }
+                Err(DiffError::BadPath) => {
+                    write_json_error(out, 400, "Bad Request", "bad_path", &base_extra)?;
+                }
+                Err(DiffError::NotChanged) => {
+                    write_json_error(out, 404, "Not Found", "not_changed", &base_extra)?;
+                }
+                Err(DiffError::Git(_)) => {
+                    let mut extra = vec![("Retry-After", "1".to_string())];
+                    extra.extend(base_extra.iter().map(|(k, v)| (*k, v.clone())));
+                    write_json_error(out, 503, "Service Unavailable", "git_error", &extra)?;
+                }
+            }
             Ok(None)
         }
         ("GET", "/api/v1/state") => {
