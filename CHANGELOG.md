@@ -4,8 +4,33 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
-### Added (`open-onyx` — Glass-Box Graph viewer foundation: topology fields, hardened SSE stream & embedded module assets)
+## [0.2.1] - 2026-12-10
 
+### Added (`open-onyx` — Centralized RAM-only LLM Setup Manager)
+
+- **Zero-config interactive startup (`open-onyx/src/{main.rs, llm_profile.rs, llm_driver.rs}`)**: `openonyx chat` and `openonyx serve` now start cleanly in an `unconfigured` state when no provider, profile, or API key is set (removing the implicit Gemini fallback; headless `run`/`bench` still require a resolved target). Turns while `unconfigured` return an actionable message with zero sockets or network traffic.
+- **Session-only API keys & out-of-band HTTP API (`open-onyx/src/{llm_profile.rs, web.rs}`)**: added `LlmKeySource::SessionMemory` so API keys entered in the UI/TUI stay strictly in active process RAM, never enter ticks/snapshots/transcripts, and never appear in `GET /api/v1/state` (which exposes only `llm_configured`, `llm_api_base`, and `llm_has_key`). Added authenticated, CSRF-guarded `POST /api/v1/llm/config` (`configure`, `select_profile`, `save_profile`, `delete_profile`) completely outside `/api/v1/command`. Saving a profile atomically writes non-secret metadata only (`id`, `provider`, `model`, `effort`, `api_base`, `api_key_env`) to `~/.onyx/config.toml` (never `api_key`, never repo `.onyx/config.toml`).
+- **Web PWA modal & TUI `/llm` overlay (`open-onyx/web/{index.html, app.js, styles.css}`, `open-onyx/src/{tui.rs, tui_palette.rs}`)**: upgraded `#llm-modal` into a centralized setup & profile manager with `#llm-unconfigured-banner`, auto-open once on `unconfigured` startup, RAM-only masked API key input, custom-host opt-in, and collapsible non-secret profile saving; added local `/llm` (`/setup`) overlay and `"LLM setup (/llm)"` in `Ctrl+K` with masked input and key-buffer wipe on close.
+
+### Added (`open-onyx` — Chat PWA UX & editorial visual polish)
+
+- **Accessible live UX & zero-polling watchdog (`open-onyx/web/{app.js, index.html, styles.css, graph.css}`, `open-onyx/web/tests/pwa-ux.*`)**:
+  - Single coalesced announcement queue (`announce`, `announceAlert`, native `document.ariaNotify` with DOM live-region fallback) and strict live-region allowlist.
+  - Chat SSE watchdog migrated to a one-shot timeout (**zero `setInterval`**).
+  - Collapsible desktop side panels and mobile `<dialog>` panels drawer (`< 60rem`), Session & Chat-Actions popovers, conditional topbar chips with `#stop-btn` (`■ Stop` / `■ Stop sub`) and 80/75 context-chip hysteresis, forced-open approval/alert disclosure without stealing focus, and editorial visual polish across `styles.css` and `graph.css` (`tabular-nums`, `color-mix` hairlines, `@starting-style` under `prefers-reduced-motion: no-preference`).
+
+### Added (`open-onyx` — CLI `doctor` check & manual documentation for 0.2.1)
+
+- **`openonyx doctor` Git check for Workspace panel (`open-onyx/src/ops.rs`)**: emits the warning `Workspace panel needs git` when the `git` executable cannot be spawned on `PATH`, covered by `doctor_warns_workspace_panel_needs_git_without_git` and `doctor_has_no_panel_warning_with_git`.
+- **Manual Chapter 07 ES/EN (`docs/manual/07-espacio-de-trabajo-en-disco.md`, `docs/manual/07-workspace-on-disk.md`)**: complete reference for Workspace · On disk (endpoints, constants, limits `L-1`–`L-12`), Glass-Box Graph `/graph` (Lanes/List/Classic, semantic zoom, topology fields, hardened SSE, `L-11`/`L-13`/`L-14`), and Centralized LLM Setup Manager, linked from `docs/world-graph.md`, `docs/manual/04-*.md`, and `docs/manual/SUMMARY.md`.
+
+### Added (`open-onyx` — Glass-Box Graph viewer: 3 modes, semantic zoom, hardened SSE & live render budget)
+
+- **Classic SVG module, 3-mode View Switcher & 3-level Semantic Zoom (`open-onyx/web/{graph-classic.js, graph.js, graph.css, graph.html}`)**:
+  - Restored the 3-column SVG diagram inside `/graph-classic.js` (`OnyxGraphClassic`), mounted exclusively in `#gb-stage` alongside `Lanes` (default) and `List` via `#gb-view-lanes` / `#gb-view-list` / `#gb-view-classic` (persisted in `onyx.ui.v1.graphView`).
+  - Added `Z1` (`3.25rem`) / `Z2` (`7.5rem`, default) / `Z3` (`12rem`) semantic zoom in Lanes (`onyx.graph.v1.zoom`, `Ctrl`/`Cmd`+wheel and 2-pointer pinch with horizontal scroll-anchor preservation).
+  - Hardened Graph SSE client with a `45 s` one-shot liveness timer (**zero `setInterval`**), jittered exponential backoff (`1..30 s ±20%`), 401 auth probe, 3-fast-fail tab cap, `requestAnimationFrame` burst coalescing, `lastData` dedup, and `event: milestones` handling.
+  - Added a horizontal render window on large frames (`F3` 2,000 concepts / 660 columns) keeping live DOM nodes `<= 2500` while mounting `F2` completely, preserving true `aria-colcount`/`aria-colindex` and window-aware `End`/`Ctrl+Home` keyboard navigation.
 - **Additive topology fields (`open-onyx/src/graph_proj.rs`)**: extended `GraphNodeSummary` under `onyx.graph.topology.v1` with `mem_kind` (normalized across `call|observe|say|denied|tool_error|user|system|other`), `mem_seq`/`mem_tick` on every memory node, `mem_tool` (first scrubbed token ≤ 64 chars on `call`), `mem_agent` (smallest `agent.has_memory` owner), and `is_root` on every agent node without changing any legacy field (`kind`, `lane`, `label`, `state`, `badges`, `edges`). Verified 2,000-memory frame size at ~376.5 KiB (≤ 512 KiB budget).
 - **Hardened Graph SSE stream (`open-onyx/src/web.rs`, `open-onyx/tests/web_graph_contract.rs`)**: `publish_live_graph` skips byte-identical frames at the same tick without bumping `version` or waking subscribers; `/api/v1/graph/events` writes `retry: 3000` once at stream start, answers a 5th subscriber with `429 Too Many Requests`, `Retry-After: 3`, and JSON `{"error":"too_many_subscribers","message":...,"retry_after":3}`, pushes `event: milestones` on connect and whenever the milestone list changes (blake3 digest), and strictly stays within `{topology, ping, milestones}`.
 - **Embedded `/graph-layout.js` and `/graph-classic.js` assets (`open-onyx/web/{graph-layout.js, graph-classic.js, graph.html}`, `open-onyx/src/web.rs`)**: publicly served (`GET`/`HEAD`) with `application/javascript; charset=utf-8`, strict CSP/Trusted Types headers, forbidden-sink guards, and `<script defer>` ordering `/graph-layout.js` → `/graph-classic.js` → `/graph.js`.

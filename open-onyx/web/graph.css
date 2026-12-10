@@ -918,7 +918,11 @@ body {
   overflow: hidden;
 }
 
-@container gb-main (max-width: 47.99rem) {
+.gb-inspector[hidden] {
+  display: none;
+}
+
+@container gb-main (width < 48rem) {
   .gb-inspector {
     display: none;
   }
