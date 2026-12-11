@@ -88,8 +88,12 @@ La línea de tiempo es el producto:
 
 ```bash
 cargo install open-onyx
-# O desde fuentes (raíz del repo): cargo install --path open-onyx
-# Nota: crates.io tiene ahora la 0.2.0; hasta que se publique la 0.2.1, instálala desde fuentes con cargo install --path open-onyx
+# 0.2.1 está en prerelease: crates.io aún tiene la 0.2.0. Para probar la 0.2.1, instálala desde fuentes:
+#   git clone https://github.com/4brewebs/OnYX && cd OnYX && git switch release/0.2.1
+#   cargo run --release -p open-onyx -- serve        # compila y arranca la PWA web
+#   cargo build --release -p open-onyx               # o compila y luego: ./target/release/openonyx serve
+#   cargo install --path open-onyx --locked          # o instala el binario desde este checkout
+#   openonyx --version                               # -> openOnyx 0.2.1
 
 export GEMINI_API_KEY="..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
@@ -105,8 +109,12 @@ openonyx chat --auto-save
 
 ```powershell
 cargo install open-onyx
-# O desde fuentes (raíz del repo): cargo install --path open-onyx
-# Nota: crates.io tiene ahora la 0.2.0; hasta que se publique la 0.2.1, instálala desde fuentes con cargo install --path open-onyx
+# 0.2.1 está en prerelease: crates.io aún tiene la 0.2.0. Para probar la 0.2.1, instálala desde fuentes:
+#   git clone https://github.com/4brewebs/OnYX && cd OnYX && git switch release/0.2.1
+#   cargo run --release -p open-onyx -- serve        # compila y arranca la PWA web
+#   cargo build --release -p open-onyx               # o compila y luego: ./target/release/openonyx serve
+#   cargo install --path open-onyx --locked          # o instala el binario desde este checkout
+#   openonyx --version                               # -> openOnyx 0.2.1
 
 $env:GEMINI_API_KEY = "..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
