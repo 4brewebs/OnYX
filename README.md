@@ -22,6 +22,7 @@
 <p>
   <a href="#quick-start">Quick Start</a> ·
   <a href="#why-openonyx">Why openOnyx</a> ·
+  <a href="#see-it-web-pwa--glass-box-graph">Screenshots</a> ·
   <a href="#feature-map">Feature Map</a> ·
   <a href="#security-honestly-stated">Security</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -44,9 +45,12 @@ The timeline is the product:
 
 <div align="center">
 
-| Web PWA Workspace *(UI preview)* | Glass-Box Graph · Timeline Lanes *(UI preview)* |
-| :---: | :---: |
-| <img src="design/add-collapsible-side-panels/02-escritorio-desplegado.png" alt="openOnyx Web PWA Workspace preview" width="420" /> | <img src="design/add-graph-lanes-grid/04-grafo-carriles.png" alt="Glass-Box Graph timeline lanes preview" width="420" /> |
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/pwa-chat-light.webp" />
+  <img src="docs/media/pwa-chat-dark.webp" alt="openOnyx Web PWA: a finished agent turn with plan_update, fs_edit and shell_exec calls, each tagged with its tick, the test output expanded and the agent's answer" width="880" />
+</picture>
+
+<sub>Real capture of <code>openonyx serve</code> (release/0.2.1) · scripted test model, see note below. Every call and observation carries its tick (<code>t9</code>, <code>t10</code>…).</sub>
 
 </div>
 
@@ -55,6 +59,7 @@ The timeline is the product:
 
 - [Why openOnyx](#why-openonyx)
 - [Quick start](#quick-start)
+- [See it: Web PWA & Glass-Box Graph](#see-it-web-pwa--glass-box-graph)
 - [Feature map](#feature-map)
 - [Security, honestly stated](#security-honestly-stated)
 - [Architecture](#architecture)
@@ -86,6 +91,7 @@ The timeline is the product:
 ```bash
 cargo install open-onyx
 # Or from source (repo root): cargo install --path open-onyx
+# Note: crates.io currently ships 0.2.0; until 0.2.1 is published, get it from source with cargo install --path open-onyx
 
 export GEMINI_API_KEY="..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
@@ -102,6 +108,7 @@ openonyx chat --auto-save
 ```powershell
 cargo install open-onyx
 # Or from source (repo root): cargo install --path open-onyx
+# Note: crates.io currently ships 0.2.0; until 0.2.1 is published, get it from source with cargo install --path open-onyx
 
 $env:GEMINI_API_KEY = "..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
@@ -116,6 +123,52 @@ openonyx chat --auto-save
 > **Thirty-second tour:** Interactive `openonyx chat` and `openonyx serve` also start with zero config (configure provider, endpoint, and a RAM-only API key in `/llm` or the Web modal — never written to disk or ticks) · `Tab` toggles **PLAN**/**BUILD** (Plan is unconditionally read-only) · approve or deny diff previews (`y`/`n`) · `/undo` reverts the last effect transactionally · `Alt+←`/`Alt+→` scrubs time · `F1..F5` switches views (Chat, Agents, Sprout, Plan & Diff, Timeline) · `Ctrl+K` opens the command palette · `!cmd` runs a sandboxed command even mid-freeze.
 
 Full walkthrough: [01 · First Steps](docs/manual/01-first-steps.md) (EN) · [01 · Primeros pasos](docs/manual/01-primeros-pasos.md) (ES)
+
+## See it: Web PWA & Glass-Box Graph
+
+```bash
+openonyx serve      # http://127.0.0.1:8787/ ; prints a session API key for the login dialog
+```
+
+`serve` binds to loopback by default and generates a random session API key when you don't pass `--api-key`. The chat lives at `/` and the Glass-Box Graph at `/graph`.
+
+<div align="center">
+
+| Scent-Heated Approval | TimeFreeze debugger in the browser |
+| :---: | :---: |
+| <img src="docs/media/pwa-approval-dark.webp" alt="Approval dock for an fs_edit: impact line with callers, hops and heat, the raw arguments and a unified diff, with Approve and Deny buttons" width="420" /> | <img src="docs/media/pwa-time-debugger-dark.webp" alt="Amber Time Debugger bar: frozen at tick 24 of 30, with Present, Step, Step 1 LLM and Resume, and a warning listing what branching from the cursor would revert" width="420" /> |
+| The impact and the diff show up **before** you approve. | Freeze, step and scrub ticks without spending tokens. |
+
+| Glass-Box Graph · Lanes + Inspector | Glass-Box Graph · time-travel scrubber |
+| :---: | :---: |
+| <img src="docs/media/graph-lanes-inspector-dark.webp" alt="Glass-Box Graph Lanes view: LLM and tool-call lanes over ticks, with the Inspector showing the fs_edit call's attributes and neighbors" width="420" /> | <img src="docs/media/graph-time-travel-dark.webp" alt="Glass-Box Graph viewing milestone t10 in historical mode, with the milestone strip, Rewind to tick 10 and Fork from tick 10 buttons" width="420" /> |
+| Read-only view of the agent's own state: Lanes, List or Classic. | Viewing a milestone doesn't move the session cursor. Rewind and Fork are explicit. |
+
+| Session menu | Side panels: plan, On disk, telemetry |
+| :---: | :---: |
+| <img src="docs/media/pwa-session-menu-dark.webp" alt="Session popover listing LLM target, agent, time debugger tick, sandbox, vault, context usage, Glass-Box Graph link, theme and sign out" width="420" /> | <img src="docs/media/pwa-panels-dark.webp" alt="Expanded side column with Live Plan checklist, On disk tracked and untracked files, Services and Telemetry token counters" width="420" /> |
+
+<img src="docs/media/pwa-mobile-dark.webp" alt="Three phone screens: chat with a finished turn, the Panels drawer, and the Glass-Box Graph List view with the time-travel strip" width="720" />
+
+<sub>Mobile (390 px): chat, the Panels drawer and the graph's List view.</sub>
+
+</div>
+
+<details>
+<summary><strong>Light theme · LLM setup</strong></summary>
+
+<div align="center">
+
+| Light theme | LLM Setup & Profiles (keys stay in RAM) |
+| :---: | :---: |
+| <img src="docs/media/graph-lanes-inspector-light.webp" alt="Glass-Box Graph Lanes view with the Inspector in the light theme" width="420" /> | <img src="docs/media/pwa-llm-setup-dark.webp" alt="LLM Setup and Profiles dialog with provider, effort, model, endpoint and a session-only API key field" width="420" /> |
+
+</div>
+
+</details>
+
+> [!NOTE]
+> These screenshots are real captures of `openonyx serve` from `release/0.2.1` (commit `11d542c`) in headless Chrome. The agent runs against a scripted OpenAI-compatible test model in a scratch Python repo, so you're seeing the real UI with deterministic content, not a live LLM.
 
 ## Feature map
 
