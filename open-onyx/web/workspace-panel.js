@@ -35,13 +35,17 @@
     return 'ctx';
   }
 
-  function safeLabel(raw) {
+  function safeLabel(raw, opts) {
     const s = String(raw == null ? '' : raw);
+    // `allowTab` (solo para el contenido de líneas de diff, que se pinta con
+    // `white-space: pre`): un tabulador es indentación legítima, no un control
+    // a visualizar como `⟦U+0009⟧`; el resto de controles/BiDi se siguen escapando.
+    const allowTab = Boolean(opts && opts.allowTab);
     let out = '';
     for (let i = 0; i < s.length; i++) {
       const code = s.charCodeAt(i);
       const isCtrl =
-        code <= 0x1f ||
+        (code <= 0x1f && !(allowTab && code === 0x09)) ||
         (code >= 0x7f && code <= 0x9f) ||
         (code >= 0x202a && code <= 0x202e) ||
         (code >= 0x2066 && code <= 0x2069);
@@ -529,7 +533,7 @@
     const parts = rawLine.split(WS_REDACTION_MARK);
     for (let i = 0; i < parts.length; i++) {
       if (parts[i].length > 0) {
-        lineEl.appendChild(document.createTextNode(safeLabel(parts[i])));
+        lineEl.appendChild(document.createTextNode(safeLabel(parts[i], { allowTab: true })));
       }
       if (i + 1 < parts.length) {
         const span = document.createElement('span');
