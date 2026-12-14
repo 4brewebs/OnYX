@@ -894,6 +894,15 @@ body {
   display: none;
 }
 
+/* Mismo caso que `.gb-empty`: el `display: flex` de autor pisa la regla UA
+   `[hidden] { display: none }`. Sin esto la Concept Shelf sigue visible en
+   modo Classic y la lista vacía ocupa espacio en Lanes (el JS ya alterna
+   `hidden` en ambos). */
+.gb-shelf[hidden],
+.gb-list[hidden] {
+  display: none;
+}
+
 .gb-empty-title {
   margin: 0 0 0.35rem;
   font-size: 16px;
