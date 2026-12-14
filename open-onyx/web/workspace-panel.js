@@ -400,7 +400,7 @@
 
   Generation.prototype.next = function next(timeoutMs) {
     this.abort();
-    this._gen += 1;
+    const gen = this._gen;
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     this._ctrl = ctrl;
     let signal = ctrl ? ctrl.signal : undefined;
@@ -421,7 +421,7 @@
         );
       }
     }
-    return { gen: this._gen, signal };
+    return { gen, signal };
   };
 
   Generation.prototype.isCurrent = function isCurrent(gen) {
@@ -429,6 +429,10 @@
   };
 
   Generation.prototype.abort = function abort() {
+    // Invalidar la generación en vuelo: abortar sin incrementar `_gen` dejaba
+    // `isCurrent(gen) === true` y los catch de los loaders escribían sobre
+    // nodos ya anulados por `destroyBlockBody` (TypeError no capturado).
+    this._gen += 1;
     if (this._ctrl) {
       try {
         this._ctrl.abort();
@@ -1574,14 +1578,21 @@
         if (!blk.statusGen.isCurrent(gen) || !blk.el.open) return;
         if (res.ok && res.json) {
           renderStatusIntoBlock(blk, res.json);
-        } else {
+        } else if (blk.toolbarMetaEl && blk.statusNoteEl) {
           const errCode = (res.json && res.json.error) || `HTTP ${res.status}`;
           blk.toolbarMetaEl.textContent = reasonText(errCode);
           blk.statusNoteEl.textContent = reasonText(errCode);
           blk.statusNoteEl.classList.remove('hidden');
         }
       } catch (err) {
-        if (!blk.statusGen.isCurrent(gen) || !blk.el.open) return;
+        if (
+          !blk.statusGen.isCurrent(gen) ||
+          !blk.el.open ||
+          !blk.toolbarMetaEl ||
+          !blk.statusNoteEl
+        ) {
+          return;
+        }
         const msg =
           err && err.name === 'AbortError'
             ? reasonText('timeout')
