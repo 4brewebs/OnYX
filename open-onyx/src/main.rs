@@ -1303,6 +1303,23 @@ fn pin_subagent_responder_factory(
     timeouts: LlmTimeouts,
 ) -> PinnedResponderFactory {
     Arc::new(move || {
+        // En arranque interactivo `unconfigured` (`chat`/`serve`) el objetivo
+        // activo es un marcador OpenAI con modelo y clave vacíos: sin este
+        // guard, un `/spawn` construiría un `OpenAiResponder` contra
+        // `api.openai.com` y rompería la promesa de 0 sockets mientras no hay
+        // proveedor configurado. Igual que el driver principal, respondemos
+        // con un mensaje accionable y sin red.
+        if !handle.is_configured() {
+            return Box::new(|| -> Box<dyn Responder> {
+                Box::new(|req: &AgentView| {
+                    Some(Reply::done(
+                        req.agent,
+                        req.request,
+                        "No LLM provider is configured yet. Open Session -> LLM (Web UI) or `/llm` (TUI) to select a profile or enter a provider, model, and session API key.",
+                    ))
+                })
+            });
+        }
         let target = handle.active_target();
         // El objetivo congelado no lleva timeouts (son de sesión): se aplican
         // los de la sesión de arranque (`FIX-02`).
@@ -2844,6 +2861,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn pinned_subagent_factory_answers_unconfigured_without_network() {
+        use onyx_soul_agents::ConceptId;
+
+        let handle = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        let pinned = pin_subagent_responder_factory(handle, LlmTimeouts::default());
+        let build_responder = pinned();
+        let mut responder = build_responder();
+        let req = AgentView {
+            agent: ConceptId(1),
+            request: 7,
+            name: "sub".to_string(),
+            goal: "do something".to_string(),
+            tools: Vec::new(),
+            memory: Vec::new(),
+            pending_approval: None,
+            props: Vec::new(),
+        };
+        let reply = responder.respond(&req).expect("unconfigured reply");
+        assert_eq!(reply.agent, ConceptId(1));
+        assert_eq!(reply.request, 7);
+        assert_eq!(reply.verb, Verb::Done);
+        assert!(
+            reply.payload.contains("No LLM provider is configured yet"),
+            "unexpected unconfigured payload: {}",
+            reply.payload
+        );
+    }
 
     /// `FIX-02` (cierre de auditoría): precedencia CLI > env > default y el
     /// contrato `> 0`: `0` o no numérico en env cuentan como no fijado (nunca
