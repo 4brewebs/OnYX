@@ -167,6 +167,8 @@
     assert(gen.isCurrent(second.gen) === true, 'second gen current');
     assert(first.signal && first.signal.aborted === true, 'first AbortSignal aborted');
     gen.abort();
+    assert(gen.isCurrent(second.gen) === false, 'current gen stale after abort');
+    assert(second.signal && second.signal.aborted === true, 'second AbortSignal aborted');
 
     // 8. lruCache eviction & touch
     const cache = P.lruCache(2);
