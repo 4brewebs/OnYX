@@ -904,18 +904,8 @@ fn resolve_llm_config(
     let allow_custom_auth_host = cli.allow_custom_auth_host || allow_custom_auth_host_from_env();
 
     // `REQ-04.2`: presupuesto explícito de extended thinking, resuelto una vez
-    // antes del match: la CLI manda; el env se valida con el mismo contrato
-    // (`0` = off, >= 1024, <= 60000) y un valor inválido es **error duro**
-    // (mismo trato que el flag CLI). Se puebla en los tres proveedores para
-    // conservarlo en caliente (`/provider anthropic`).
-    let thinking_budget = match cli.thinking_budget {
-        Some(value) => Some(value),
-        None => env::var("ANTHROPIC_THINKING_BUDGET")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|raw| parse_thinking_budget(&raw))
-            .transpose()?,
-    };
+    // antes del match (ver [`resolve_thinking_budget`]).
+    let thinking_budget = resolve_thinking_budget(cli)?;
 
     match provider {
         LlmProvider::Gemini => {
@@ -1041,6 +1031,23 @@ fn resolve_llm_config(
     }
 }
 
+/// `REQ-04.2`: presupuesto explícito de extended thinking, resuelto una vez antes
+/// de construir el `LlmConfig`: la CLI manda; el env (`ANTHROPIC_THINKING_BUDGET`)
+/// se valida con el mismo contrato (`0` = off, >= 1024, <= 60000) y un valor
+/// inválido es **error duro** (mismo trato que el flag CLI). Se puebla en los tres
+/// proveedores para conservarlo en caliente (`/provider anthropic`).
+fn resolve_thinking_budget(cli: &CliArgs) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    match cli.thinking_budget {
+        Some(value) => Ok(Some(value)),
+        None => env::var("ANTHROPIC_THINKING_BUDGET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| parse_thinking_budget(&raw))
+            .transpose()
+            .map_err(Into::into),
+    }
+}
+
 /// Resolución interactiva para `openonyx chat` y `openonyx serve`
 /// (`add-llm-setup-manager`):
 /// - Si el usuario especificó `--provider` o `ONYX_PROVIDER`, aplica la misma
@@ -1094,6 +1101,27 @@ fn resolve_llm_config_interactive(
             }
             if let Some(e) = cli.effort {
                 cfg.effort = Some(e);
+            }
+            // Los flags de CLI que afectan al transporte/thinking no se pierden
+            // cuando el perfil se autodetecta (antes solo aplicaban con
+            // `--provider` explícito): `--thinking-budget` / env Anthropic y
+            // `--api-base` explícito prevalecen sobre el perfil.
+            if let Some(budget) = resolve_thinking_budget(cli)? {
+                cfg.thinking_budget = Some(budget);
+            }
+            if let Some(raw) = cli
+                .api_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let has_key = !cfg.api_key.trim().is_empty();
+                cfg.api_base = Some(validate_api_base(
+                    cfg.provider,
+                    raw,
+                    has_key,
+                    allow_custom_auth_host,
+                )?);
             }
             return Ok((Some(cfg), timeouts, project_instructions));
         }
@@ -2889,6 +2917,37 @@ mod tests {
             "unexpected unconfigured payload: {}",
             reply.payload
         );
+    }
+
+    #[test]
+    fn interactive_auto_profile_honors_cli_thinking_budget_and_api_base() {
+        let cli = parse_args_from(
+            [
+                "chat",
+                "--thinking-budget",
+                "4096",
+                "--api-base",
+                "http://127.0.0.1:12345/v1",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .unwrap();
+        let profiles = vec![onyx_workspace::LlmProfileConfig {
+            id: "local-qwen".to_string(),
+            provider: "openai".to_string(),
+            model: "qwen2.5-coder:14b".to_string(),
+            effort: Some("low".to_string()),
+            api_base: Some("http://localhost:11434/v1".to_string()),
+            api_key_env: None,
+        }];
+        let (cfg, _timeouts, _instr) =
+            resolve_llm_config_interactive(&cli, &cli.workspace, &profiles).unwrap();
+        let cfg = cfg.expect("an available profile must configure the session");
+        assert_eq!(cfg.provider, LlmProvider::OpenAi);
+        assert_eq!(cfg.model, "qwen2.5-coder:14b");
+        assert_eq!(cfg.thinking_budget, Some(4096));
+        assert_eq!(cfg.api_base.as_deref(), Some("http://127.0.0.1:12345/v1"));
     }
 
     /// `FIX-02` (cierre de auditoría): precedencia CLI > env > default y el
