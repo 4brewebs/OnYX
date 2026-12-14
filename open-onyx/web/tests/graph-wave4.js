@@ -167,6 +167,10 @@
     assert(document.getElementById('gb-view-list').getAttribute('aria-pressed') === 'true', 'List pressed');
     assert(document.getElementById('gb-zoom-in').disabled && document.getElementById('gb-zoom-out').disabled, 'Zoom disabled in List');
     assert(document.getElementById('gb-shelf').hidden === false, 'Shelf visible in List');
+    assert(
+      getComputedStyle(document.getElementById('gb-shelf')).display !== 'none',
+      'Shelf rendered in List (computed display)'
+    );
     var uiSavedList = JSON.parse(localStorage.getItem('onyx.ui.v1') || '{}');
     assert(uiSavedList.graphView === 'list' && uiSavedList.extraKeep === 'ok', 'onyx.ui.v1 RMW preserved extraKeep');
 
@@ -177,6 +181,10 @@
     assert(document.getElementById('gb-zoom-hud') !== null, 'Classic #gb-zoom-hud mounted');
     assert(document.getElementById('gb-grid') === null && document.getElementById('gb-list') === null, 'Only #gb-svg in DOM');
     assert(document.getElementById('gb-shelf').hidden === true, 'Shelf hidden in Classic');
+    assert(
+      getComputedStyle(document.getElementById('gb-shelf')).display === 'none',
+      'Shelf not rendered in Classic (computed display must honor [hidden])'
+    );
     assert(document.getElementById('gb-zoom-in').disabled && document.getElementById('gb-zoom-out').disabled, 'Zoom disabled in Classic');
     assert(document.activeElement === document.getElementById('gb-svg'), 'Focus moved to #gb-svg on Classic switch');
     var uiSavedClassic = JSON.parse(localStorage.getItem('onyx.ui.v1') || '{}');

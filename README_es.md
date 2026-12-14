@@ -34,7 +34,7 @@
 
 La mayoría de los asistentes de código te recuerdan en un **chat mutable**: un arreglo de mensajes que crece, deriva y no se puede deshacer.
 
-**openOnyx** (binario `openonyx`) hace otra cosa. Cada lectura, edición, comando, aprobación y token se registra en un **grafo determinista** sobre un reloj de ticks. Tu sesión no es una conversación: es una **línea de tiempo**. Puedes desplazarte por ella, ramificarla, congelarla y examinarla, y reproducirla en línea — bit a bit, sin red y sin disco.
+**openOnyx** (binario `openonyx`) hace otra cosa. Cada lectura, edición, comando, aprobación y token se registra en un **grafo determinista** sobre un reloj de ticks. Tu sesión no es una conversación: es una **línea de tiempo**. Puedes desplazarte por ella, ramificarla, congelarla y examinarla, y reproducirla sin conexión — bit a bit, sin red y sin disco.
 
 La línea de tiempo es el producto:
 
@@ -44,9 +44,12 @@ La línea de tiempo es el producto:
 
 <div align="center">
 
-| Espacio de trabajo PWA *(preview UI)* | Glass-Box Graph · Carriles temporales *(preview UI)* |
-| :---: | :---: |
-| <img src="design/add-collapsible-side-panels/02-escritorio-desplegado.png" alt="Vista previa del espacio de trabajo PWA de openOnyx" width="420" /> | <img src="design/add-graph-lanes-grid/04-grafo-carriles.png" alt="Vista previa de Glass-Box Graph por carriles" width="420" /> |
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/pwa-chat-light.webp" />
+  <img src="docs/media/pwa-chat-dark.webp" alt="PWA de openOnyx: un turno de agente terminado con llamadas plan_update, fs_edit y shell_exec, cada una con su tick, la salida del test desplegada y la respuesta del agente" width="880" />
+</picture>
+
+<sub>Captura real de <code>openonyx serve</code> (release/0.2.1), con un modelo de prueba guionizado; detalles en el README en inglés. Cada llamada y observación lleva su tick (<code>t9</code>, <code>t10</code>…). Más capturas en el <a href="README.md#see-it-web-pwa--glass-box-graph">README en inglés</a>.</sub>
 
 </div>
 
@@ -85,7 +88,12 @@ La línea de tiempo es el producto:
 
 ```bash
 cargo install open-onyx
-# O desde fuentes (raíz del repo): cargo install --path open-onyx
+# 0.2.1 está en prerelease: crates.io aún tiene la 0.2.0. Para probar la 0.2.1, instálala desde fuentes:
+#   git clone https://github.com/4brewebs/OnYX && cd OnYX && git switch release/0.2.1
+#   cargo run --release -p open-onyx -- serve        # compila y arranca la PWA web
+#   cargo build --release -p open-onyx               # o compila y luego: ./target/release/openonyx serve
+#   cargo install --path open-onyx --locked          # o instala el binario desde este checkout
+#   openonyx --version                               # -> openOnyx 0.2.1
 
 export GEMINI_API_KEY="..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
@@ -101,7 +109,12 @@ openonyx chat --auto-save
 
 ```powershell
 cargo install open-onyx
-# O desde fuentes (raíz del repo): cargo install --path open-onyx
+# 0.2.1 está en prerelease: crates.io aún tiene la 0.2.0. Para probar la 0.2.1, instálala desde fuentes:
+#   git clone https://github.com/4brewebs/OnYX; cd OnYX; git switch release/0.2.1
+#   cargo run --release -p open-onyx -- serve        # compila y arranca la PWA web
+#   cargo build --release -p open-onyx               # o compila y luego: .\target\release\openonyx.exe serve
+#   cargo install --path open-onyx --locked          # o instala el binario desde este checkout
+#   openonyx --version                               # -> openOnyx 0.2.1
 
 $env:GEMINI_API_KEY = "..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
