@@ -1,5 +1,7 @@
 # atomic-batch-edit
 
+## Purpose
+
 Atomic multi-file batch editing for the workspace tool layer.
 
 ## ADDED Requirements

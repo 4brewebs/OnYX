@@ -677,7 +677,7 @@ fn help_text() -> String {
 
 OPTIONS:
   -w, --workspace <dir>    Target workspace directory (default: current working directory)
-      --provider <name>    LLM backend: `gemini` (default), `openai` (OpenAI-compatible / Ollama / vLLM / LM Studio) or `anthropic` (native Messages API)
+      --provider <name>    LLM backend: `gemini` (headless default), `openai` (OpenAI-compatible / Ollama / vLLM / LM Studio) or `anthropic` (native Messages API). Interactive `chat`/`serve` with no provider flag, no available `[[llm_profiles]]` profile and no credentials start `unconfigured` (0 network calls) and configure via `/llm` or `POST /api/v1/llm/config`
       --model <name>       Model name (defaults: Gemini `__GEMINI_MODEL__`, OpenAI `__OPENAI_MODEL__`, Anthropic `__ANTHROPIC_MODEL__`)
       --effort <level>     Reasoning/thinking effort: `low`, `medium`, or `high` (or `ONYX_EFFORT`); for `anthropic` it maps to a thinking budget (low 2048 / medium 8192 / high 16384) when no explicit budget is set
       --thinking-budget <n>
@@ -692,7 +692,7 @@ OPTIONS:
       --behind-tls         A TLS-terminating reverse proxy sits in front: enables exposed/secure mode (HSTS, `__Host-`/`Secure` cookies, `https` links) without trusting `X-Forwarded-Proto`
       --allowed-hosts <a,b>
                            Strict allowlist (opt-in) of accepted `Host` header values; a missing or foreign `Host` is rejected with `421 Misdirected Request`
-      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `shell_exec`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
+      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_*`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
       --allow-unconfined-auto-approve
                            Explicit opt-out (issue-43): allow `--auto-approve` even when the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write` with `win32-job`, badge `env+job (no-FS)`). Without it, startup is refused on that combination
       --ignore-deny        Explicitly bypass `[permissions].deny` rules loaded from `.onyx/config.toml`
@@ -770,6 +770,7 @@ TUI CONTROLS & SLASH COMMANDS (chat):
   /trust [status|revoke]   Approve, inspect, or revoke Workspace Trust for the current workspace
   /mode [plan|build|explore]
                            Switch or toggle workspace mode
+  /llm (alias /setup)      Open the local LLM setup overlay (provider, model, api_base, effort, RAM-only API key); opens automatically while `unconfigured`
   /profile [id]             List LLM profiles or switch to a registered one (`[[llm_profiles]]`)
   /provider <gemini|openai|anthropic>
                           Hot-swap the LLM provider without restarting the session
@@ -4202,6 +4203,8 @@ mod tests {
             "/compact",
             "/mode",
             "/new",
+            "/llm",
+            "/setup",
             "Tab",
             "PgUp",
             "PROJECT INSTRUCTIONS, SKILLS & SIDE PANELS:",

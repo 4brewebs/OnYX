@@ -247,12 +247,18 @@ The system SHALL require the `rev` parameter and SHALL answer 409 `{"schema":"on
 
 ### Requirement: Path pre-validation
 
-The system SHALL answer 400 `{"error":"bad_path"}` when `path` is empty, contains NUL or `\`, starts with `/` or `-`, has an empty, `.` or `..` component, or exceeds 4096 bytes, after percent-decoding.
+The system SHALL answer 400 `{"error":"bad_path"}` when `path` is empty, contains NUL or `\`, starts with `/` or `-`, has an empty, `.` or `..` component, exceeds 4096 bytes, after percent-decoding, or when it starts with `:`, `!` or `^`, contains glob characters (`* ? [ ]`), or contains control characters. All panel git invocations SHALL run with `GIT_LITERAL_PATHSPECS=1` so no client path can be interpreted as Git pathspec magic.
 
 #### Scenario: Traversal and option-like paths
 
 - **WHEN** a client requests each of `../x`, `a/../b`, `./a`, `/etc/passwd`, `-x`, `--output=/tmp/x`, `%2e%2e%2fsecret` and a double-encoded traversal
 - **THEN** every request gets 400 `bad_path`, no canary outside the workspace is returned, and `/tmp/x` is not created
+
+#### Scenario: Pathspec magic and globs
+
+- **WHEN** a client requests each of `:(top).env`, `:(glob)**/*.rs`, `:!README.md`, `^README.md`, `*.rs`, `a?b.txt`, `[ab].txt`
+- **THEN** every request gets 400 `bad_path`
+- **AND** a repository containing a changed literal file named `:(top).env` alongside a hidden `.env` never returns the `.env` diff
 
 ### Requirement: Only members of the change set
 

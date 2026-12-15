@@ -47,7 +47,8 @@ In List and Classic the zoom controls SHALL be `disabled`; the shelf SHALL be sh
 
 #### Scenario: Classic toolbar
 - **WHEN** Classic is active
-- **THEN** `#gb-zoom-in`, `#gb-zoom-out` are disabled and `#gb-shelf` is not visible
+- **THEN** `#gb-zoom-in`, `#gb-zoom-out` are disabled and `#gb-shelf` is hidden (`[hidden]` and computed `display: none`)
+- **AND** switching back to Lanes or List shows the shelf again
 
 ### Requirement: Switch buttons are not colour dependent
 The pressed state of the buttons SHALL be visible through border weight and text weight as well as colour, with forced-colors support, and each button SHALL have a target of at least 44x44 px on M.

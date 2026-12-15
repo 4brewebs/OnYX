@@ -2,11 +2,11 @@
 
 > 🇪🇸 **[Ver este capítulo en Español](05-herramientas-scent-sprout-y-skills.md)**
 
-This chapter catalogs all **24 tools** exposed to the agent in `openonyx` (19 base + `spawn_agent` + 4 async subagent tools in isolated Git worktrees), explains multi-language AST navigation (`onyx-scent` 2.0), covers local service & container orchestration (`sprout.toml`), shows how to customize behavior with `ONYX.md` / skills, and outlines headless automation (`openonyx run`) and multi-model benchmarking (`openonyx bench`).
+This chapter catalogs all **27 tools** exposed to the agent in `openonyx` (22 base + `spawn_agent` + 4 async subagent tools in isolated Git worktrees), explains multi-language AST navigation (`onyx-scent` 2.0), covers local service & container orchestration (`sprout.toml`), shows how to customize behavior with `ONYX.md` / skills, and outlines headless automation (`openonyx run`) and multi-model benchmarking (`openonyx bench`).
 
 ---
 
-## 1. Complete 24-Tool Catalog
+## 1. Complete 27-Tool Catalog
 
 ### Read-Only & Coordination Tools (No Approval Required)
 
@@ -21,6 +21,7 @@ This chapter catalogs all **24 tools** exposed to the agent in `openonyx` (19 ba
 | `scent_references` | Resolves the exact AST definition of a symbol and its direct cross-references (callers, callees, implementors, type users) as `@TOON v1` tuples. | `target` (symbol name, `Type::method`, or `file::symbol`); optional `public_only`, `exclude_tests`, pagination `cursor`/`max_rows` (`1..=500`). |
 | `git_status` | Read-only `git status --short --branch`. | Preferred over `shell_exec` for Git inspection. |
 | `git_diff` | Read-only `git diff --no-color` with optional `path`, `staged`, and `context_lines`. | Passes `path` strictly after `--`. |
+| `timeline_info` | Read-only metadata of the active session timeline: `TimeFreeze` cursor, recorded checkpoints and vault fork lineage. | Accepts `include_vault_sessions` (boolean, default `false`); never exposes raw snapshot blobs or host absolute paths (`requires_approval: false`). |
 | `load_skill` | On-demand Markdown protocol/guide loader. | Searches `.onyx/skills/`, `skills/`, `~/.onyx/skills/`, plus built-in `scent` and `rust` guides. |
 | `plan_update` | Updates structured checklist (`pending`, `in_progress`, `completed`). | Persisted to `ws.plan.text` and rendered in the right-hand `Live Plan` panel. |
 | `service_status` | Returns `@TOON v1` status of all `sprout.toml` services. | Also projected into the `Services (Sprout)` side panel. |
@@ -33,6 +34,8 @@ This chapter catalogs all **24 tools** exposed to the agent in `openonyx` (19 ba
 | --- | --- | --- |
 | `fs_write` | Create or overwrite a UTF-8 file. | Captures pre-mutation Git checkpoint, shows colorized diff preview, blocked on Control Plane RO. |
 | `fs_edit` | Unique exact replacement (`old_text`/`new_text`) or atomic multi-hunk `edits: [...]`. | Requires prior `fs_read`. Line-trimmed fallback & relative re-indentation applied in memory before write. Captures Git checkpoint. |
+| `fs_batch_edit` | Coordinated **transactional** multi-file edit: `files: [{ path, edits?: [{ old_text, new_text }] \| content }]` (all-or-nothing). | Each entry uses `fs_edit` semantics (`edits`, file must exist) or `fs_write` semantics (`content`, may create), never both. Any failed hunk or blocked path leaves **0 files modified** and returns `[{ path, hunk_index?, reason }]`; prior `fs_read` is required per path; one approval covers the whole batch; one shared Git checkpoint enables atomic `/undo`; Verify-on-Edit and AST impact evaluate the whole batch. |
+| `fs_delete` | Delete a single regular file inside the workspace (`path`). | Blocked on directories, symlinks, `.git/`, and Control Plane paths; captures a pre-mutation Git checkpoint for `/undo` and is blocked in `PLAN`/`EXPLORE`. |
 | `shell_exec` | Run a shell command inside the workspace. | Configurable `--shell-timeout` (default `30s`), `env_clear()`, OS sandbox, RAII `ProcessJob`, `scrub_secrets`, `32 KiB` cap, invalidates `fs_read`/`scent_outline` caches. |
 | `service_start` | Start one service (`id`) or full DAG (`all: true`) from `sprout.toml`. | Honors `depends_on` topological order and waits on real probes (`ready_port`, `ready_log`, `ready_cmd`). |
 | `service_stop` | Stop one service (`id`) or all (`all: true`). | Clean teardown via `stop_cmd` / `ProcessJob`. |
