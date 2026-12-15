@@ -2,7 +2,7 @@
 
 > 🇪🇸 **[Ver este capítulo en Español](05-herramientas-scent-sprout-y-skills.md)**
 
-This chapter catalogs all **27 tools** exposed to the agent in `openonyx` (22 base + `spawn_agent` + 4 async subagent tools in isolated Git worktrees), explains multi-language AST navigation (`onyx-scent` 2.0), covers local service & container orchestration (`sprout.toml`), shows how to customize behavior with `ONYX.md` / skills, and outlines headless automation (`openonyx run`) and multi-model benchmarking (`openonyx bench`).
+This chapter catalogs all **28 tools** exposed to the agent in `openonyx` (23 base + `spawn_agent` + 4 async subagent tools in isolated Git worktrees), explains multi-language AST navigation (`onyx-scent` 2.0), covers local service & container orchestration (`sprout.toml`), shows how to customize behavior with `ONYX.md` / skills, and outlines headless automation (`openonyx run`) and multi-model benchmarking (`openonyx bench`).
 
 ---
 
@@ -24,6 +24,7 @@ This chapter catalogs all **27 tools** exposed to the agent in `openonyx` (22 ba
 | `timeline_info` | Read-only metadata of the active session timeline: `TimeFreeze` cursor, recorded checkpoints and vault fork lineage. | Accepts `include_vault_sessions` (boolean, default `false`); never exposes raw snapshot blobs or host absolute paths (`requires_approval: false`). |
 | `load_skill` | On-demand Markdown protocol/guide loader. | Searches `.onyx/skills/`, `skills/`, `~/.onyx/skills/`, plus built-in `scent` and `rust` guides. |
 | `plan_update` | Updates structured checklist (`pending`, `in_progress`, `completed`). | Persisted to `ws.plan.text` and rendered in the right-hand `Live Plan` panel. |
+| `context_edit` | Proposes atomic edits of the agent's own memory (`ops: [{ op: "drop" \| "replace", seq, text? }]`). | Hidden/replaced entries stay in the graph (`mem_hidden`, `mem_hidden_rev`, `mem_replaces`, `mem_added_rev`, `mem_rev`); goal, latest user message, duplicate seqs and one-sided call/result pairs are rejected whole; a provider 400/422 shape rejection rolls back to the last accepted revision. |
 | `service_status` | Returns `@TOON v1` status of all `sprout.toml` services. | Also projected into the `Services (Sprout)` side panel. |
 | `service_logs` | Reads recent lines from a Sprout service ring-buffer (up to 2,000 lines). | Lossy UTF-8 decoding + `scrub_secrets` filtering. |
 | `spawn_agent` | Delegates an independent subtask to a child subagent (`WaitingChildren`). | Default `32`-step cap (overridable via `max_steps` JSON arg). With `isolated: true` the child works in its own **isolated Git worktree** (`onyx/sub/agent-*`) and the root is untouched until the 3-way is applied (section 1.1). |
@@ -40,6 +41,8 @@ This chapter catalogs all **27 tools** exposed to the agent in `openonyx` (22 ba
 | `service_start` | Start one service (`id`) or full DAG (`all: true`) from `sprout.toml`. | Honors `depends_on` topological order and waits on real probes (`ready_port`, `ready_log`, `ready_cmd`). |
 | `service_stop` | Stop one service (`id`) or all (`all: true`). | Clean teardown via `stop_cmd` / `ProcessJob`. |
 | `service_exec` | Run a command inside a running container (`docker exec` / `nerdctl exec` / `podman exec`). | Applies `env_clear()`, timeout, and `scrub_secrets`. |
+
+> **Meter and recovery:** every projected request appends one `[meter] turn N · ctx … · in … (cache …) · out … · cost … · elapsed` line at the end of the last user/tool-result message (never stored in memory or placed in system/tool definitions); elapsed and usage enter as `agent.meter` Ingress and are recorded in the `ONYXTR2` transcript. On restore, tool calls without a result receive `error: no result (process stopped before the tool returned); re-run if still needed` plus one system note with the repaired count.
 
 ### Async Subagent Tools (Isolated Git Worktrees)
 

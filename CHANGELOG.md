@@ -4,6 +4,15 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
+### Added (proposal1 - context edits, per-turn meter, orphan repair, free harness)
+
+- **Model-proposed context edits (`onyx-soul-agents/src/{memory.rs, meter.rs, vocab.rs, policy.rs, bridge.rs}`, `onyx-workspace/src/{tools.rs, bridge.rs}`)**: new `AgentMemorySystem` applies replayable `AgentMemoryEdit` (`drop`/`replace` by `mem.seq`) and `AgentMemoryRevert` events; dropped/replaced entries stay in the graph hidden with `mem_hidden`, `mem_hidden_rev`, `mem_replaces`, `mem_added_rev` and per-agent `mem_rev`. D-2 validation rejects edits whole (missing/hidden seq, goal, latest user message, duplicate seq, one-sided tool call/result pairing) with a short error. New `context_edit` tool (tool 28) is translated by `WorkspaceToolBridge` into events and replays deterministically. Projection omits hidden entries and places replacements in the original entry's position.
+- **Provider-rejection rollback (`open-onyx/src/llm_driver.rs`)**: `DynamicLlmDriver` tracks each request's memory revision and the last revision accepted by the provider; an HTTP 400/422 request-shape failure after an edit emits `AgentMemoryRevert` to the last accepted revision, appends an undo note and retries from reverted memory. Covered by a mocked-provider test.
+- **Per-turn meter (`open-onyx/src/{context.rs, gemini.rs, openai.rs, anthropic.rs, llm_driver.rs}`, `onyx-soul-agents/src/{meter.rs, bridge.rs}`)**: each projected request appends one `[meter] turn N · ctx ... · in ... · out ... · cost ... · elapsed` line at the end of the last user/tool-result message (never in system/tool definitions or memory). Elapsed and usage enter as `agent.meter` Ingress (`ONYXTR2` tag 2) so replay reproduces identical meter state and graph.
+- **Orphan tool-call repair (`onyx-soul-agents/src/memory.rs`)**: on the first tick after restore, every tool call without a result gets the `tool_error` result `error: no result (process stopped before the tool returned); re-run if still needed` plus one system note with the repaired count; `Acting` agents are unlocked to continue with the repaired request.
+- **Opt-in free harness (`onyx-workspace/src/{llm_profile.rs, policy.rs, tools.rs}`, `open-onyx/src/{llm_profile.rs, gemini.rs, openai.rs, anthropic.rs, main.rs}`)**: `harness = "free"` (default `"classic"`) uses a short descriptive prompt and exposes only `shell_exec` with optional `timeout_s` clamped to `[1, max_command_timeout]` (default 600 s); `Policy::validate` rejects `command_timeout > max_command_timeout` and refuses `harness = "free"` with effective sandbox `off`.
+- Tests: `onyx-soul-agents/tests/proposal1.rs`, `onyx-workspace/tests/{context_edit.rs, proposal1.rs}`, plus meter/rollback/free-harness tests in `open-onyx`.
+
 ## [0.2.1] - 2026-12-10
 
 ### Fixed (`open-onyx` & `onyx-workspace` — release 0.2.1 audit follow-ups)
