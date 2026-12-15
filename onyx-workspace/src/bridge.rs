@@ -9,11 +9,14 @@ use onyx_soul_agents::{
 };
 use serde_json::Value as JsonValue;
 
-use crate::policy::{PermissionDecision, is_mutating_tool};
+use crate::policy::{
+    PermissionDecision, WorkspacePolicy, extract_batch_edit_paths, is_mutating_tool,
+};
 use crate::state::{
     PendingCheckpoints, WorkspaceMode, WorkspaceModeHandle, WorkspaceVocab,
-    capture_git_tree_checkpoint, file_read_tick, graph_workspace_mode, is_file_read,
-    normalize_rel_path, restore_git_tree_checkpoint_for_targets, undone_effects,
+    batch_edit_target_from_args, capture_git_tree_checkpoint, effect_created_targets,
+    file_read_tick, graph_workspace_mode, is_file_read, normalize_rel_path,
+    restore_git_tree_checkpoint_for_targets, undone_effects,
 };
 use crate::tools::{
     WorkspaceTools, is_async_subagent_tool, is_host_timeline_tool, spawn_agent_is_isolated,
@@ -613,8 +616,15 @@ impl WorkspaceToolBridge {
         }
 
         if tools.policy().evaluate_permission(tool, args_json) == PermissionDecision::Deny {
+            let blocked_path = if tool == "fs_batch_edit" {
+                first_denied_batch_path(tools.policy(), args_json)
+                    .map(|p| format!(" (blocked path: `{p}`)"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             return Err(format!(
-                "blocked by permission policy (deny rule): `{tool}`"
+                "blocked by permission policy (deny rule): `{tool}`{blocked_path}"
             ));
         }
 
@@ -629,6 +639,34 @@ impl WorkspaceToolBridge {
                     return Err(format!(
                         "policy violation: must read `{path}` with `fs_read` before calling `fs_edit`"
                     ));
+                }
+            }
+        }
+
+        // `atomic-batch-edit` REQ-04: el gate de lectura previa se aplica a cada
+        // entry con `edits` del batch; un solo entry sin leer deniega el batch
+        // completo (los entries con `content` siguen la semántica de `fs_write`).
+        if tool == "fs_batch_edit" && self.require_read_before_edit {
+            if let Some(wv) = &self.ws_vocab {
+                let parsed: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
+                for entry in parsed
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    if matches!(entry.get("edits"), None | Some(JsonValue::Null)) {
+                        continue; // entry de `content`: semántica de `fs_write`.
+                    }
+                    let path = entry
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !is_file_read(graph, wv, path) {
+                        return Err(format!(
+                            "policy violation: must read `{path}` with `fs_read` before calling `fs_batch_edit` (unread entry aborts the whole batch)"
+                        ));
+                    }
                 }
             }
         }
@@ -670,11 +708,8 @@ impl PlatformDriver for WorkspaceToolBridge {
             for eff in undone_effects(graph, wv) {
                 if self.applied_undos.insert(eff.id.0) {
                     if let Some(tree_sha) = eff.tree_sha.as_deref() {
-                        let created: Vec<&str> = if eff.tool == "fs_write" {
-                            vec![eff.target.as_str()]
-                        } else {
-                            Vec::new()
-                        };
+                        let created_owned = effect_created_targets(&eff);
+                        let created: Vec<&str> = created_owned.iter().map(String::as_str).collect();
                         let _ = restore_git_tree_checkpoint_for_targets(
                             &self.tools.policy().root,
                             tree_sha,
@@ -741,9 +776,23 @@ impl PlatformDriver for WorkspaceToolBridge {
                             .evaluate_permission(&pending.tool, &pending.args)
                             == PermissionDecision::Deny
                         {
+                            let blocked_path = if pending.tool == "fs_batch_edit" {
+                                first_denied_batch_path(slot.tools.policy(), &pending.args)
+                                    .map(|p| format!(" (blocked path: `{p}`)"))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             format!(
-                                "blocked by permission policy (deny rule): `{}`",
+                                "blocked by permission policy (deny rule): `{}`{blocked_path}",
                                 pending.tool
+                            )
+                        } else if let Some(path) = (pending.tool == "fs_batch_edit")
+                            .then(|| slot.tools.policy().first_blocked_batch_path(&pending.args))
+                            .flatten()
+                        {
+                            format!(
+                                "blocked by control-plane protection (read-only): `{path}` cannot be modified by agent tools"
                             )
                         } else {
                             format!(
@@ -793,9 +842,23 @@ impl PlatformDriver for WorkspaceToolBridge {
                             .evaluate_permission(&pending.tool, &pending.args)
                             == PermissionDecision::Deny
                         {
+                            let blocked_path = if pending.tool == "fs_batch_edit" {
+                                first_denied_batch_path(self.tools.policy(), &pending.args)
+                                    .map(|p| format!(" (blocked path: `{p}`)"))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             format!(
-                                "blocked by permission policy (deny rule): `{}`",
+                                "blocked by permission policy (deny rule): `{}`{blocked_path}",
                                 pending.tool
+                            )
+                        } else if let Some(path) = (pending.tool == "fs_batch_edit")
+                            .then(|| self.tools.policy().first_blocked_batch_path(&pending.args))
+                            .flatten()
+                        {
+                            format!(
+                                "blocked by control-plane protection (read-only): `{path}` cannot be modified by agent tools"
                             )
                         } else if let Some(driver) = pending
                             .tool
@@ -867,15 +930,17 @@ impl PlatformDriver for WorkspaceToolBridge {
                     &pending.args,
                 ) {
                     Ok(()) => {
-                        let captured_symbols =
-                            if matches!(pending.tool.as_str(), "fs_write" | "fs_edit") {
-                                slot.tools
-                                    .assess_mutation_impact(&pending.tool, &pending.args)
-                                    .map(|a| a.epicenters)
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
+                        let captured_symbols = if matches!(
+                            pending.tool.as_str(),
+                            "fs_write" | "fs_edit" | "fs_batch_edit"
+                        ) {
+                            slot.tools
+                                .assess_mutation_impact(&pending.tool, &pending.args)
+                                .map(|a| a.epicenters)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         slot.tools
                             .execute_with_tick(&pending.tool, &pending.args, None)
                             .map(|mut out| {
@@ -905,27 +970,31 @@ impl PlatformDriver for WorkspaceToolBridge {
             let outcome = match self.validate_policy(graph, &pending.tool, &pending.args) {
                 Ok(()) => {
                     executed = true;
-                    let captured_ckpt =
-                        if matches!(pending.tool.as_str(), "fs_write" | "fs_edit" | "fs_delete") {
-                            let ckpt = capture_git_tree_checkpoint(&self.tools.policy().root);
-                            if let (Some((head, tree)), Some(cp_map)) = (&ckpt, &self.checkpoints) {
-                                let parsed: JsonValue =
-                                    serde_json::from_str(&pending.args).unwrap_or(JsonValue::Null);
-                                let path = parsed
-                                    .get("path")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("unknown");
-                                if let Ok(mut guard) = cp_map.lock() {
-                                    guard.insert(
-                                        (agent.0, pending.tool.clone(), normalize_rel_path(path)),
-                                        (head.clone(), tree.clone()),
-                                    );
-                                }
-                            }
-                            ckpt
+                    let captured_ckpt = if matches!(
+                        pending.tool.as_str(),
+                        "fs_write" | "fs_edit" | "fs_delete" | "fs_batch_edit"
+                    ) {
+                        // `atomic-batch-edit` REQ-05: un batch registra UN único
+                        // checkpoint Git compartido (`head`, `tree`) en una sola
+                        // entrada de `PendingCheckpoints`, con clave canónica (rutas
+                        // normalizadas en JSON) que el ledger reutiliza para el
+                        // `RecordedEffect` único del batch y el undo completo.
+                        let target_key = if pending.tool == "fs_batch_edit" {
+                            batch_edit_target_from_args(&pending.args)
                         } else {
-                            None
+                            let parsed: JsonValue =
+                                serde_json::from_str(&pending.args).unwrap_or(JsonValue::Null);
+                            let path = parsed
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown");
+                            normalize_rel_path(path)
                         };
+                        capture_git_tree_checkpoint(&self.tools.policy().root)
+                            .map(|pair| (pair, target_key))
+                    } else {
+                        None
+                    };
                     let tick_hint = if pending.tool == "fs_read" {
                         self.ws_vocab.as_ref().and_then(|wv| {
                             let parsed: JsonValue =
@@ -936,26 +1005,44 @@ impl PlatformDriver for WorkspaceToolBridge {
                     } else {
                         None
                     };
-                    let captured_symbols =
-                        if matches!(pending.tool.as_str(), "fs_write" | "fs_edit") {
-                            self.tools
-                                .assess_mutation_impact(&pending.tool, &pending.args)
-                                .map(|a| a.epicenters)
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                    self.tools
+                    let captured_symbols = if matches!(
+                        pending.tool.as_str(),
+                        "fs_write" | "fs_edit" | "fs_batch_edit"
+                    ) {
+                        self.tools
+                            .assess_mutation_impact(&pending.tool, &pending.args)
+                            .map(|a| a.epicenters)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    match self
+                        .tools
                         .execute_with_tick(&pending.tool, &pending.args, tick_hint)
-                        .map(|mut out| {
-                            if let Some((head, tree)) = captured_ckpt {
+                    {
+                        Ok(mut out) => {
+                            // `atomic-batch-edit`: el checkpoint solo se registra si la
+                            // ejecución tuvo éxito; un lote fallido no deja claves
+                            // huérfanas en `PendingCheckpoints`. El marcador inline
+                            // `[checkpoint:head:tree]` se añade siempre que se capturó.
+                            if let Some(((head, tree), target_key)) = &captured_ckpt {
+                                if let Some(cp_map) = &self.checkpoints {
+                                    if let Ok(mut guard) = cp_map.lock() {
+                                        guard.insert(
+                                            (agent.0, pending.tool.clone(), target_key.clone()),
+                                            (head.clone(), tree.clone()),
+                                        );
+                                    }
+                                }
                                 out.push_str(&format!(" [checkpoint:{head}:{tree}]"));
                             }
                             if !captured_symbols.is_empty() {
                                 out.push_str(&format!(" [symbols:{}]", captured_symbols.join(",")));
                             }
-                            out
-                        })
+                            Ok(out)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(reason) => Err(reason),
             };
@@ -974,6 +1061,18 @@ impl PlatformDriver for WorkspaceToolBridge {
             }
         }
     }
+}
+
+/// Primera ruta de un `fs_batch_edit` que cae en `Deny` por reglas de permisos
+/// (se usa solo para nombrar la ruta bloqueada en el motivo de denegación).
+fn first_denied_batch_path(policy: &WorkspacePolicy, args_json: &str) -> Option<String> {
+    for path in extract_batch_edit_paths(args_json) {
+        let synthetic = serde_json::json!({ "files": [{ "path": path.clone() }] }).to_string();
+        if policy.evaluate_permission("fs_batch_edit", &synthetic) == PermissionDecision::Deny {
+            return Some(path);
+        }
+    }
+    None
 }
 
 impl Drop for WorkspaceToolBridge {

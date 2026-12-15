@@ -60,13 +60,13 @@ pub use sprout::{
 pub use state::{
     EffectReversibility, PendingCheckpoints, RecordedEffect, RecordedLlmProfile, RecordedSubagent,
     WorkspaceLedgerSystem, WorkspaceMode, WorkspaceModeHandle, WorkspaceVocab,
-    all_recorded_effects, capture_git_tree_checkpoint, effects_after_tick, graph_subagent_records,
-    graph_workspace_llm_profile, graph_workspace_mode, graph_workspace_plan,
-    graph_workspace_services, is_effect_undone, is_file_read, latest_undoable_effect,
-    mark_latest_effect_undone, restore_git_tree_checkpoint,
-    restore_git_tree_checkpoint_for_targets, set_workspace_llm_profile, set_workspace_mode,
-    set_workspace_plan, set_workspace_services, undone_effects, update_subagent_status,
-    upsert_subagent_record,
+    all_recorded_effects, capture_git_tree_checkpoint, effect_created_targets, effects_after_tick,
+    graph_subagent_records, graph_workspace_llm_profile, graph_workspace_mode,
+    graph_workspace_plan, graph_workspace_services, is_effect_undone, is_file_read,
+    latest_undoable_effect, mark_latest_effect_undone, parse_batch_effect_target,
+    restore_git_tree_checkpoint, restore_git_tree_checkpoint_for_targets,
+    set_workspace_llm_profile, set_workspace_mode, set_workspace_plan, set_workspace_services,
+    undone_effects, update_subagent_status, upsert_subagent_record,
 };
 pub use tools::{
     DetShellExecResult, FsEditHunk, PlanStepItem, ToolSchema, WorkspaceTools,

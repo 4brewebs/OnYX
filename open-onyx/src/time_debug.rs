@@ -36,8 +36,8 @@ use onyx_soul_agents::{
     pending_approvals, pending_tool_calls,
 };
 use onyx_workspace::{
-    RecordedEffect, WorkspaceTools, WorkspaceVocab, all_recorded_effects, effects_after_tick,
-    restore_git_tree_checkpoint_for_targets,
+    RecordedEffect, WorkspaceTools, WorkspaceVocab, all_recorded_effects, effect_created_targets,
+    effects_after_tick, restore_git_tree_checkpoint_for_targets,
 };
 
 use crate::pack::{PackSnapshotStore, SharedPackStore, default_fork_dir, fork_pack_until_tick};
@@ -787,11 +787,8 @@ pub fn confirm_branch_from_cursor(
 
     let effects = effects_after_tick(host.graph(), ws_vocab, cursor);
     let restored_tree = if let Some(tree_sha) = effects.iter().find_map(|e| e.tree_sha.as_deref()) {
-        let created_targets: Vec<&str> = effects
-            .iter()
-            .filter(|e| e.tool == "fs_write")
-            .map(|e| e.target.as_str())
-            .collect();
+        let created_owned: Vec<String> = effects.iter().flat_map(effect_created_targets).collect();
+        let created_targets: Vec<&str> = created_owned.iter().map(String::as_str).collect();
         restore_git_tree_checkpoint_for_targets(workspace_root, tree_sha, &created_targets)
             .map_err(|err| {
                 TimeDebugError(format!(

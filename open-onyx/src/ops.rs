@@ -17,9 +17,9 @@ use onyx_workspace::{
     all_recorded_effects, apply_sanitized_env, audit_sprout_workspace,
     builtin_external_driver_presets, check_git_version, clean_process_path,
     configure_process_isolation, detect_process_limit_mechanism, detect_sandbox_capabilities,
-    effective_process_limit_value, effects_after_tick, graph_workspace_mode, graph_workspace_plan,
-    is_effect_undone, load_mcp_config, resolve_process_binary,
-    restore_git_tree_checkpoint_for_targets,
+    effect_created_targets, effective_process_limit_value, effects_after_tick,
+    graph_workspace_mode, graph_workspace_plan, is_effect_undone, load_mcp_config,
+    resolve_process_binary, restore_git_tree_checkpoint_for_targets,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -451,11 +451,9 @@ pub fn reconcile_rewind_effects_report(
                 "[openOnyx rewind --dry-run] would restore workspace working tree to checkpoint {tree_sha}"
             ));
         } else {
-            let created_targets: Vec<&str> = orphaned
-                .iter()
-                .filter(|e| e.tool == "fs_write")
-                .map(|e| e.target.as_str())
-                .collect();
+            let created_owned: Vec<String> =
+                orphaned.iter().flat_map(effect_created_targets).collect();
+            let created_targets: Vec<&str> = created_owned.iter().map(String::as_str).collect();
             restore_git_tree_checkpoint_for_targets(workspace, tree_sha, &created_targets)?;
             report.restored_tree_sha = Some(tree_sha.to_string());
             report.lines.push(format!(
