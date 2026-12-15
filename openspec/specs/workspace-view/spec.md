@@ -207,7 +207,7 @@ The system SHALL classify each listed file as `text`, `binary`, `symlink` or `to
 
 ### Requirement: Hardened git for the panel
 
-The system SHALL run the panel's git processes without executing repository-, user- or system-configured programs and without writing the repository's index.
+The system SHALL run the panel's git processes without executing repository-, user- or system-configured programs and without writing the repository's index. Every `diff` invocation SHALL pass `--no-ext-diff --no-textconv`, and all panel git calls SHALL run with `GIT_LITERAL_PATHSPECS=1`.
 
 #### Scenario: fsmonitor and external diff canaries
 

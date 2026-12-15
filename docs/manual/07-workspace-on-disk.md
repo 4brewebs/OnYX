@@ -56,7 +56,7 @@ Each `files[]` item contains: `path`, `status` (`added` | `modified` | `deleted`
 
 ## 3. Security, redaction, and constants
 
-- **Hardened read-only git**: panel git commands run with `env_clear()`, `GIT_OPTIONAL_LOCKS=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` (`NUL` on Windows), and `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external= -c color.ui=false`. Repository hooks/filters never execute and `.git/index` is never modified. If `git` is missing from `PATH`, `openonyx doctor` warns `Workspace panel needs git`.
+- **Hardened read-only git**: panel git commands run with `env_clear()`, `GIT_OPTIONAL_LOCKS=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` (`NUL` on Windows), `GIT_LITERAL_PATHSPECS=1` and `-c core.fsmonitor=false -c core.untrackedCache=false -c color.ui=false`; every `diff` invocation also adds `--no-ext-diff --no-textconv`. Requested paths reject pathspec-magic prefixes (`:`, `!`, `^`), globs and control characters. Repository hooks/filters never execute and `.git/index` is never modified. If `git` is missing from `PATH`, `openonyx doctor` warns `Workspace panel needs git`.
 - **Hidden sensitive paths**: secret-like paths (`.env*`, private keys, etc.), policy-ignored paths, `fs_read`-denied paths, and non-UTF-8 paths are omitted from `files[]` and counted only in `hidden`.
 - **Server-side secret redaction**: every diff line is scrubbed on the server via `scrub_secrets`. Detected secrets become `██ redacted` (`redacted: true`), rendered with the plain-text banner `Secrets redacted in this view` and `<span class="ws-redacted" aria-label="redacted">`.
 - **Safe non-regular handling**: symlinks are reported as `symlink` without reading their target; FIFOs/sockets are never opened.

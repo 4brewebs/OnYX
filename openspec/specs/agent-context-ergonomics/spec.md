@@ -38,6 +38,17 @@ The system SHALL frame non-compaction `system` memory entries in `[system-event]
 - **WHEN** `project_memory` projects the session and serializes for Gemini, OpenAI, or Anthropic
 - **THEN** the projected `[system-event]` block ends with `\n\n` before `how many crates have?`, so combined text reads `[system-event]\n[/fork] Branched snapshots (preserved).\n[/system-event]\n\nhow many crates have?` and never `preserved).how many`
 
+### Requirement: Tier-2 compaction checkpoint template
+
+`build_compaction_summary` SHALL always emit five sections in fixed order: `goal`, `decisions`, `done`, `pending` and `files`; empty sections render as `(none)` and multiline items (e.g. `active_plan`) keep their indented block.
+
+#### Scenario: Summary contains the five sections in order
+
+- **GIVEN** a conversation memory with user, call, observe and say entries plus an active plan
+- **WHEN** `build_compaction_summary` builds the `[session_summary]`
+- **THEN** the lines starting with `goal:`, `decisions:`, `done:`, `pending:` and `files:` appear in that order
+- **AND** an empty input renders each section as `(none)` and multiline items are not glued with ` | `
+
 ### Requirement: Structured grouped-bullet system instruction
 
 `system_instruction_text` SHALL format the base agent instructions as concise grouped Markdown bullet sections rather than a single prose paragraph, while preserving all navigation, tool-boundary, editing, planning, and delegation rules and appending the host OS hint and optional project instructions.
