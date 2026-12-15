@@ -35,13 +35,17 @@
     return 'ctx';
   }
 
-  function safeLabel(raw) {
+  function safeLabel(raw, opts) {
     const s = String(raw == null ? '' : raw);
+    // `allowTab` (solo para el contenido de líneas de diff, que se pinta con
+    // `white-space: pre`): un tabulador es indentación legítima, no un control
+    // a visualizar como `⟦U+0009⟧`; el resto de controles/BiDi se siguen escapando.
+    const allowTab = Boolean(opts && opts.allowTab);
     let out = '';
     for (let i = 0; i < s.length; i++) {
       const code = s.charCodeAt(i);
       const isCtrl =
-        code <= 0x1f ||
+        (code <= 0x1f && !(allowTab && code === 0x09)) ||
         (code >= 0x7f && code <= 0x9f) ||
         (code >= 0x202a && code <= 0x202e) ||
         (code >= 0x2066 && code <= 0x2069);
@@ -400,7 +404,7 @@
 
   Generation.prototype.next = function next(timeoutMs) {
     this.abort();
-    this._gen += 1;
+    const gen = this._gen;
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     this._ctrl = ctrl;
     let signal = ctrl ? ctrl.signal : undefined;
@@ -421,7 +425,7 @@
         );
       }
     }
-    return { gen: this._gen, signal };
+    return { gen, signal };
   };
 
   Generation.prototype.isCurrent = function isCurrent(gen) {
@@ -429,6 +433,10 @@
   };
 
   Generation.prototype.abort = function abort() {
+    // Invalidar la generación en vuelo: abortar sin incrementar `_gen` dejaba
+    // `isCurrent(gen) === true` y los catch de los loaders escribían sobre
+    // nodos ya anulados por `destroyBlockBody` (TypeError no capturado).
+    this._gen += 1;
     if (this._ctrl) {
       try {
         this._ctrl.abort();
@@ -525,7 +533,7 @@
     const parts = rawLine.split(WS_REDACTION_MARK);
     for (let i = 0; i < parts.length; i++) {
       if (parts[i].length > 0) {
-        lineEl.appendChild(document.createTextNode(safeLabel(parts[i])));
+        lineEl.appendChild(document.createTextNode(safeLabel(parts[i], { allowTab: true })));
       }
       if (i + 1 < parts.length) {
         const span = document.createElement('span');
@@ -1574,14 +1582,21 @@
         if (!blk.statusGen.isCurrent(gen) || !blk.el.open) return;
         if (res.ok && res.json) {
           renderStatusIntoBlock(blk, res.json);
-        } else {
+        } else if (blk.toolbarMetaEl && blk.statusNoteEl) {
           const errCode = (res.json && res.json.error) || `HTTP ${res.status}`;
           blk.toolbarMetaEl.textContent = reasonText(errCode);
           blk.statusNoteEl.textContent = reasonText(errCode);
           blk.statusNoteEl.classList.remove('hidden');
         }
       } catch (err) {
-        if (!blk.statusGen.isCurrent(gen) || !blk.el.open) return;
+        if (
+          !blk.statusGen.isCurrent(gen) ||
+          !blk.el.open ||
+          !blk.toolbarMetaEl ||
+          !blk.statusNoteEl
+        ) {
+          return;
+        }
         const msg =
           err && err.name === 'AbortError'
             ? reasonText('timeout')

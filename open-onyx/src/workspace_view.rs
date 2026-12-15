@@ -140,7 +140,12 @@ impl GitRunner {
                 if cfg!(windows) { "NUL" } else { "/dev/null" },
             )
             .env("GIT_PAGER", "cat")
-            .env("GIT_NO_LAZY_FETCH", "1");
+            .env("GIT_NO_LAZY_FETCH", "1")
+            // Los paths que llegan de la query se pasan tras `--`, pero Git
+            // sigue interpretando ahí la pathspec magic (`:(top)…`, `:!…`) y
+            // los globs: forzamos pathspecs literales para que un fichero con
+            // nombre mágico no pueda resolver a otro (p. ej. `.env`).
+            .env("GIT_LITERAL_PATHSPECS", "1");
 
         cmd.args([
             "-c",
@@ -2288,6 +2293,14 @@ fn is_clean_rel_path(p: &str) -> bool {
         || p.contains('\\')
         || p.starts_with('/')
         || p.starts_with('-')
+        // Pathspec magic y globs: `git diff … -- <path>` los interpreta aunque
+        // vayan tras `--`. El runner además fuerza GIT_LITERAL_PATHSPECS=1 como
+        // defensa en profundidad; aquí los rechazamos en la frontera HTTP.
+        || p.starts_with(':')
+        || p.starts_with('!')
+        || p.starts_with('^')
+        || p.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+        || p.chars().any(|c| c.is_control())
     {
         return false;
     }
@@ -3298,6 +3311,15 @@ mod tests {
             "a\0b",
             "a\\b",
             "%2e%2e%2fsecret",
+            // Pathspec magic/globs: nunca deben llegar a `git diff -- <path>`.
+            ":(top).env",
+            ":(glob)**/*.rs",
+            ":!README.md",
+            "^README.md",
+            "*.rs",
+            "a?b.txt",
+            "[ab].txt",
+            "a\nb",
         ];
         for bad in bad_cases {
             assert_eq!(
@@ -3316,6 +3338,51 @@ mod tests {
         if !sentinel_existed_before {
             assert!(!sentinel.exists(), "/tmp/x must never be created");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_literal_pathspec_cannot_read_control_plane_secret() {
+        // Regresión: un fichero cambiado con nombre `:(top).env` no debe servir
+        // de pathspec mágico para leer el diff de `.env` (control plane oculto).
+        let tmp = TempDir::new("diff_pathspec_magic");
+        init_repo(tmp.path());
+        fs::write(tmp.path().join(".env"), "SECRET=initial\n").unwrap();
+        fs::write(tmp.path().join(":(top).env"), "literal v1\n").unwrap();
+        git_in(tmp.path(), &["add", "-A"]);
+        git_in(tmp.path(), &["commit", "-q", "-m", "init"]);
+        fs::write(tmp.path().join(".env"), "SECRET=initial\nSECRET=leaked\n").unwrap();
+        fs::write(tmp.path().join(":(top).env"), "literal v2\n").unwrap();
+
+        let runner = GitRunner::new(tmp.path().to_path_buf());
+        let status = compute_status(&runner, None, &WsView::Live);
+        assert!(
+            status.files.iter().all(|f| f.path != ".env"),
+            ".env must stay hidden from the status changeset"
+        );
+        assert!(
+            status.files.iter().any(|f| f.path == ":(top).env"),
+            "the literal magic-named file is a normal changed member"
+        );
+        // Frontera HTTP: la ruta con pathspec magic se rechaza directamente.
+        assert_eq!(
+            compute_diff(&runner, None, &WsView::Live, &status, ":(top).env"),
+            Err(DiffError::BadPath)
+        );
+        // Defensa en profundidad: incluso invocando git con ese argumento,
+        // GIT_LITERAL_PATHSPECS lo trata como el fichero literal.
+        let out = runner
+            .run(&["diff", "--no-color", "HEAD", "--", ":(top).env"])
+            .expect("git diff runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("literal v2"),
+            "diff must show the literal file: {text}"
+        );
+        assert!(
+            !text.contains("SECRET=leaked"),
+            "must not leak .env content: {text}"
+        );
     }
 
     #[test]

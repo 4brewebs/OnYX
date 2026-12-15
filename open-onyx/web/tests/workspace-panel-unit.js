@@ -50,6 +50,17 @@
     const xssInput = '<img src=x onerror=alert(1)>';
     const xssLabel = P.safeLabel(xssInput);
     assert(xssLabel === xssInput, 'safeLabel preserves inert text characters');
+    // Diff lines se pintan con `white-space: pre`: el tabulador es indentación
+    // legítima y no debe convertirse en `⟦U+0009⟧`; el resto sigue escapándose.
+    const tabLine = P.safeLabel('+\tlet x = 1;\u202e', { allowTab: true });
+    assert(
+      tabLine === '+\tlet x = 1;\u27e6U+202E\u27e7',
+      `safeLabel allowTab keeps tabs and escapes the rest: ${tabLine}`
+    );
+    assert(
+      P.safeLabel('+\tx').indexOf('\u27e6U+0009\u27e7') !== -1,
+      'default safeLabel still escapes tabs for labels'
+    );
     const mount = document.getElementById('mount');
     const probeSpan = document.createElement('span');
     probeSpan.textContent = xssLabel;
@@ -167,6 +178,8 @@
     assert(gen.isCurrent(second.gen) === true, 'second gen current');
     assert(first.signal && first.signal.aborted === true, 'first AbortSignal aborted');
     gen.abort();
+    assert(gen.isCurrent(second.gen) === false, 'current gen stale after abort');
+    assert(second.signal && second.signal.aborted === true, 'second AbortSignal aborted');
 
     // 8. lruCache eviction & touch
     const cache = P.lruCache(2);

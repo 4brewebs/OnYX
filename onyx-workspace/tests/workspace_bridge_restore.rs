@@ -1,5 +1,5 @@
 //! `WorkspaceToolBridge` y su conjunto `dispatched` tras un restore sobre el MISMO bridge
-//! (onyx-workspace/src/bridge.rs:794).
+//! (`FIX-01`: reset en `present()` al cambiar la época del host, `bridge.rs`).
 //!
 //! Contrato: las respuestas en vuelo no forman parte del snapshot
 //! (`AgentHost::request_restore`). Tras el restore, el contador `request` del agente se
@@ -82,7 +82,12 @@ fn new_host(store: Store) -> AgentHost {
 
 fn bridge(root: &Path, host: &AgentHost, model: &HeadlessHandle) -> WorkspaceToolBridge {
     let tools = WorkspaceTools::new(WorkspacePolicy::new(root).unwrap());
-    WorkspaceToolBridge::new(host.vocab(), tools).wrapping(model.driver())
+    // `FIX-01`: igual que `chat`/`serve` en `open-onyx`, el bridge recibe la época
+    // del host; al cambiar tras un restore, `present()` limpia `dispatched` y
+    // `handled_approvals` para que la tool call nueva reutilice `(agent, request)`.
+    WorkspaceToolBridge::new(host.vocab(), tools)
+        .with_restore_epoch(host.restore_epoch_handle())
+        .wrapping(model.driver())
 }
 
 fn step_until_thinking(host: &mut AgentHost, drv: &mut WorkspaceToolBridge, max: usize) -> bool {
@@ -164,10 +169,10 @@ fn restore_with_fresh_bridge_executes_new_tool_call() {
     assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "two");
 }
 
-/// Rewind en vivo: mismo `WorkspaceToolBridge`. La tool call nueva `(agent, 1)` debe
-/// ejecutarse y su resultado llegar al agente.
+/// Rewind en vivo: mismo `WorkspaceToolBridge` cableado con la época del host
+/// (contrato FIX-01). La tool call nueva `(agent, 1)` debe ejecutarse y su
+/// resultado llegar al agente.
 #[test]
-#[ignore = "BUG: FIX-01 WorkspaceToolBridge::dispatched no se limpia tras restore; la tool call nueva que reutiliza (agent, request) no se ejecuta y el agente queda esperando (onyx-workspace/src/bridge.rs:794)"]
 fn restore_with_same_bridge_executes_new_tool_call() {
     let ws = TempDir::new("same");
     let store = Store::default();

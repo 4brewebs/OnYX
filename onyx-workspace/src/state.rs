@@ -265,9 +265,13 @@ const CHECKPOINT_GIT_TIMEOUTS: CheckpointGitTimeouts = CheckpointGitTimeouts {
 ///   `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` al dispositivo nulo
 ///   (`/dev/null`, `NUL` en Windows), `GIT_PAGER=cat` y `GIT_NO_LAZY_FETCH=1`.
 /// - Sobrescribe por línea de comandos (máxima precedencia)
-///   `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external=
-///   -c color.ui=false`. `diff.external=` es defensa en profundidad: ningún
-///   comando de checkpoint/restore produce hoy un diff.
+///   `-c core.fsmonitor=false -c core.untrackedCache=false
+///   -c core.hooksPath=<dispositivo nulo> -c diff.external= -c color.ui=false`.
+///   `core.hooksPath` apunta al dispositivo nulo (`/dev/null`, `NUL` en Windows)
+///   para que los hooks del repositorio (`.git/hooks/post-index-change`, etc.)
+///   no se ejecuten en las escrituras de índice del checkpoint (`git add -A`) ni
+///   del restore. `diff.external=` es defensa en profundidad: ningún comando de
+///   checkpoint/restore produce hoy un diff.
 /// - Entrada estándar nula y directorio de trabajo `root`.
 ///
 /// Los drivers `filter.<x>` del repositorio se neutralizan aparte, en
@@ -322,11 +326,18 @@ pub(crate) fn git_cmd(root: &Path) -> Command {
         )
         .env("GIT_PAGER", "cat")
         .env("GIT_NO_LAZY_FETCH", "1");
+    let hooks_path = if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
     cmd.args([
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.untrackedCache=false",
+        "-c",
+        hooks_path,
         "-c",
         "diff.external=",
         "-c",
@@ -2189,6 +2200,41 @@ mod tests {
         );
     }
 
+    /// FIX-102: un repositorio hostil no puede ejecutar sus hooks Git durante el
+    /// checkpoint (`git add -A` escribe el índice y dispara `post-index-change`) ni
+    /// durante el restore (`read-tree`/`checkout-index`). El hook y `core.hooksPath`
+    /// quedan neutralizados por `-c core.hooksPath=/dev/null` en [`git_cmd`].
+    #[test]
+    fn checkpoint_and_restore_ignore_repo_hooks() {
+        let repo = TestGitDir::new("fix102_hooks");
+        std::fs::write(repo.0.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let canary = repo.0.join(".git/canary_hook");
+        let hook = repo.0.join(".git/hooks/post-index-change");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", canary.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        std::fs::write(repo.0.join("a.txt"), "a-before-checkpoint\n").unwrap();
+        let (_head, tree_sha) =
+            capture_git_tree_checkpoint(&repo.0).expect("checkpoint must succeed");
+        std::fs::write(repo.0.join("a.txt"), "a-after-checkpoint\n").unwrap();
+        restore_git_tree_checkpoint(&repo.0, &tree_sha).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("a.txt")).unwrap(),
+            "a-before-checkpoint\n"
+        );
+        assert!(
+            !canary.exists(),
+            "repository git hooks must not run during checkpoint/restore"
+        );
+    }
+
     /// FIX-102: los drivers `filter.<x>.*` del propio repositorio (en `.git/config`,
     /// en un fichero incluido con `include.path`, y referenciados desde
     /// `.gitattributes` o `$GIT_DIR/info/attributes`) no deben ejecutarse durante el
@@ -2353,6 +2399,7 @@ mod tests {
             "-c",
             "core.fsmonitor=false",
             "core.untrackedCache=false",
+            "core.hooksPath=/dev/null",
             "diff.external=",
             "color.ui=false",
             "status",
