@@ -147,17 +147,30 @@ impl GitRunner {
             // nombre mágico no pueda resolver a otro (p. ej. `.env`).
             .env("GIT_LITERAL_PATHSPECS", "1");
 
+        // No usar `-c diff.external=`: Git interpreta el valor vacío como un
+        // comando a ejecutar ("cannot run : No such file or directory"). Para
+        // cualquier `git diff` inyectamos `--no-ext-diff`/`--no-textconv`, que
+        // desactivan el diff externo del repositorio/config sin ejecutarlo.
         cmd.args([
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.untrackedCache=false",
             "-c",
-            "diff.external=",
-            "-c",
             "color.ui=false",
         ]);
-        cmd.args(args);
+        if args.first() == Some(&"diff") {
+            cmd.arg("diff");
+            if !args.iter().any(|a| *a == "--no-ext-diff") {
+                cmd.arg("--no-ext-diff");
+            }
+            if !args.iter().any(|a| *a == "--no-textconv") {
+                cmd.arg("--no-textconv");
+            }
+            cmd.args(&args[1..]);
+        } else {
+            cmd.args(args);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
