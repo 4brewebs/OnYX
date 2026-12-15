@@ -119,7 +119,7 @@ Press **`Tab`** again to switch back to **`[BUILD]`** and send a follow-up promp
 Implement the change and run the test suite.
 ```
 
-Whenever the agent proposes `fs_edit`, `fs_write`, `fs_delete`, or `shell_exec`, the TUI pauses in **`WaitingApproval`**:
+Whenever the agent proposes `fs_edit`, `fs_write`, `fs_batch_edit`, `fs_delete`, or `shell_exec`, the TUI pauses in **`WaitingApproval`**:
 
 - The banner shows which agent requested the action (`[agent #1 ...]`).
 - File edits show a **colorized unified diff preview** before writing to disk.

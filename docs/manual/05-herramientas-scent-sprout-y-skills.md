@@ -2,11 +2,11 @@
 
 > 🇬🇧 **[Read this chapter in English](05-tools-scent-sprout-and-skills.md)**
 
-Este capítulo recoge el catálogo completo de las **26 herramientas** disponibles para el agente dentro de `openonyx` (21 base + `spawn_agent` + 4 asíncronas de subagentes en worktrees Git aislados), cómo aprovechar la navegación AST multilenguaje (`onyx-scent` 2.0), cómo orquestar procesos y contenedores locales con `sprout.toml`, cómo personalizar el comportamiento mediante `ONYX.md` / skills y cómo ejecutar tareas en modo headless (`openonyx run`) o en benchmark multi-modelo (`openonyx bench`).
+Este capítulo recoge el catálogo completo de las **27 herramientas** disponibles para el agente dentro de `openonyx` (22 base + `spawn_agent` + 4 asíncronas de subagentes en worktrees Git aislados), cómo aprovechar la navegación AST multilenguaje (`onyx-scent` 2.0), cómo orquestar procesos y contenedores locales con `sprout.toml`, cómo personalizar el comportamiento mediante `ONYX.md` / skills y cómo ejecutar tareas en modo headless (`openonyx run`) o en benchmark multi-modelo (`openonyx bench`).
 
 ---
 
-## 1. Catálogo Completo de las 26 Herramientas
+## 1. Catálogo Completo de las 27 Herramientas
 
 ### Herramientas de solo lectura y coordinación (sin aprobación)
 
@@ -34,6 +34,7 @@ Este capítulo recoge el catálogo completo de las **26 herramientas** disponibl
 | --- | --- | --- |
 | `fs_write` | Crear o sobrescribir un archivo UTF-8. | Captura checkpoint Git previo, muestra diff en color antes de aprobar, bloqueado en Control Plane RO. |
 | `fs_edit` | Reemplazo exacto único (`old_text`/`new_text`) o multi-hunk atómico (`edits: [...]`). | Exige lectura previa con `fs_read`. Aplica *fallback* por líneas y re-indentado relativo en memoria antes de escribir. Captura checkpoint Git previo. |
+| `fs_batch_edit` | Edición coordinada y **transaccional** de varios archivos: `files: [{ path, edits?: [{ old_text, new_text }] \| content }]` (todo-o-nada). | Cada entrada usa semántica `fs_edit` (`edits`, el archivo debe existir) o `fs_write` (`content`, puede crear); nunca ambas. Un fallo o ruta bloqueada deja **0 archivos modificados** con informe `[{ path, hunk_index?, reason }]`; exige lectura previa por ruta; una sola aprobación cubre el lote; un checkpoint Git compartido permite `/undo` atómico; Verify-on-Edit e impacto AST evalúan el lote completo. |
 | `fs_delete` | Elimina un único archivo regular dentro del workspace (`path`). | Bloqueada en directorios, symlinks, `.git/` y rutas del Control Plane; captura checkpoint Git previo para `/undo` y está bloqueada en `PLAN`/`EXPLORE`. |
 | `shell_exec` | Ejecutar comando de shell dentro del workspace. | Timeout configurable (`--shell-timeout`, default `30s`), `env_clear()`, sandbox OS, `ProcessJob` RAII, `scrub_secrets`, límite `32 KiB` e invalidación de cachés `fs_read`/`scent_outline`. |
 | `service_start` | Arranca un servicio (`id`) o todo el DAG (`all: true`) de `sprout.toml`. | Respeta `depends_on` en orden topológico y espera sondas reales (`ready_port`, `ready_log`, `ready_cmd`). |

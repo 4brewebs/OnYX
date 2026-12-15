@@ -10,7 +10,7 @@
 
 El modo activo (`ws.mode`) se almacena dentro del grafo EAV y se graba en las transcripciones `ONYXTR2`, de modo que `rewind` y `replay` lo restauran exactamente.
 
-| Modo | Lectura / Búsqueda / AST | Mutaciones (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Uso recomendado |
+| Modo | Lectura / Búsqueda / AST | Mutaciones (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Uso recomendado |
 | --- | --- | --- | --- |
 | **`BUILD`** *(default)* | Permitido | Permitido con aprobación (o según reglas `.onyx/config.toml`). `fs_edit` exige lectura previa del archivo con `fs_read`. | Implementación, refactorización, ejecución de tests. |
 | **`PLAN`** | Permitido | **Bloqueado incondicionalmente** (incluso con `allow` en `config.toml` o `--auto-approve`). | Análisis de arquitectura, diseño de planes, revisión de PRs. |
@@ -89,7 +89,7 @@ ask_heat_bp = 2500    # umbral para símbolos pub scope:src (basis points 0..=10
 hard_ask_bp = 8000    # umbral duro para cualquier símbolo con alto fan-out
 
 [verify]
-# Verify-on-Edit: tras cada fs_edit/fs_write exitoso ejecuta las reglas cuya glob
+# Verify-on-Edit: tras cada fs_edit/fs_write/fs_batch_edit exitoso ejecuta las reglas cuya glob
 # empareja el archivo editado (sección 2.9). Desactivado por defecto.
 on_edit = true
 max_secs = 20         # timeout por defecto por regla (acotado 1..=120)
@@ -198,7 +198,7 @@ url = "https://mcp.ejemplo.com/sse"
 
 ## 2.9. Verify-on-Edit (`[verify]` / `[[verify.rules]]`)
 
-El *Verify-on-Edit* cierra el bucle edit → verificar **dentro del turno del agente**: tras cada `fs_edit`/`fs_write` **exitoso**, `openonyx` ejecuta los comandos cuyas reglas emparejan el archivo editado e inyecta el resultado al final de la observación del tool, para que el modelo corrija el error antes de terminar el turno.
+El *Verify-on-Edit* cierra el bucle edit → verificar **dentro del turno del agente**: tras cada `fs_edit`/`fs_write`/`fs_batch_edit` **exitoso** (en el lote, sobre la unión de rangos editados), `openonyx` ejecuta los comandos cuyas reglas emparejan el archivo editado e inyecta el resultado al final de la observación del tool, para que el modelo corrija el error antes de terminar el turno.
 
 ```toml
 [verify]
@@ -235,7 +235,7 @@ Incluso en modo `BUILD` y con `--auto-approve`, `onyx-workspace` protege como **
 - `.git/hooks/**` y `.git/config` (evita inyección de código al ejecutar comandos Git).
 - `.env` y `.env.*` (evita exfiltración o corrupción de secretos locales).
 
-Esta protección se aplica tanto en `fs_write` / `fs_edit` / `fs_delete` como en inspecciones de escritura sobre `shell_exec`.
+Esta protección se aplica tanto en `fs_write` / `fs_edit` / `fs_batch_edit` / `fs_delete` como en inspecciones de escritura sobre `shell_exec`.
 
 ### Gobernanza del delta de `subagent_merge` (3-way merge)
 

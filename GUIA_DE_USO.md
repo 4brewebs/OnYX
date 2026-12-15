@@ -154,7 +154,7 @@ La interfaz de terminal organiza el trabajo en cinco vistas y atajos de teclado 
 
 ### Modos de operación (`Tab` o `/mode`)
 
-| Modo | Lectura y AST | Herramientas mutantes (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_*`, `mcp__*`) |
+| Modo | Lectura y AST | Herramientas mutantes (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_*`, `mcp__*`) |
 | --- | --- | --- |
 | `PLAN` | Permitidas sin confirmación | Bloqueadas automáticamente (ideal para analizar y planificar sin riesgo). |
 | `EXPLORE` | Permitidas sin confirmación | Bloqueadas automáticamente (enfocado a exploración profunda del código). |

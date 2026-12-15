@@ -119,7 +119,7 @@ Pulsa **`Tab`** de nuevo para pasar a **`[BUILD]`** y escribe:
 Implementa el cambio en el archivo principal y ejecuta los tests.
 ```
 
-Cuando el agente invoque `fs_edit`, `fs_write`, `fs_delete` o `shell_exec`, la TUI se pausará en **`WaitingApproval`**:
+Cuando el agente invoque `fs_edit`, `fs_write`, `fs_batch_edit`, `fs_delete` o `shell_exec`, la TUI se pausará en **`WaitingApproval`**:
 
 - Verás qué agente pide la acción (`[agent #1 ...]`).
 - Para ediciones de archivos, verás un **diff unificado en color** antes de tocar el disco.

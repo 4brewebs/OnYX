@@ -692,7 +692,7 @@ OPTIONS:
       --behind-tls         A TLS-terminating reverse proxy sits in front: enables exposed/secure mode (HSTS, `__Host-`/`Secure` cookies, `https` links) without trusting `X-Forwarded-Proto`
       --allowed-hosts <a,b>
                            Strict allowlist (opt-in) of accepted `Host` header values; a missing or foreign `Host` is rejected with `421 Misdirected Request`
-      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_*`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
+      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_*`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
       --allow-unconfined-auto-approve
                            Explicit opt-out (issue-43): allow `--auto-approve` even when the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write` with `win32-job`, badge `env+job (no-FS)`). Without it, startup is refused on that combination
       --ignore-deny        Explicitly bypass `[permissions].deny` rules loaded from `.onyx/config.toml`

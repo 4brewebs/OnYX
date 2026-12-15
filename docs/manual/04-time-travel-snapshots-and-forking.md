@@ -79,7 +79,7 @@ Inside a session, the read-only `timeline_info` tool exposes the same lineage me
 
 ## 4. Step-by-Step Rollback (`/undo`)
 
-Before every `fs_write`, `fs_edit` or `fs_delete` in `BUILD` mode, `WorkspaceToolBridge` captures a lightweight **Git tree checkpoint** using a temporary `GIT_INDEX_FILE` (`git add -A` + `git write-tree`):
+Before every `fs_write`, `fs_edit`, `fs_batch_edit` or `fs_delete` in `BUILD` mode, `WorkspaceToolBridge` captures a lightweight **Git tree checkpoint** using a temporary `GIT_INDEX_FILE` (`git add -A` + `git write-tree`) — for `fs_batch_edit` a single shared checkpoint covers the whole batch so `/undo` reverts all its files atomically:
 
 - **Never touches `HEAD` or your commits.**
 - **Never alters your staging index (`git add`).**

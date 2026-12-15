@@ -154,7 +154,7 @@ The TUI organizes conversations, agents, services, plans, and snapshots into fiv
 
 ### Workspace Modes (`Tab` or `/mode`)
 
-| Mode | Read & AST Tools | Mutating Tools (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_*`, `mcp__*`) |
+| Mode | Read & AST Tools | Mutating Tools (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_*`, `mcp__*`) |
 | --- | --- | --- |
 | `PLAN` | Allowed without prompt | Automatically blocked (ideal for safe architecture review and planning). |
 | `EXPLORE` | Allowed without prompt | Automatically blocked (focused on deep codebase exploration). |

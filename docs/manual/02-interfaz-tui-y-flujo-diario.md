@@ -54,9 +54,9 @@ Cuando tu terminal tiene al menos **100 columnas de ancho**, la zona central se 
 - Si ambos están activos a la vez, la columna derecha se divide `50%` / `50%` verticalmente.
 
 ### Panel de aprobación con diff unificado (`y` / `n`)
-Cuando cualquier agente solicita una herramienta mutante (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) que requiere confirmación:
+Cuando cualquier agente solicita una herramienta mutante (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) que requiere confirmación:
 - El panel de aprobación identifica explícitamente al solicitante: **`[agent #id name]`** (muy útil cuando delegas trabajo a subagentes).
-- Para `fs_write` y `fs_edit` (incluyendo ediciones atómicas multi-hunk), se calcula una **vista previa de diff unificado en color** antes de escribir nada en disco.
+- Para `fs_write`, `fs_edit` (incluyendo ediciones atómicas multi-hunk) y cada entrada de `fs_batch_edit` (una única aprobación enumera todas las rutas del lote), se calcula una **vista previa de diff unificado en color** antes de escribir nada en disco.
 - Pulsa **`y`** para aprobar o **`n`** para rechazar.
 - **Solo desde `F1 Chat`**: en las vistas efímeras `F2..F5` las teclas `y`/`n` **nunca** aprueban ni deniegan; la tira de pestañas muestra el badge `[F1 Chat !APPROVAL]` para recordarte volver a `F1` a revisar el diff y la línea `# impact:`.
 

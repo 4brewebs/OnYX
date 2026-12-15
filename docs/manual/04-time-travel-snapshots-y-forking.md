@@ -79,7 +79,7 @@ Dentro de una sesión, la herramienta de solo lectura `timeline_info` expone est
 
 ## 4. Deshacer cambios paso a paso (`/undo`)
 
-Cada vez que `fs_write`, `fs_edit` o `fs_delete` va a modificar el disco en modo `BUILD`, `WorkspaceToolBridge` captura automáticamente un **checkpoint de árbol Git ligero** usando un `GIT_INDEX_FILE` temporal (`git add -A` + `git write-tree`):
+Cada vez que `fs_write`, `fs_edit`, `fs_batch_edit` o `fs_delete` va a modificar el disco en modo `BUILD`, `WorkspaceToolBridge` captura automáticamente un **checkpoint de árbol Git ligero** usando un `GIT_INDEX_FILE` temporal (`git add -A` + `git write-tree`) — en `fs_batch_edit` es un **único checkpoint compartido** para todo el lote, de modo que `/undo` revierte todos sus archivos atómicamente:
 
 - **Nunca toca `HEAD` ni tus commits.**
 - **Nunca altera tu staging area (`git add`).**

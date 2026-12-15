@@ -54,9 +54,9 @@ When terminal width is at least **100 columns**, the center area splits `70%` (`
 - When both are active, the right pane splits vertically `50%` / `50%`.
 
 ### Approval Box with Colorized Unified Diff (`y` / `n`)
-Whenever an agent requests a mutating tool (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) requiring confirmation:
+Whenever an agent requests a mutating tool (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) requiring confirmation:
 - The banner identifies the requesting agent explicitly: **`[agent #id name]`**.
-- For `fs_write` and `fs_edit` (including atomic multi-hunk edits), a **colorized unified diff preview** is rendered before anything touches disk.
+- For `fs_write`, `fs_edit` (including atomic multi-hunk edits) and each entry of `fs_batch_edit` (one approval lists every path in the batch), a **colorized unified diff preview** is rendered before anything touches disk.
 - Press **`y`** to approve or **`n`** to deny.
 - **Only from `F1 Chat`**: in the ephemeral `F2..F5` views, `y`/`n` **never** approve or deny; the tab strip shows the `[F1 Chat !APPROVAL]` badge to remind you to return to `F1` and review the diff and the `# impact:` line.
 

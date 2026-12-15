@@ -10,7 +10,7 @@
 
 The active mode (`ws.mode`) lives inside the EAV graph and is recorded in `ONYXTR2` transcripts so `rewind` and `replay` reproduce it faithfully.
 
-| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Best For |
+| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Best For |
 | --- | --- | --- | --- |
 | **`BUILD`** *(default)* | Allowed | Allowed with approval (or per `.onyx/config.toml` rules). `fs_edit` requires prior `fs_read`. | Implementation, refactoring, running tests. |
 | **`PLAN`** | Allowed | **Unconditionally blocked** (even with `allow` rules or `--auto-approve`). | Architecture analysis, design planning, PR reviews. |
@@ -89,7 +89,7 @@ ask_heat_bp = 2500    # threshold for public scope:src symbols (basis points 0..
 hard_ask_bp = 8000    # hard threshold for any high-fanout symbol
 
 [verify]
-# Verify-on-Edit: after each successful fs_edit/fs_write, run the rules whose glob
+# Verify-on-Edit: after each successful fs_edit/fs_write/fs_batch_edit, run the rules whose glob
 # matches the edited file (section 2.9). Off by default.
 on_edit = true
 max_secs = 20         # default per-rule timeout (clamped 1..=120)
@@ -198,7 +198,7 @@ url = "https://mcp.example.com/sse"
 
 ## 2.9. Verify-on-Edit (`[verify]` / `[[verify.rules]]`)
 
-*Verify-on-Edit* closes the edit → verify loop **inside the agent's turn**: after each **successful** `fs_edit`/`fs_write`, `openonyx` runs the commands whose rules match the edited file and appends the outcome to the tool's observation, so the model can fix the error before the turn ends.
+*Verify-on-Edit* closes the edit → verify loop **inside the agent's turn**: after each **successful** `fs_edit`/`fs_write`/`fs_batch_edit` (for a batch, over the union of edited ranges), `openonyx` runs the commands whose rules match the edited file and appends the outcome to the tool's observation, so the model can fix the error before the turn ends.
 
 ```toml
 [verify]
@@ -235,7 +235,7 @@ Even in `BUILD` mode with `--auto-approve`, `onyx-workspace` protects sensitive 
 - `.git/hooks/**` and `.git/config` (prevents arbitrary code injection via Git hooks).
 - `.env` and `.env.*` (prevents secret exfiltration or corruption).
 
-This check applies across `fs_write`, `fs_edit`, `fs_delete`, and write inspection on `shell_exec`.
+This check applies across `fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, and write inspection on `shell_exec`.
 
 ### Governance of the `subagent_merge` Delta (3-way merge)
 
