@@ -40,7 +40,8 @@ use gemini::{
 };
 use llm_driver::DynamicLlmDriver;
 use llm_profile::{
-    LlmConfig, LlmProfileHandle, LlmProvider, LlmTimeouts, ResolvedLlmTarget, validate_api_base,
+    LlmConfig, LlmHarness, LlmProfileHandle, LlmProvider, LlmTimeouts, ResolvedLlmTarget,
+    validate_api_base,
 };
 use onyx_soul_agents::{
     AgentConfig, AgentView, HeadlessDriver, RecordingBridge, ReplayBridge, Reply, Responder,
@@ -939,6 +940,7 @@ fn resolve_llm_config(
             };
             Ok(LlmConfig {
                 provider,
+                harness: LlmHarness::Classic,
                 api_key,
                 model,
                 effort,
@@ -981,6 +983,7 @@ fn resolve_llm_config(
                 .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string());
             Ok(LlmConfig {
                 provider,
+                harness: LlmHarness::Classic,
                 api_key,
                 model,
                 effort,
@@ -1020,6 +1023,7 @@ fn resolve_llm_config(
                 .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.to_string());
             Ok(LlmConfig {
                 provider,
+                harness: LlmHarness::Classic,
                 api_key,
                 model,
                 effort,
@@ -1239,13 +1243,14 @@ fn resolve_replay_llm_config(cli: &CliArgs) -> Result<LlmConfig, Box<dyn std::er
     };
     Ok(LlmConfig {
         provider,
+        harness: LlmHarness::Classic,
         api_key: String::new(),
         model,
         effort,
         thinking_budget: None,
         api_base,
         project_instructions: String::new(),
-        // Replay: 0 llamadas HTTP — los timeouts no aplican.
+        // Replay: 0 llamadas HTTP - los timeouts no aplican.
         timeouts: LlmTimeouts::default(),
     })
 }
@@ -1263,6 +1268,7 @@ fn build_sync_responder(
                 .with_api_base(llm.api_base.clone())
                 .with_project_instructions(llm.project_instructions.clone())
                 .with_context_config(ctx_cfg)
+                .with_harness(llm.harness)
                 .with_effort(llm.effort)
                 .with_llm_timeouts(llm.timeouts)
                 .with_external_driver_ids(driver_ids.to_vec())
@@ -1277,6 +1283,7 @@ fn build_sync_responder(
                 .with_api_base(llm.api_base.clone())
                 .with_project_instructions(llm.project_instructions.clone())
                 .with_context_config(ctx_cfg)
+                .with_harness(llm.harness)
                 .with_effort(llm.effort)
                 .with_llm_timeouts(llm.timeouts)
                 .with_external_driver_ids(driver_ids.to_vec())
@@ -1291,6 +1298,7 @@ fn build_sync_responder(
                 .with_api_base(llm.api_base.clone())
                 .with_project_instructions(llm.project_instructions.clone())
                 .with_context_config(ctx_cfg)
+                .with_harness(llm.harness)
                 .with_effort(llm.effort)
                 .with_thinking_budget(llm.thinking_budget)
                 .with_llm_timeouts(llm.timeouts)
@@ -1309,6 +1317,7 @@ fn build_sync_responder(
 fn llm_config_from_target(target: &ResolvedLlmTarget) -> LlmConfig {
     LlmConfig {
         provider: target.provider,
+        harness: target.harness,
         api_key: target.api_key.clone(),
         model: target.model.clone(),
         effort: target.effort,
@@ -2347,6 +2356,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .sandbox
             .elevate_for_auto_approve(cli.sandbox_mode.is_some());
     }
+    // proposal1 D-6: validate once after applying profile + CLI flags, before
+    // any agent starts (command timeout bound and free harness sandbox rule).
+    if let Err(err) = policy.validate() {
+        return Err(err.to_string().into());
+    }
     // `issue-43`: en Windows el driver `Win32Job` degrada `workspace-write`
     // (el modo por defecto) a `env_clear` + Job Objects **sin** aislamiento de
     // filesystem/red a nivel kernel (badge `env+job (no-FS)`). Con esa
@@ -2941,6 +2955,7 @@ mod tests {
             effort: Some("low".to_string()),
             api_base: Some("http://localhost:11434/v1".to_string()),
             api_key_env: None,
+            harness: "classic".to_string(),
         }];
         let (cfg, _timeouts, _instr) =
             resolve_llm_config_interactive(&cli, &cli.workspace, &profiles).unwrap();
@@ -3394,6 +3409,7 @@ mod tests {
 
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -3410,6 +3426,7 @@ mod tests {
                 effort: None,
                 api_base: None,
                 api_key_env: Some(fast_key_env.to_string()),
+                harness: "classic".to_string(),
             },
             onyx_workspace::LlmProfileConfig {
                 id: "oai".to_string(),
@@ -3418,6 +3435,7 @@ mod tests {
                 effort: None,
                 api_base: None,
                 api_key_env: Some(oai_key_env.to_string()),
+                harness: "classic".to_string(),
             },
         ];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
@@ -3557,6 +3575,7 @@ mod tests {
         let cfg = AgentConfig::default();
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -3572,6 +3591,7 @@ mod tests {
             effort: None,
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
+            harness: "classic".to_string(),
         }];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
         let telemetry = SessionTelemetryHandle::new("gemini-4-hydrogen", false);
@@ -3681,6 +3701,7 @@ mod tests {
         }
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "live-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -3696,6 +3717,7 @@ mod tests {
             effort: None,
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
+            harness: "classic".to_string(),
         }];
 
         // Sesión en vivo: `/effort high` → `/profile fast` → `/effort` (vuelve a auto).
@@ -3737,6 +3759,7 @@ mod tests {
         // el mismo `ws.llm.*` y la asignación EAV sea idéntica.
         let replay_startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "replay-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,

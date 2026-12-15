@@ -130,7 +130,8 @@ api_base = "http://localhost:11434/v1"
 # api_key_env = "OLLAMA_API_KEY"
 ```
 
-- **Fields:** `id` (unique), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), optional `api_base`, and optional `api_key_env`. Unknown or duplicate keys are an actionable parse error.
+- **Fields:** `id` (unique), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), optional `api_base`, optional `api_key_env`, and optional `harness` (`classic` default, or `free`). Unknown or duplicate keys are an actionable parse error.
+- **Free harness (`harness = "free"`)**: opt-in minimal profile with a short descriptive prompt and only `shell_exec`, whose optional `timeout_s` is clamped to `[1, max_command_timeout]` (default 600 s; `command_timeout`, default 30 s, applies when absent). It is refused at startup with an error naming `harness = "free"` and `off` when the effective sandbox mode is `off`, and `command_timeout > max_command_timeout` is rejected by policy validation.
 - **Never literal keys:** a literal `api_key` in the block is **rejected** by the parser with an error pointing to `api_key_env` (and the message never echoes the key value). Credentials are always resolved from environment variables (`api_key_env` → the provider's standard variable → `ONYX_API_KEY`).
 - **`api_base` validated at registration:** same policy as `--api-base` (`http://` only on loopback; remote hosts require `https://`; non-official hosts require `--allow-custom-auth-host`).
 - **Trust gate:** an **untrusted** workspace ignores its `[[llm_profiles]]` blocks and shows the warning `ignored N [[llm_profiles]] block(s); run openonyx trust or /trust to approve`. With a trusted workspace, precedence is global (`~/.onyx/config.toml`) < project (merge *replace-by-id*).

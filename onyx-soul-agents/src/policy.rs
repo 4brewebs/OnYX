@@ -85,16 +85,7 @@ pub(crate) fn agent_view<G: GraphView + ?Sized>(g: &G, v: &Vocab, id: ConceptId)
         .filter_map(|t| text(g, t, v.tool_name))
         .collect();
     // Los ids no se reciclan: el orden de id es el cronológico.
-    let memory = g
-        .related(id, v.rel_memory)
-        .into_iter()
-        .map(|m| {
-            (
-                text(g, m, v.mem_kind).unwrap_or_default(),
-                text(g, m, v.mem_text).unwrap_or_default(),
-            )
-        })
-        .collect();
+    let memory = crate::memory::projected_memory(g, v, id);
     let pending_approval = if text(g, id, v.state).and_then(|s| AgentState::parse(&s))
         == Some(AgentState::WaitingApproval)
     {

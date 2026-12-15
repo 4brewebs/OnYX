@@ -887,6 +887,36 @@ fn user_home_dir() -> Option<PathBuf> {
 }
 
 /// Política de seguridad y límites de I/O para operaciones sobre el workspace.
+/// Policy validation error (`WorkspacePolicy::validate`, proposal1 D-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyError {
+    CommandTimeoutExceedsMax {
+        command_timeout_secs: u64,
+        max_command_timeout_secs: u64,
+    },
+    FreeHarnessRequiresSandbox,
+}
+
+impl std::fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PolicyError::CommandTimeoutExceedsMax {
+                command_timeout_secs,
+                max_command_timeout_secs,
+            } => write!(
+                f,
+                "command_timeout ({command_timeout_secs}s) exceeds max_command_timeout ({max_command_timeout_secs}s)"
+            ),
+            PolicyError::FreeHarnessRequiresSandbox => write!(
+                f,
+                "profile setting `harness = \"free\"` requires an active sandbox, but the effective sandbox mode is `off` (use `--sandbox workspace-write` or `strict-container`, or `harness = \"classic\"`)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PolicyError {}
+
 #[derive(Clone, Debug)]
 pub struct WorkspacePolicy {
     pub root: PathBuf,
@@ -894,6 +924,9 @@ pub struct WorkspacePolicy {
     pub max_read_bytes: usize,
     pub max_output_bytes: usize,
     pub command_timeout: Duration,
+    /// proposal1 D-6: upper bound for per-call `shell_exec.timeout_s` and
+    /// `command_timeout` validation (default 600 s).
+    pub max_command_timeout: Duration,
     pub permissions: PermissionRules,
     pub ignore_deny: bool,
     pub sandbox: SandboxConfig,
@@ -920,6 +953,7 @@ impl WorkspacePolicy {
             max_read_bytes: 64 * 1024,
             max_output_bytes: 32 * 1024,
             command_timeout: Duration::from_secs(30),
+            max_command_timeout: Duration::from_secs(600),
             permissions: PermissionRules::default(),
             ignore_deny: false,
             sandbox: SandboxConfig::default(),
@@ -959,6 +993,37 @@ impl WorkspacePolicy {
     pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
         self.command_timeout = timeout;
         self
+    }
+
+    /// Sets the upper bound for `shell_exec` `timeout_s` (default 600 s).
+    pub fn with_max_command_timeout(mut self, timeout: Duration) -> Self {
+        self.max_command_timeout = timeout;
+        self
+    }
+
+    /// Validates policy invariants (proposal1 D-6). Called once by `open-onyx`
+    /// after applying the profile and CLI flags, before the first agent starts:
+    /// - `command_timeout` must not exceed `max_command_timeout`;
+    /// - a free-harness profile must not run with the effective sandbox `off`.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.command_timeout > self.max_command_timeout {
+            return Err(PolicyError::CommandTimeoutExceedsMax {
+                command_timeout_secs: self.command_timeout.as_secs(),
+                max_command_timeout_secs: self.max_command_timeout.as_secs(),
+            });
+        }
+        if let Some(profile) = self.llm_profiles.iter().find(|p| p.harness == "free") {
+            self.validate_harness(&profile.harness)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses the free harness when the effective sandbox mode is `off`.
+    pub fn validate_harness(&self, harness: &str) -> Result<(), PolicyError> {
+        if harness == "free" && self.sandbox.mode == SandboxMode::Off {
+            return Err(PolicyError::FreeHarnessRequiresSandbox);
+        }
+        Ok(())
     }
 
     /// Deriva una política confinada para ejecutar un subagente nativo dentro de un *worktree*

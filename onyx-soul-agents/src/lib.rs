@@ -29,6 +29,8 @@ pub mod graph;
 pub mod headless;
 pub mod host;
 pub mod loader;
+pub mod memory;
+pub mod meter;
 pub mod operation;
 pub mod policy;
 pub mod registry;
@@ -46,8 +48,8 @@ pub mod vocab;
 mod util;
 
 pub use bridge::{
-    Logged, LoggedCommand, RecordingBridge, ReplayBridge, Responder, Transcript, pending_approvals,
-    pending_requests, pending_tool_calls,
+    Logged, LoggedCommand, LoggedMeter, RecordingBridge, ReplayBridge, Responder, Transcript,
+    pending_approvals, pending_requests, pending_tool_calls,
 };
 pub use bus::AgentBus;
 pub use config::{AgentConfig, DEFAULT_PREFIX};
@@ -56,6 +58,11 @@ pub use graph::{AgentGraph, append_agent_memory, continue_agent};
 pub use headless::{HeadlessDriver, HeadlessHandle};
 pub use host::{AgentHost, Fingerprint, HostBuilder, MemStore};
 pub use loader::RustLoader;
+pub use memory::{
+    AgentMemorySystem, MEMORY_NAME, MemoryOp, ORPHAN_TOOL_ERROR, memory_edit_event,
+    memory_revert_event, projected_memory,
+};
+pub use meter::{METER_SOURCE, MeterReport};
 pub use operation::{
     ExecutionId, OperationError, OperationKey, OperationLog, OperationState, ToolDescriptor,
     ToolOperation, ToolOutcome,
@@ -109,8 +116,11 @@ type Factory = fn(&SystemSpec) -> Result<Box<dyn OnyxSystem>, OnyxError>;
 
 /// Fábricas para el loader. No incluye [`ToolSystem`]: sin ejecutores no
 /// tiene efecto, y las herramientas las aporta la app.
-pub const FACTORIES: [(&str, Factory); 2] =
-    [(SPAWNER_NAME, make_spawner), (RUNTIME_NAME, make_runtime)];
+pub const FACTORIES: [(&str, Factory); 3] = [
+    (SPAWNER_NAME, make_spawner),
+    (MEMORY_NAME, memory::make_memory),
+    (RUNTIME_NAME, make_runtime),
+];
 
 /// Stage base con spawner y runtime, en ese orden, y la configuración por
 /// defecto. La aplicación lo amplía o lo sustituye.
@@ -128,7 +138,7 @@ pub fn stage_with(name: &str, config: &AgentConfig) -> StageBlueprint {
     };
     StageBlueprint {
         name: name.to_string(),
-        systems: vec![spec(SPAWNER_NAME), spec(RUNTIME_NAME)],
+        systems: vec![spec(SPAWNER_NAME), spec(MEMORY_NAME), spec(RUNTIME_NAME)],
         entities: Vec::new(),
     }
 }

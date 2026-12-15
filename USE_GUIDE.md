@@ -138,7 +138,7 @@ The TUI organizes conversations, agents, services, plans, and snapshots into fiv
 | --- | --- |
 | `/mode [plan\|build\|explore]` | Show or switch the active workspace mode. |
 | `/new [goal]` | Start a fresh conversation (optionally with a new root goal). |
-| `/compact [instruction]` | Compact conversation memory with an optional directive. |
+| `/compact [instruction]` | Compact conversation memory with an optional directive; the `[session_summary]` uses the five-section checkpoint template (`goal`, `decisions`, `done`, `pending`, `files`). |
 | `/undo` | Undo the latest mutation and restore the previous Git checkpoint. |
 | `/rewind [tick]` | Rewind to a specific tick (also available interactively in `F5`). |
 | `/fork [dir]` | Fork the session from the current tick into another snapshot directory. |

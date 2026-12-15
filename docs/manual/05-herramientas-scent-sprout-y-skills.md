@@ -2,7 +2,7 @@
 
 > 🇬🇧 **[Read this chapter in English](05-tools-scent-sprout-and-skills.md)**
 
-Este capítulo recoge el catálogo completo de las **27 herramientas** disponibles para el agente dentro de `openonyx` (22 base + `spawn_agent` + 4 asíncronas de subagentes en worktrees Git aislados), cómo aprovechar la navegación AST multilenguaje (`onyx-scent` 2.0), cómo orquestar procesos y contenedores locales con `sprout.toml`, cómo personalizar el comportamiento mediante `ONYX.md` / skills y cómo ejecutar tareas en modo headless (`openonyx run`) o en benchmark multi-modelo (`openonyx bench`).
+Este capítulo recoge el catálogo completo de las **28 herramientas** disponibles para el agente dentro de `openonyx` (23 base + `spawn_agent` + 4 asíncronas de subagentes en worktrees Git aislados), cómo aprovechar la navegación AST multilenguaje (`onyx-scent` 2.0), cómo orquestar procesos y contenedores locales con `sprout.toml`, cómo personalizar el comportamiento mediante `ONYX.md` / skills y cómo ejecutar tareas en modo headless (`openonyx run`) o en benchmark multi-modelo (`openonyx bench`).
 
 ---
 
@@ -24,6 +24,7 @@ Este capítulo recoge el catálogo completo de las **27 herramientas** disponibl
 | `timeline_info` | Metadatos de solo lectura de la línea temporal de la sesión activa: cursor de `TimeFreeze`, checkpoints registrados y linaje de forks del vault. | Acepta `include_vault_sessions` (booleano, default `false`); nunca expone blobs crudos de snapshots ni rutas absolutas del host (`requires_approval: false`). |
 | `load_skill` | Carga bajo demanda una guía Markdown/skill por nombre. | Busca en `.onyx/skills/`, `skills/`, `~/.onyx/skills/` y las integradas `scent` y `rust`. |
 | `plan_update` | Actualiza el checklist estructurado de progreso (`pending`, `in_progress`, `completed`). | Se persiste en `ws.plan.text` y se renderiza en el panel derecho `Live Plan`. |
+| `context_edit` | Propone ediciones atómicas de la memoria del agente (`ops: [{ op: "drop" \| "replace", seq, text? }]`). | Las entradas ocultas/reemplazadas permanecen en el grafo (`mem_hidden`, `mem_hidden_rev`, `mem_replaces`, `mem_added_rev`, `mem_rev`); goal, último mensaje del usuario, seqs duplicadas y pares call/resultado a medias se rechazan completos; un rechazo de forma 400/422 del proveedor revierte a la última revisión aceptada. |
 | `service_status` | Consulta el estado `@TOON v1` de todos los servicios de `sprout.toml`. | Reflejado también en el panel derecho `Services (Sprout)`. |
 | `service_logs` | Lee las últimas líneas del ring-buffer (hasta 2.000 líneas) de un servicio Sprout. | Filtrado con `scrub_secrets` y decodificación UTF-8 lossy. |
 | `spawn_agent` | Delega una subtarea independiente a un subagente hijo (`WaitingChildren`). | Techo por defecto de `32` pasos (ajustable mediante `max_steps` en los argumentos JSON). Con `isolated: true` el hijo trabaja en un **worktree Git aislado** (`onyx/sub/agent-*`) y la raíz no se toca hasta aplicar el 3-way (ver sección 1.1). |
@@ -40,6 +41,8 @@ Este capítulo recoge el catálogo completo de las **27 herramientas** disponibl
 | `service_start` | Arranca un servicio (`id`) o todo el DAG (`all: true`) de `sprout.toml`. | Respeta `depends_on` en orden topológico y espera sondas reales (`ready_port`, `ready_log`, `ready_cmd`). |
 | `service_stop` | Detiene un servicio (`id`) o todos (`all: true`). | Cierre limpio con `stop_cmd` / `ProcessJob`. |
 | `service_exec` | Ejecuta un comando dentro de un contenedor activo (`docker exec` / `nerdctl exec` / `podman exec`). | Aplica `env_clear()`, timeout y `scrub_secrets`. |
+
+> **Meter y recuperación:** cada petición proyectada añade una línea `[meter] turn N · ctx … · in … (cache …) · out … · cost … · elapsed` al final del último mensaje user/tool-result (nunca se guarda en memoria ni en system/tools); el tiempo y el uso entran como Ingress `agent.meter` y quedan grabados en la transcripción `ONYXTR2`. Al restaurar, cada llamada sin resultado recibe `error: no result (process stopped before the tool returned); re-run if still needed` más una nota `system` con el número de llamadas reparadas.
 
 ### Herramientas asíncronas de subagentes (worktrees Git aislados)
 
