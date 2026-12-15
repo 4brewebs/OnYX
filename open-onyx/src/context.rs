@@ -613,45 +613,29 @@ pub fn build_compaction_summary(
         }
     }
 
-    let mut parts = Vec::new();
-    parts.push(format!("goal: {}", truncate_chars(goal.trim(), 240)));
+    // `proposal1` task 4.3: plantilla de checkpoint con layout fijo de cinco
+    // secciones, siempre presentes y en este orden: goal, decisions, done,
+    // pending, files. Las etiquetas internas se conservan para no perder
+    // información útil del resumen anterior.
+    let mut goal_items = Vec::new();
+    let goal_trim = goal.trim();
+    if !goal_trim.is_empty() {
+        goal_items.push(truncate_chars(goal_trim, 240));
+    }
     if let Some(f) = focus.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("focus: {f}"));
+        goal_items.push(format!("focus: {f}"));
     }
+
+    let mut decision_items = Vec::new();
     if let Some(prev) = prior_summary {
-        parts.push(format!("prior_summary: {prev}"));
+        decision_items.push(format!("prior_summary: {prev}"));
     }
-    if !user_prompts.is_empty() {
-        let keep = user_prompts.len().saturating_sub(3);
-        parts.push(format!(
-            "recent_user_turns: {}",
-            user_prompts[keep..].join(" | ")
+    if !recent_says.is_empty() {
+        let keep = recent_says.len().saturating_sub(2);
+        decision_items.push(format!(
+            "latest_conclusions: {}",
+            recent_says[keep..].join(" | ")
         ));
-    }
-    if !files_modified.is_empty() {
-        parts.push(format!(
-            "files_modified: {}",
-            files_modified.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    if !files_read.is_empty() {
-        parts.push(format!(
-            "files_read: {}",
-            files_read.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    if !files_found.is_empty() {
-        let top_found: Vec<String> = files_found.into_iter().take(12).collect();
-        parts.push(format!("files_found: {}", top_found.join(", ")));
-    }
-    if !tools_used.is_empty() {
-        parts.push(format!(
-            "tools_used: {}",
-            tools_used.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    if let Some(plan) = active_plan.map(str::trim).filter(|p| !p.is_empty()) {
-        parts.push(format!("active_plan:\n{plan}"));
     }
     if !focus_candidates.is_empty() {
         // Prioriza mayor coincidencia de palabras clave y luego orden cronológico reciente.
@@ -668,23 +652,91 @@ pub fn build_compaction_summary(
         }
         chosen.sort_by_key(|(idx, _)| *idx);
         let bullets: Vec<String> = chosen.into_iter().map(|(_, s)| format!("- {s}")).collect();
-        parts.push(format!("focus_matches:\n{}", bullets.join("\n")));
+        decision_items.push(format!("focus_matches:\n{}", bullets.join("\n")));
+    }
+
+    let mut done_items = Vec::new();
+    if !tools_used.is_empty() {
+        done_items.push(format!(
+            "tools_used: {}",
+            tools_used.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+
+    let mut pending_items = Vec::new();
+    if let Some(plan) = active_plan.map(str::trim).filter(|p| !p.is_empty()) {
+        pending_items.push(format!("active_plan:\n{plan}"));
     }
     if !recent_errors.is_empty() {
         let keep = recent_errors.len().saturating_sub(3);
-        parts.push(format!(
+        pending_items.push(format!(
             "pending_errors: {}",
             recent_errors[keep..].join(" | ")
         ));
     }
-    if !recent_says.is_empty() {
-        let keep = recent_says.len().saturating_sub(2);
-        parts.push(format!(
-            "latest_conclusions: {}",
-            recent_says[keep..].join(" | ")
+    if !user_prompts.is_empty() {
+        let keep = user_prompts.len().saturating_sub(3);
+        pending_items.push(format!(
+            "recent_user_turns: {}",
+            user_prompts[keep..].join(" | ")
         ));
     }
-    parts.join("\n")
+
+    let mut file_items = Vec::new();
+    if !files_modified.is_empty() {
+        file_items.push(format!(
+            "files_modified: {}",
+            files_modified.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !files_read.is_empty() {
+        file_items.push(format!(
+            "files_read: {}",
+            files_read.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !files_found.is_empty() {
+        let top_found: Vec<String> = files_found.into_iter().take(12).collect();
+        file_items.push(format!("files_found: {}", top_found.join(", ")));
+    }
+
+    [
+        ("goal", goal_items),
+        ("decisions", decision_items),
+        ("done", done_items),
+        ("pending", pending_items),
+        ("files", file_items),
+    ]
+    .into_iter()
+    .map(|(name, items)| {
+        if items.is_empty() {
+            format!("{name}: (none)")
+        } else {
+            // Un ítem multilínea (p. ej. `active_plan:\n...`) conserva su bloque:
+            // las líneas de continuación se indentan y los ítems se separan con
+            // salto de línea en vez de `" | "` para no pegarlos a la última línea.
+            let rendered: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    let mut lines = item.lines();
+                    let mut out = lines.next().unwrap_or_default().to_string();
+                    for line in lines {
+                        out.push_str("\n  ");
+                        out.push_str(line);
+                    }
+                    out
+                })
+                .collect();
+            let separator = if rendered.iter().any(|s| s.contains('\n')) {
+                "\n  "
+            } else {
+                " | "
+            };
+            format!("{name}: {}", rendered.join(separator))
+        }
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 fn extract_focus_keywords(focus: &str) -> Vec<String> {
@@ -1658,6 +1710,48 @@ mod tests {
                 && summary.contains("onyx-workspace/src/policy.rs:487")
                 && summary.contains("evaluate_permission"),
             "{summary}"
+        );
+    }
+
+    #[test]
+    fn compaction_summary_uses_fixed_checkpoint_sections_in_order() {
+        // `proposal1` task 4.3: goal, decisions, done, pending, files, siempre en ese orden.
+        let memory = vec![
+            ("user".to_string(), "fix the bug".to_string()),
+            ("call".to_string(), r#"fs_read {"path":"a.rs"}"#.to_string()),
+            ("observe".to_string(), "fn a() {}".to_string()),
+            ("say".to_string(), "found it".to_string()),
+        ];
+        let summary = build_compaction_summary("goal text", &memory, Some("plan"), None);
+        let lines: Vec<&str> = summary.lines().collect();
+        let mut last: Option<usize> = None;
+        for name in ["goal:", "decisions:", "done:", "pending:", "files:"] {
+            let pos = lines
+                .iter()
+                .position(|line| line.starts_with(name))
+                .unwrap_or_else(|| panic!("missing section {name}: {summary}"));
+            if let Some(prev) = last {
+                assert!(pos > prev, "section {name} out of order: {summary}");
+            }
+            last = Some(pos);
+        }
+
+        // Las secciones vacías se renderizan como `(none)` y un goal vacío no queda en blanco.
+        let empty = build_compaction_summary("", &[], None, None);
+        assert_eq!(
+            empty,
+            "goal: (none)\ndecisions: (none)\ndone: (none)\npending: (none)\nfiles: (none)"
+        );
+
+        // Un ítem multilínea no se concatena con `" | "` a la última línea del bloque.
+        let multi = build_compaction_summary("g", &[], Some("step1\nstep2"), None);
+        assert!(
+            multi.contains("pending: active_plan:\n  step1\n  step2"),
+            "multiline item must stay a block: {multi}"
+        );
+        assert!(
+            !multi.contains("step2 |"),
+            "no ` | ` gluing after multiline block: {multi}"
         );
     }
 
