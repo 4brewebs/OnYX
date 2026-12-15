@@ -138,7 +138,7 @@ La interfaz de terminal organiza el trabajo en cinco vistas y atajos de teclado 
 | --- | --- |
 | `/mode [plan\|build\|explore]` | Cambia o muestra el modo actual. |
 | `/new [objetivo]` | Reinicia la conversación (opcionalmente con un objetivo nuevo). |
-| `/compact [instrucción]` | Compacta la memoria conversacional respetando una directriz opcional. |
+| `/compact [instrucción]` | Compacta la memoria conversacional respetando una directriz opcional; el `[session_summary]` usa la plantilla de cinco secciones (`goal`, `decisions`, `done`, `pending`, `files`). |
 | `/undo` | Revierte la última mutación y restaura el *checkpoint* Git previo. |
 | `/rewind [tick]` | Vuelve a un *tick* concreto (con `F5` o el número de *tick*). |
 | `/fork [dir]` | Bifurca la sesión desde el punto actual a otro directorio de instantáneas. |

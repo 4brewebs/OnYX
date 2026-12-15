@@ -124,6 +124,7 @@ Para evitar que sesiones largas agoten la ventana de contexto o disparen el cost
 - **Tier 0 (Completo)**: las últimas 10 observaciones de herramientas se envían íntegras al modelo.
 - **Tier 1 (Resumen con coordenadas)**: observaciones antiguas de `fs_read`, `scent_outline`, `scent_impact`, `code_search`, `glob_files` y `shell_exec` se comprimen determinísticamente preservando rutas, rangos de líneas y códigos de salida, manteniendo prefijos estables para maximizar el *prompt caching*.
 - **Tier 2 (Compactación `/compact` y auto-compactación)**: al llegar al umbral automático (`80%` de presupuesto de contexto) o al invocar manualmente `/compact [focus]`, `CommandSpawnerSystem` inserta un límite `[session_summary]` verificado en la memoria del agente.
+- **Plantilla de checkpoint (`[session_summary]`)**: el resumen de Tier 2 usa siempre cinco secciones fijas y en este orden: `goal`, `decisions`, `done`, `pending` y `files`. Las secciones vacías se renderizan como `(none)` y los ítems multilínea (p. ej. `active_plan`) conservan su bloque indentado. Dentro de cada sección se mantienen etiquetas útiles (`focus`, `prior_summary`, `latest_conclusions`, `focus_matches`, `tools_used`, `pending_errors`, `recent_user_turns`, `files_modified`, `files_read`, `files_found`).
 
 ### Cómo sacar partido a `/compact [focus]`
 
