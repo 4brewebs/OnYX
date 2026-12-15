@@ -205,12 +205,31 @@ fn extract_call_path(args_json: &str) -> Option<String> {
     extract_call_str_arg(args_json, "path").map(|p| normalize_tool_path(&p))
 }
 
-/// Identifica observaciones `fs_read` invalidadas por un `fs_edit` / `fs_write` posterior
-/// sobre el mismo archivo dentro de `memory`.
+/// Rutas afectadas por una llamada de edición: `fs_batch_edit` puede tocar varias
+/// (`files[].path`); el resto usa `path` como hasta ahora.
+fn extract_call_paths(tool: &str, args_json: &str) -> Vec<String> {
+    if tool == "fs_batch_edit" {
+        let Some(parsed) = serde_json::from_str::<JsonValue>(args_json).ok() else {
+            return Vec::new();
+        };
+        return parsed
+            .get("files")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("path").and_then(|v| v.as_str()))
+            .map(normalize_tool_path)
+            .collect();
+    }
+    extract_call_path(args_json).into_iter().collect()
+}
+
+/// Identifica observaciones `fs_read` invalidadas por un `fs_edit` / `fs_write` /
+/// `fs_batch_edit` posterior sobre el mismo archivo dentro de `memory`.
 pub(crate) fn find_superseded_reads(memory: &[(String, String)]) -> HashMap<usize, String> {
     let mut read_observe_indices: HashMap<String, Vec<usize>> = HashMap::new();
     let mut superseded: HashMap<usize, String> = HashMap::new();
-    let mut last_call: Option<(String, Option<String>)> = None;
+    let mut last_call: Option<(String, Vec<String>)> = None;
 
     for (idx, (kind, text)) in memory.iter().enumerate() {
         match kind.as_str() {
@@ -219,16 +238,20 @@ pub(crate) fn find_superseded_reads(memory: &[(String, String)]) -> HashMap<usiz
                     Some((t, a)) => (t, a),
                     None => (text.as_str(), "{}"),
                 };
-                last_call = Some((tool.to_string(), extract_call_path(args)));
+                last_call = Some((tool.to_string(), extract_call_paths(tool, args)));
             }
             "observe" => {
-                if let Some((tool, Some(path))) = last_call.take() {
+                if let Some((tool, paths)) = last_call.take() {
                     if tool == "fs_read" {
-                        read_observe_indices.entry(path).or_default().push(idx);
-                    } else if matches!(tool.as_str(), "fs_write" | "fs_edit") {
-                        if let Some(indices) = read_observe_indices.remove(&path) {
-                            for old_idx in indices {
-                                superseded.insert(old_idx, path.clone());
+                        if let Some(path) = paths.into_iter().next() {
+                            read_observe_indices.entry(path).or_default().push(idx);
+                        }
+                    } else if matches!(tool.as_str(), "fs_write" | "fs_edit" | "fs_batch_edit") {
+                        for path in paths {
+                            if let Some(indices) = read_observe_indices.remove(&path) {
+                                for old_idx in indices {
+                                    superseded.insert(old_idx, path.clone());
+                                }
                             }
                         }
                     }
@@ -521,16 +544,23 @@ pub fn build_compaction_summary(
                 };
                 tools_used.insert(tool.to_string());
                 last_call_tool = Some(tool.to_string());
-                if let Some(path) = extract_call_path(args) {
-                    match tool {
-                        "fs_read" => {
+                match tool {
+                    "fs_read" => {
+                        if let Some(path) = extract_call_path(args) {
                             files_read.insert(path);
                         }
-                        "fs_write" | "fs_edit" => {
+                    }
+                    "fs_write" | "fs_edit" => {
+                        if let Some(path) = extract_call_path(args) {
                             files_modified.insert(path);
                         }
-                        _ => {}
                     }
+                    "fs_batch_edit" => {
+                        for path in extract_call_paths(tool, args) {
+                            files_modified.insert(path);
+                        }
+                    }
+                    _ => {}
                 }
             }
             "observe" => {

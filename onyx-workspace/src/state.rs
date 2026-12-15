@@ -1187,8 +1187,15 @@ pub fn mark_latest_effect_undone<G: Graph + ?Sized>(
 ) -> Option<RecordedEffect> {
     let eff = latest_undoable_effect(graph, ws)?;
     graph.set(eff.id, ws.effect_undone, Value::Bool(true));
-    let file_id = ensure_file_node(graph, ws, &eff.target);
-    graph.set(file_id, ws.file_dirty, Value::Bool(true));
+    if eff.tool == "fs_batch_edit" {
+        for path in parse_batch_effect_target(&eff.target) {
+            let file_id = ensure_file_node(graph, ws, &path);
+            graph.set(file_id, ws.file_dirty, Value::Bool(true));
+        }
+    } else {
+        let file_id = ensure_file_node(graph, ws, &eff.target);
+        graph.set(file_id, ws.file_dirty, Value::Bool(true));
+    }
     Some(eff)
 }
 
@@ -1363,14 +1370,22 @@ fn record_tool_observation(
                 graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
             }
         }
-        "fs_write" | "fs_edit" | "fs_delete" => {
-            let raw_path = parsed
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let file_id = ensure_file_node(graph, wv, raw_path);
-            graph.set(file_id, wv.file_dirty, Value::Bool(true));
-            graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
+        "fs_write" | "fs_edit" | "fs_delete" | "fs_batch_edit" => {
+            let is_batch = obs.tool == "fs_batch_edit";
+            let batch_paths = if is_batch {
+                batch_edit_paths_from_parsed(&parsed)
+            } else {
+                let raw_path = parsed
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                vec![normalize_rel_path(raw_path)]
+            };
+            for path in &batch_paths {
+                let file_id = ensure_file_node(graph, wv, path);
+                graph.set(file_id, wv.file_dirty, Value::Bool(true));
+                graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
+            }
 
             let eff = graph.create();
             graph.set(eff, wv.effect_tick, Value::Int(obs.tick));
@@ -1380,18 +1395,23 @@ fn record_tool_observation(
                 Value::Int(i64::try_from(obs.agent_id).unwrap_or(0)),
             );
             graph.set(eff, wv.effect_tool, Value::Text(obs.tool.to_string()));
-            let target = normalize_rel_path(raw_path);
+            let target = if is_batch {
+                batch_edit_target_from_paths(&batch_paths)
+            } else {
+                batch_paths.first().cloned().unwrap_or_default()
+            };
             graph.set(eff, wv.effect_target, Value::Text(target.clone()));
             graph.set(
                 eff,
                 wv.effect_reversibility,
                 Value::Text(EffectReversibility::AutoReversible.as_str().to_string()),
             );
-            graph.set(
-                eff,
-                wv.effect_summary,
-                Value::Text(format!("{} on {target}", obs.tool)),
-            );
+            let summary = if is_batch {
+                format!("fs_batch_edit on {}", batch_paths.join(", "))
+            } else {
+                format!("{} on {target}", obs.tool)
+            };
+            graph.set(eff, wv.effect_summary, Value::Text(summary));
             let cp_from_map = checkpoints.and_then(|cp_map| {
                 cp_map.lock().ok().and_then(|mut guard| {
                     guard.remove(&(obs.agent_id, obs.tool.to_string(), target))
@@ -1707,6 +1727,52 @@ pub(crate) fn normalize_rel_path(raw: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches(".\\")
         .replace('\\', "/")
+}
+
+fn batch_edit_paths_from_parsed(parsed: &JsonValue) -> Vec<String> {
+    parsed
+        .get("files")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("path").and_then(|v| v.as_str()))
+        .map(normalize_rel_path)
+        .collect()
+}
+
+/// Clave canónica de batch usada tanto en `PendingCheckpoints` como en
+/// `RecordedEffect.target`: array JSON de rutas normalizadas, determinista y
+/// sin ambigüedad para rutas con comas.
+pub(crate) fn batch_edit_target_from_paths(paths: &[String]) -> String {
+    serde_json::to_string(paths).unwrap_or_else(|_| paths.join(","))
+}
+
+/// Deriva la clave/objetivo canónico de un `fs_batch_edit` desde sus args JSON.
+pub(crate) fn batch_edit_target_from_args(args_json: &str) -> String {
+    let parsed: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
+    batch_edit_target_from_paths(&batch_edit_paths_from_parsed(&parsed))
+}
+
+/// Rutas objetivo de un efecto mutante para `restore_git_tree_checkpoint_for_targets`:
+/// un `fs_write` tiene una única ruta; un `fs_batch_edit` contiene todas las del lote.
+pub fn effect_created_targets(eff: &RecordedEffect) -> Vec<String> {
+    match eff.tool.as_str() {
+        "fs_write" => vec![eff.target.clone()],
+        "fs_batch_edit" => parse_batch_effect_target(&eff.target),
+        _ => Vec::new(),
+    }
+}
+
+/// Decodifica las rutas de un objetivo de batch (`fs_batch_edit`); degrada a
+/// un único objetivo literal si el valor no es un array JSON.
+pub fn parse_batch_effect_target(target: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(target).unwrap_or_else(|_| {
+        if target.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![target.to_string()]
+        }
+    })
 }
 
 fn prop_text<G: GraphView + ?Sized>(g: &G, id: ConceptId, attr: Attr) -> Option<String> {
