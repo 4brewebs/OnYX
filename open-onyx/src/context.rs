@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value as JsonValue;
 
+use onyx_soul_agents::{AgentView, ConceptId, MeterReport};
+
 pub const DEFAULT_MODEL_CONTEXT_TOKENS: usize = 200_000;
 pub const DEFAULT_KEEP_RECENT_TOOL_OUTPUTS: usize = 10;
 /// Tamaño mínimo en bytes para que una observación antigua se resuma a Tier 1 por
@@ -1342,6 +1344,181 @@ pub fn estimate_usage_cost_usd(model: &str, usage: TokenUsage) -> f64 {
         + (billed_out as f64 / 1_000_000.0) * out_rate
 }
 
+/// Sink installed by adapters to emit a deterministic per-turn meter report.
+pub(crate) type MeterSink = Arc<dyn Fn(MeterReport) + Send + Sync>;
+
+/// `true` when the model matches a known price family in [`estimate_usage_cost_usd`].
+pub fn model_price_known(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("flash-lite")
+        || lower.contains("flash")
+        || lower.starts_with("gemini-")
+        || lower.contains("gpt-4o")
+        || lower.starts_with("gpt-4.1")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("claude-")
+}
+
+/// Builds the deterministic meter report for one completed provider turn.
+pub(crate) fn build_meter_report(
+    agent: ConceptId,
+    request: u64,
+    model: &str,
+    is_local_endpoint: bool,
+    usage: TokenUsage,
+    elapsed_ms: u64,
+) -> MeterReport {
+    let cost_usd = if is_local_endpoint {
+        0.0
+    } else {
+        estimate_usage_cost_usd(model, usage)
+    };
+    let cost_known = if is_local_endpoint {
+        true
+    } else {
+        model_price_known(model)
+    };
+    MeterReport {
+        agent,
+        request,
+        elapsed_ms,
+        input_tokens: usage.input_tokens,
+        cached_input_tokens: usage.cached_input_tokens,
+        output_tokens: usage.output_tokens,
+        cost_micros: (cost_usd * 1_000_000.0).round().max(0.0) as u64,
+        cost_known,
+    }
+}
+
+fn prop_i64(req: &AgentView, suffix: &str) -> Option<i64> {
+    req.props
+        .iter()
+        .find(|(name, _)| name.ends_with(suffix))
+        .and_then(|(_, val)| match val {
+            onyx_soul_agents::Value::Int(n) => Some(*n),
+            _ => None,
+        })
+}
+
+fn prop_bool(req: &AgentView, suffix: &str) -> Option<bool> {
+    req.props
+        .iter()
+        .find(|(name, _)| name.ends_with(suffix))
+        .and_then(|(_, val)| match val {
+            onyx_soul_agents::Value::Bool(b) => Some(*b),
+            _ => None,
+        })
+}
+
+/// Per-agent memory revision exposed to adapters (proposal1 D-3).
+pub(crate) fn view_memory_rev(req: &AgentView) -> i64 {
+    prop_i64(req, ".mem.rev").unwrap_or(0)
+}
+
+fn meter_pct(tokens: u64, window: usize) -> u64 {
+    if window == 0 {
+        return 0;
+    }
+    ((tokens as f64 / window as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u64
+}
+
+fn format_meter_cost(micros: u64, known: bool) -> String {
+    if !known {
+        return "unknown".to_string();
+    }
+    if micros == 0 {
+        return "0".to_string();
+    }
+    let usd = micros as f64 / 1_000_000.0;
+    let text = format!("{usd:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Builds the single meter line for a projected request (proposal1 D-4).
+pub(crate) fn meter_line_for(req: &AgentView, projected: &ProjectedMemory, model: &str) -> String {
+    let window = model_context_window(model);
+    let reported = prop_bool(req, ".meter.reported").unwrap_or(false);
+    let (ctx_text, pct) = if reported {
+        let ctx_tokens = prop_i64(req, ".meter.ctx").unwrap_or(0).max(0) as u64;
+        (ctx_tokens.to_string(), meter_pct(ctx_tokens, window))
+    } else {
+        let estimate = projected.total_bytes.div_ceil(4) as u64;
+        (format!("~{estimate}"), meter_pct(estimate, window))
+    };
+    let input = prop_i64(req, ".meter.input").unwrap_or(0).max(0);
+    let cached = prop_i64(req, ".meter.cached").unwrap_or(0).max(0);
+    let output = prop_i64(req, ".meter.output").unwrap_or(0).max(0);
+    let cost = if reported {
+        let known = prop_bool(req, ".meter.cost_known").unwrap_or(true);
+        format_meter_cost(
+            prop_i64(req, ".meter.cost_micros").unwrap_or(0).max(0) as u64,
+            known,
+        )
+    } else {
+        format_meter_cost(0, model_price_known(model))
+    };
+    let elapsed_ms = prop_i64(req, ".meter.elapsed_ms").unwrap_or(0).max(0) as u64;
+    let elapsed = format!("{:.2}s", elapsed_ms as f64 / 1000.0);
+    let turn = req.request.max(1);
+    format!(
+        "[meter] turn {turn} \u{00b7} ctx {ctx_text} ({pct}%) \u{00b7} in {input} (cache {cached}) \u{00b7} out {output} \u{00b7} cost {cost} \u{00b7} {elapsed}"
+    )
+}
+
+/// Appends `line` at the end of the last user or tool-result turn only.
+pub(crate) fn append_meter_line(turns: &mut [ProjectedTurn], line: &str) {
+    let Some(idx) = turns.iter().rposition(|turn| {
+        matches!(
+            turn,
+            ProjectedTurn::User(_)
+                | ProjectedTurn::ToolObserve { .. }
+                | ProjectedTurn::ToolError { .. }
+                | ProjectedTurn::ToolDenied { .. }
+        )
+    }) else {
+        return;
+    };
+    match &mut turns[idx] {
+        ProjectedTurn::User(text) => {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(line);
+        }
+        ProjectedTurn::ToolObserve { content, .. } => {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(line);
+        }
+        ProjectedTurn::ToolError { error, .. } => {
+            if !error.is_empty() {
+                error.push_str("\n\n");
+            }
+            error.push_str(line);
+        }
+        ProjectedTurn::ToolDenied { reason, .. } => {
+            if !reason.is_empty() {
+                reason.push_str("\n\n");
+            }
+            reason.push_str(line);
+        }
+        _ => {}
+    }
+}
+
+/// Formats a denied tool-result message keeping any meter line at the very end.
+pub(crate) fn format_tool_denied(reason: &str) -> String {
+    if let Some((base, meter)) = reason.split_once("\n\n[meter] ") {
+        format!("Tool call denied: {base}. Adjust your plan.\n\n[meter] {meter}")
+    } else {
+        format!("Tool call denied: {reason}. Adjust your plan.")
+    }
+}
+
 /// Extrae `TokenUsage` desde el objeto `usageMetadata` de Gemini (REST o SSE).
 pub fn extract_gemini_usage(json: &JsonValue) -> Option<TokenUsage> {
     let meta = json.get("usageMetadata")?;
@@ -1941,5 +2118,399 @@ mod tests {
             !concatenated.contains("preserved).how many"),
             "system notice must never fuse onto user text: {concatenated:?}"
         );
+    }
+
+    fn meter_agent_view(request: u64, props: Vec<(String, onyx_soul_agents::Value)>) -> AgentView {
+        AgentView {
+            agent: ConceptId(1),
+            request,
+            name: "test".to_string(),
+            goal: "goal".to_string(),
+            tools: vec!["shell_exec".to_string(), "fs_read".to_string()],
+            memory: vec![
+                ("user".to_string(), "hello".to_string()),
+                ("say".to_string(), "answer".to_string()),
+            ],
+            pending_approval: None,
+            props,
+        }
+    }
+
+    #[test]
+    fn meter_line_first_turn_uses_estimate_and_second_turn_reported_usage() {
+        let req1 = meter_agent_view(1, Vec::new());
+        let proj1 = project_memory(&req1.goal, &req1.memory, &TieredContextConfig::default());
+        let line1 = meter_line_for(&req1, &proj1, "gpt-4o");
+        assert!(line1.starts_with("[meter] turn 1 "), "{line1}");
+        assert!(line1.contains("ctx ~"), "{line1}");
+        assert!(line1.contains("in 0 (cache 0)"), "{line1}");
+        assert!(line1.contains("out 0"), "{line1}");
+        assert!(line1.contains("cost 0"), "{line1}");
+
+        let props = vec![
+            (
+                "agent.meter.reported".to_string(),
+                onyx_soul_agents::Value::Bool(true),
+            ),
+            (
+                "agent.meter.ctx".to_string(),
+                onyx_soul_agents::Value::Int(12_000),
+            ),
+            (
+                "agent.meter.input".to_string(),
+                onyx_soul_agents::Value::Int(30_000),
+            ),
+            (
+                "agent.meter.cached".to_string(),
+                onyx_soul_agents::Value::Int(5_000),
+            ),
+            (
+                "agent.meter.output".to_string(),
+                onyx_soul_agents::Value::Int(2_000),
+            ),
+            (
+                "agent.meter.cost_micros".to_string(),
+                onyx_soul_agents::Value::Int(12_345),
+            ),
+            (
+                "agent.meter.cost_known".to_string(),
+                onyx_soul_agents::Value::Bool(true),
+            ),
+            (
+                "agent.meter.elapsed_ms".to_string(),
+                onyx_soul_agents::Value::Int(1_500),
+            ),
+        ];
+        let req2 = meter_agent_view(2, props);
+        let proj2 = project_memory(&req2.goal, &req2.memory, &TieredContextConfig::default());
+        let line2 = meter_line_for(&req2, &proj2, "gpt-4o");
+        assert!(line2.starts_with("[meter] turn 2 "), "{line2}");
+        assert!(line2.contains("ctx 12000 ("), "{line2}");
+        assert!(line2.contains("in 30000 (cache 5000)"), "{line2}");
+        assert!(line2.contains("out 2000"), "{line2}");
+        assert!(line2.contains("cost 0.012345"), "{line2}");
+        assert!(line2.contains("1.50s"), "{line2}");
+    }
+
+    #[test]
+    fn meter_is_appended_once_to_last_user_or_tool_message_and_not_to_system_or_tools() {
+        use crate::anthropic::build_anthropic_request_body;
+        use crate::gemini::build_request_body_with_context;
+        use crate::openai::build_openai_request_body;
+        use std::collections::HashMap;
+
+        let req1 = meter_agent_view(1, Vec::new());
+        let mut req2 = meter_agent_view(
+            2,
+            vec![
+                (
+                    "agent.meter.reported".to_string(),
+                    onyx_soul_agents::Value::Bool(true),
+                ),
+                (
+                    "agent.meter.ctx".to_string(),
+                    onyx_soul_agents::Value::Int(1000),
+                ),
+                (
+                    "agent.meter.input".to_string(),
+                    onyx_soul_agents::Value::Int(1000),
+                ),
+                (
+                    "agent.meter.cached".to_string(),
+                    onyx_soul_agents::Value::Int(100),
+                ),
+                (
+                    "agent.meter.output".to_string(),
+                    onyx_soul_agents::Value::Int(50),
+                ),
+                (
+                    "agent.meter.cost_micros".to_string(),
+                    onyx_soul_agents::Value::Int(1000),
+                ),
+                (
+                    "agent.meter.cost_known".to_string(),
+                    onyx_soul_agents::Value::Bool(true),
+                ),
+                (
+                    "agent.meter.elapsed_ms".to_string(),
+                    onyx_soul_agents::Value::Int(1000),
+                ),
+            ],
+        );
+        req2.memory.push(("say".to_string(), "next".to_string()));
+        let cfg = TieredContextConfig::default();
+        let openai1 = build_openai_request_body(&req1, "gpt-4o", cfg, "", None, false, &[], &[]);
+        let openai2 = build_openai_request_body(&req2, "gpt-4o", cfg, "", None, false, &[], &[]);
+        let anth1 = build_anthropic_request_body(
+            &req1,
+            "claude-sonnet-4-5",
+            cfg,
+            "",
+            true,
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        );
+        let anth2 = build_anthropic_request_body(
+            &req2,
+            "claude-sonnet-4-5",
+            cfg,
+            "",
+            true,
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+        );
+        let gem1 = build_request_body_with_context(
+            &req1,
+            &HashMap::new(),
+            cfg,
+            "",
+            None,
+            &[],
+            &[],
+            "gemini-2.5-flash",
+        );
+        let gem2 = build_request_body_with_context(
+            &req2,
+            &HashMap::new(),
+            cfg,
+            "",
+            None,
+            &[],
+            &[],
+            "gemini-2.5-flash",
+        );
+
+        for body in [&openai1, &anth1, &gem1] {
+            let text = body.to_string();
+            assert_eq!(text.matches("[meter]").count(), 1, "{text}");
+            assert!(text.contains("[meter] turn 1 "), "{text}");
+        }
+        for body in [&openai2, &anth2, &gem2] {
+            let text = body.to_string();
+            assert_eq!(text.matches("[meter]").count(), 1, "{text}");
+            assert!(text.contains("[meter] turn 2 "), "{text}");
+        }
+        // Anthropic cacheable blocks (system + tools) are byte-identical across turns.
+        assert_eq!(
+            serde_json::to_string(&anth1["system"]).unwrap(),
+            serde_json::to_string(&anth2["system"]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&anth1["tools"]).unwrap(),
+            serde_json::to_string(&anth2["tools"]).unwrap()
+        );
+        assert!(!anth1["system"].to_string().contains("[meter]"));
+        assert!(!anth1["tools"].to_string().contains("[meter]"));
+        assert!(
+            !openai1["messages"][0]["content"]
+                .to_string()
+                .contains("[meter]")
+        );
+        assert!(!gem1["systemInstruction"].to_string().contains("[meter]"));
+        assert!(!gem1["tools"].to_string().contains("[meter]"));
+    }
+
+    #[test]
+    fn meter_ingress_is_recorded_and_replays_identical_graph_and_lines() {
+        use onyx_soul_agents::{
+            AgentHost, AgentSpec, METER_SOURCE, MeterReport, RecordingBridge, ReplayBridge, Reply,
+            Responder, Transcript,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct MeterResponder {
+            pending: Vec<MeterReport>,
+            lines: Arc<Mutex<Vec<String>>>,
+        }
+        impl Responder for MeterResponder {
+            fn respond(&mut self, req: &AgentView) -> Option<Reply> {
+                let projected = project_memory(
+                    &req.goal,
+                    &req.memory,
+                    &TieredContextConfig::for_model("gpt-4o"),
+                );
+                self.lines
+                    .lock()
+                    .unwrap()
+                    .push(meter_line_for(req, &projected, "gpt-4o"));
+                let turn = req.request;
+                self.pending.push(MeterReport {
+                    agent: req.agent,
+                    request: turn,
+                    elapsed_ms: 1000 + turn * 100,
+                    input_tokens: 1000 * turn,
+                    cached_input_tokens: 100 * turn,
+                    output_tokens: 50 * turn,
+                    cost_micros: 1234 * turn,
+                    cost_known: true,
+                });
+                match turn {
+                    1 | 2 => Some(Reply::say(req.agent, turn, format!("say {turn}"))),
+                    _ => Some(Reply::done(req.agent, turn, "done")),
+                }
+            }
+            fn take_ingress_events(&mut self) -> Vec<(String, Vec<u8>)> {
+                self.pending
+                    .drain(..)
+                    .map(|r| (METER_SOURCE.to_string(), r.encode()))
+                    .collect()
+            }
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let mut host = AgentHost::builder(7).build().unwrap();
+        host.spawn(
+            &AgentSpec::new("a", "goal")
+                .with_max_steps(10)
+                .with_timeout_ticks(20),
+        );
+        let mut recording = RecordingBridge::new(
+            host.vocab(),
+            MeterResponder {
+                pending: Vec::new(),
+                lines: Arc::clone(&lines),
+            },
+        );
+        assert!(host.run_until_settled(&mut recording, 32));
+        let recorded_lines = lines.lock().unwrap().clone();
+        assert_eq!(recorded_lines.len(), 3, "{recorded_lines:?}");
+        assert!(recorded_lines[0].contains("turn 1 "), "{recorded_lines:?}");
+        assert!(recorded_lines[1].contains("turn 2 "), "{recorded_lines:?}");
+        assert!(
+            recorded_lines[1].contains("in 1000 (cache 100)"),
+            "{recorded_lines:?}"
+        );
+        assert!(recorded_lines[2].contains("turn 3 "), "{recorded_lines:?}");
+        assert!(
+            recorded_lines[2].contains("ctx 2000 ("),
+            "{recorded_lines:?}"
+        );
+
+        let transcript = recording.transcript().clone();
+        assert_eq!(transcript.meters.len(), 3);
+        let bytes = transcript.to_bytes();
+        assert!(bytes.starts_with(b"ONYXTR2\n"));
+        let decoded = Transcript::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, transcript);
+
+        let mut replay_host = AgentHost::builder(7).build().unwrap();
+        replay_host.spawn(
+            &AgentSpec::new("a", "goal")
+                .with_max_steps(10)
+                .with_timeout_ticks(20),
+        );
+        let mut replay = ReplayBridge::new(decoded);
+        assert!(replay_host.run_until_settled(&mut replay, 32));
+        assert_eq!(replay_host.fingerprint(), host.fingerprint());
+    }
+
+    #[test]
+    fn free_harness_uses_descriptive_prompt_and_only_shell_tool() {
+        use crate::anthropic::build_anthropic_request_body_with_harness;
+        use crate::gemini::{FREE_HARNESS_INSTRUCTION, build_request_body_with_harness};
+        use crate::llm_profile::LlmHarness;
+        use crate::openai::build_openai_request_body_with_harness;
+        use std::collections::HashMap;
+
+        let mut req = meter_agent_view(1, Vec::new());
+        req.tools.push("context_edit".to_string());
+        req.tools.push("fs_read".to_string());
+        let cfg = TieredContextConfig::default();
+
+        let free_openai = build_openai_request_body_with_harness(
+            &req,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Free,
+        );
+        let free_anth = build_anthropic_request_body_with_harness(
+            &req,
+            "claude-sonnet-4-5",
+            cfg,
+            "",
+            true,
+            &[],
+            &HashMap::new(),
+            None,
+            &[],
+            LlmHarness::Free,
+        );
+        let free_gem = build_request_body_with_harness(
+            &req,
+            &HashMap::new(),
+            cfg,
+            "",
+            None,
+            &[],
+            &[],
+            "gemini-2.5-flash",
+            LlmHarness::Free,
+        );
+        let free_system = free_openai["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(free_system, FREE_HARNESS_INSTRUCTION);
+        assert!(
+            !free_system.contains("Never use `shell_exec`"),
+            "{free_system}"
+        );
+        assert!(
+            free_system.contains("shell_exec") && free_system.contains("meter"),
+            "{free_system}"
+        );
+        assert_eq!(
+            free_anth["system"][0]["text"].as_str().unwrap(),
+            FREE_HARNESS_INSTRUCTION
+        );
+        assert_eq!(
+            free_gem["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap(),
+            FREE_HARNESS_INSTRUCTION
+        );
+        // Only shell_exec is declared, with the optional timeout_s parameter.
+        for tools in [
+            free_openai["tools"].as_array().unwrap(),
+            free_anth["tools"].as_array().unwrap(),
+            free_gem["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap(),
+        ] {
+            assert_eq!(tools.len(), 1, "{tools:?}");
+            let text = serde_json::to_string(&tools[0]).unwrap();
+            assert!(text.contains("\"shell_exec\""), "{text}");
+            assert!(text.contains("timeout_s"), "{text}");
+            assert!(!text.contains("\"fs_read\""), "{text}");
+        }
+        // Classic default keeps the current prompt and requested tool set.
+        let classic = build_openai_request_body_with_harness(
+            &req,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Classic,
+        );
+        let classic_system = classic["messages"][0]["content"].as_str().unwrap();
+        assert!(classic_system.contains("Never use `shell_exec` to read"));
+        let names: Vec<&str> = classic["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"shell_exec"), "{names:?}");
+        assert!(names.contains(&"fs_read"), "{names:?}");
+        assert!(names.contains(&"context_edit"), "{names:?}");
     }
 }

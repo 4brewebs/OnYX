@@ -33,6 +33,8 @@ pub struct LlmProfileConfig {
     pub api_base: Option<String>,
     /// Nombre de la variable de entorno que contiene la API key (nunca el valor literal).
     pub api_key_env: Option<String>,
+    /// Harness variant: `"classic"` (default) or `"free"` (proposal1 D-6).
+    pub harness: String,
 }
 
 /// Bloque `[[llm_profiles]]` acumulado durante el parseo (campos opcionales aún por llegar).
@@ -44,6 +46,7 @@ struct PartialProfile {
     effort: Option<Option<String>>,
     api_base: Option<Option<String>>,
     api_key_env: Option<Option<String>>,
+    harness: Option<String>,
 }
 
 impl PartialProfile {
@@ -92,6 +95,12 @@ impl PartialProfile {
                 ));
             }
         }
+        let harness = self.harness.unwrap_or_else(|| "classic".to_string());
+        if harness != "classic" && harness != "free" {
+            return Err(format!(
+                "config.toml line {line_no}: profile `{id}` `harness` must be `\"classic\"` or `\"free\"`, got `{harness}`"
+            ));
+        }
         Ok(LlmProfileConfig {
             id,
             provider,
@@ -99,6 +108,7 @@ impl PartialProfile {
             effort,
             api_base: self.api_base.flatten(),
             api_key_env: self.api_key_env.flatten(),
+            harness,
         })
     }
 }
@@ -195,9 +205,15 @@ pub fn parse_llm_profiles_toml(input: &str) -> Result<Vec<LlmProfileConfig>, Str
                 }
                 block.api_key_env = Some(parse_toml_optional_string(&value_buf)?);
             }
+            "harness" => {
+                if block.harness.is_some() {
+                    return Err(dup_key_err(line_no, key));
+                }
+                block.harness = Some(parse_toml_string(&value_buf)?);
+            }
             other => {
                 return Err(format!(
-                    "config.toml line {line_no}: unknown key `{other}` in [[llm_profiles]] (expected `id`, `provider`, `model`, `effort`, `api_base`, or `api_key_env`)"
+                    "config.toml line {line_no}: unknown key `{other}` in [[llm_profiles]] (expected `id`, `provider`, `model`, `effort`, `api_base`, `api_key_env`, or `harness`)"
                 ));
             }
         }
@@ -476,6 +492,7 @@ enabled = true
             effort: None,
             api_base: None,
             api_key_env: None,
+            harness: "classic".to_string(),
         }
     }
 
@@ -556,5 +573,26 @@ enabled = true
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parser_reads_harness_default_classic_and_free() {
+        let classic = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"c\"\nprovider = \"openai\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert_eq!(classic[0].harness, "classic");
+
+        let free = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"f\"\nprovider = \"openai\"\nmodel = \"m\"\nharness = \"free\"\n",
+        )
+        .unwrap();
+        assert_eq!(free[0].harness, "free");
+
+        let bad = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"b\"\nprovider = \"openai\"\nmodel = \"m\"\nharness = \"weird\"\n",
+        )
+        .unwrap_err();
+        assert!(bad.contains("harness"), "{bad}");
     }
 }
