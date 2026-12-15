@@ -177,16 +177,30 @@ impl PermissionRules {
     }
 
     /// Evalúa una llamada de herramienta frente a `deny`, `ask` y `allow`.
+    ///
+    /// Para `fs_batch_edit` se evalúan **todas** las rutas de `files[].path` y se
+    /// agrega con `deny > ask > allow`: una sola entrada bloqueada por `deny` (o sin
+    /// `allow` explícito, que cae en `Ask` por ser herramienta mutante) aborta el
+    /// batch completo.
     pub fn evaluate(&self, tool: &str, args_json: &str, ignore_deny: bool) -> PermissionDecision {
-        let subject = extract_rule_subject(tool, args_json);
+        let subjects = extract_rule_subjects(tool, args_json);
+        let mut aggregated = PermissionDecision::Allow;
+        for subject in &subjects {
+            match self.evaluate_subject(tool, subject, ignore_deny) {
+                PermissionDecision::Deny => return PermissionDecision::Deny,
+                PermissionDecision::Ask => aggregated = PermissionDecision::Ask,
+                PermissionDecision::Allow => {}
+            }
+        }
+        aggregated
+    }
 
+    fn evaluate_subject(&self, tool: &str, subject: &str, ignore_deny: bool) -> PermissionDecision {
         // 1. `deny` bloquea incondicionalmente (salvo `ignore_deny` explícito).
-        if !ignore_deny
-            && self
-                .deny
-                .iter()
-                .any(|rule| match_permission_rule(rule, tool, &subject).is_some())
-        {
+        // `atomic-batch-edit`: las reglas `deny` escritas para `fs_edit`/`fs_write`
+        // también bloquean `fs_batch_edit` sobre el mismo sujeto (paridad de `deny`,
+        // también en worktrees donde se añade `fs_batch_edit(*)` a `allow`).
+        if !ignore_deny && self.deny_matches(tool, subject) {
             return PermissionDecision::Deny;
         }
 
@@ -194,12 +208,12 @@ impl PermissionRules {
         let best_ask = self
             .ask
             .iter()
-            .filter_map(|rule| match_permission_rule(rule, tool, &subject))
+            .filter_map(|rule| match_permission_rule(rule, tool, subject))
             .max();
         let best_allow = self
             .allow
             .iter()
-            .filter_map(|rule| match_permission_rule(rule, tool, &subject))
+            .filter_map(|rule| match_permission_rule(rule, tool, subject))
             .max();
 
         match (best_ask, best_allow) {
@@ -227,6 +241,20 @@ impl PermissionRules {
             }
         }
     }
+    fn deny_matches(&self, tool: &str, subject: &str) -> bool {
+        if self
+            .deny
+            .iter()
+            .any(|rule| match_permission_rule(rule, tool, subject).is_some())
+        {
+            return true;
+        }
+        tool == "fs_batch_edit"
+            && self.deny.iter().any(|rule| {
+                match_permission_rule(rule, "fs_edit", subject).is_some()
+                    || match_permission_rule(rule, "fs_write", subject).is_some()
+            })
+    }
 }
 
 /// Indica si una herramienta realiza mutaciones sobre el workspace, ejecuta comandos de shell
@@ -236,6 +264,7 @@ pub fn is_mutating_tool(tool: &str) -> bool {
         tool,
         "fs_write"
             | "fs_edit"
+            | "fs_batch_edit"
             | "fs_delete"
             | "shell_exec"
             | "service_start"
@@ -443,8 +472,8 @@ fn extract_rule_subject(tool: &str, args_json: &str) -> String {
                 format!("{id}:{cmd}")
             }
         }
-        "fs_write" | "fs_edit" | "fs_delete" | "fs_read" | "fs_list" | "glob_files"
-        | "code_search" => {
+        "fs_write" | "fs_edit" | "fs_batch_edit" | "fs_delete" | "fs_read" | "fs_list"
+        | "glob_files" | "code_search" => {
             let raw = parsed
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -454,6 +483,43 @@ fn extract_rule_subject(tool: &str, args_json: &str) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// Sujetos de regla para una llamada. Para `fs_batch_edit` devuelve una ruta
+/// normalizada por cada `files[].path` (evaluación por entrada); para el resto
+/// conserva el sujeto único de [`extract_rule_subject`].
+fn extract_rule_subjects(tool: &str, args_json: &str) -> Vec<String> {
+    if tool != "fs_batch_edit" {
+        return vec![extract_rule_subject(tool, args_json)];
+    }
+    let parsed: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
+    let paths: Vec<String> = parsed
+        .get("files")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("path").and_then(|v| v.as_str()))
+        .map(|raw| normalize_rule_path(raw.trim()))
+        .collect();
+    if paths.is_empty() {
+        vec![String::new()]
+    } else {
+        paths
+    }
+}
+
+/// Devuelve las rutas `files[].path` normalizadas de un `fs_batch_edit`
+/// (vacío si los argumentos no son un batch válido).
+pub fn extract_batch_edit_paths(args_json: &str) -> Vec<String> {
+    let parsed: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
+    parsed
+        .get("files")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("path").and_then(|v| v.as_str()))
+        .map(|raw| normalize_rule_path(raw.trim()))
+        .collect()
 }
 
 /// `FIX-06`: normaliza el sujeto de ruta de una regla ANTES de casar el patrón:
@@ -923,6 +989,9 @@ impl WorkspacePolicy {
             allow: vec![
                 "fs_write(*)".to_string(),
                 "fs_edit(*)".to_string(),
+                // `atomic-batch-edit` REQ-04: el batch hereda la misma auto-aprobación
+                // que `fs_edit` dentro del worktree del subagente.
+                "fs_batch_edit(*)".to_string(),
                 "fs_delete(*)".to_string(),
                 "shell_exec(*)".to_string(),
             ],
@@ -1105,6 +1174,15 @@ impl WorkspacePolicy {
         Ok(())
     }
 
+    /// Encuentra la primera ruta `files[].path` bloqueada por las invariantes de
+    /// Control Plane/`.git/` para un `fs_batch_edit` (para nombrarla en el motivo
+    /// de denegación). Devuelve `None` si todas las rutas son admisibles.
+    pub fn first_blocked_batch_path(&self, args_json: &str) -> Option<String> {
+        extract_batch_edit_paths(args_json)
+            .into_iter()
+            .find(|path| self.is_control_plane_path(path) || is_git_internal_rel_path(path))
+    }
+
     /// `FIX-05` (SDD-fixes §2.1.1): guarda de control plane sobre la ruta **resuelta**
     /// (canónica, symlinks seguidos): un symlink dentro del workspace que apunte a
     /// `.onyx/config.toml` o `.env*` se bloquea igual que la ruta directa. Se aplica
@@ -1213,13 +1291,18 @@ impl WorkspacePolicy {
         if (is_mutating_tool(tool) || tool.starts_with("mcp__")) && !mode.allows_mutation() {
             return PermissionDecision::Deny;
         }
-        if matches!(tool, "fs_write" | "fs_edit" | "fs_delete") {
-            let subject = extract_rule_subject(tool, args_json);
-            if !subject.is_empty()
-                && (self.is_control_plane_path(&subject)
-                    || (tool == "fs_delete" && is_git_internal_rel_path(&subject)))
-            {
-                return PermissionDecision::Deny;
+        if matches!(tool, "fs_write" | "fs_edit" | "fs_batch_edit" | "fs_delete") {
+            let subjects = extract_rule_subjects(tool, args_json);
+            for subject in subjects {
+                if subject.is_empty() {
+                    continue;
+                }
+                let git_blocked = matches!(tool, "fs_delete" | "fs_batch_edit");
+                if self.is_control_plane_path(&subject)
+                    || (git_blocked && is_git_internal_rel_path(&subject))
+                {
+                    return PermissionDecision::Deny;
+                }
             }
         }
         self.evaluate_permission(tool, args_json)
@@ -1263,6 +1346,74 @@ impl WorkspacePolicy {
     pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = self.join_raw(raw)?;
         self.verify_components(&candidate, raw)
+    }
+
+    /// `atomic-batch-edit`: resuelve el destino de un entry de `fs_batch_edit` sin
+    /// seguir un symlink en el componente final (a diferencia de `resolve_for_write`,
+    /// que canonicaliza el enlace) y aplicando las guardas de `.git/` y Control Plane
+    /// sobre la ruta resuelta. Con `must_exist` el destino debe existir (`edits`);
+    /// sin él puede no existir (`content`, semántica de `fs_write`).
+    pub fn resolve_batch_target(&self, raw: &str, must_exist: bool) -> Result<PathBuf, String> {
+        let candidate = self.join_raw(raw)?;
+        let Some(file_name) = candidate.file_name() else {
+            return Err(format!("invalid write path `{raw}`"));
+        };
+        let Some(parent) = candidate.parent() else {
+            return Err(format!("invalid write path `{raw}`"));
+        };
+        let canonical_parent = self.verify_components(parent, raw)?;
+        if !canonical_parent.starts_with(&self.root) {
+            return Err(format!("path `{raw}` escapes workspace root"));
+        }
+        let target = canonical_parent.join(file_name);
+        if let Ok(rel) = target.strip_prefix(&self.root) {
+            if is_git_internal_rel_path(&rel.to_string_lossy()) {
+                return Err(format!(
+                    "blocked by repository protection: `{raw}` is inside `.git/` and cannot be modified by agent tools"
+                ));
+            }
+        }
+        self.check_control_plane_write_resolved(&target)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("cannot write through existing symlink `{raw}`"));
+                }
+            }
+            Err(_) => {
+                if must_exist {
+                    return Err(format!(
+                        "cannot resolve path `{raw}`: no such file or directory"
+                    ));
+                }
+            }
+        }
+        if !must_exist {
+            // Un ancestro existente que no sea un directorio haría fallar la creación
+            // de padres en Fase 2; se detecta aquí, antes de tocar el disco.
+            let mut cursor = target.parent();
+            while let Some(dir) = cursor {
+                match fs::symlink_metadata(dir) {
+                    Ok(meta) => {
+                        if !meta.file_type().is_dir() {
+                            let rel_dir = dir.strip_prefix(&self.root).unwrap_or(dir);
+                            return Err(format!(
+                                "cannot write `{raw}`: parent `{}` is not a directory",
+                                rel_dir.display()
+                            ));
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        if dir == self.root {
+                            break;
+                        }
+                        cursor = dir.parent();
+                    }
+                }
+            }
+        }
+        Ok(target)
     }
 
     /// Resuelve una ruta existente dentro de `root` para borrado de un único fichero regular

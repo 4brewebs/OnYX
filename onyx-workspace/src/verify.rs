@@ -405,17 +405,30 @@ pub fn run_verify_on_edit(
     impacted_tests: &[String],
     cancel: impl Fn() -> bool,
 ) -> Option<String> {
+    run_verify_on_edit_files(policy, &[rel_path.to_string()], impacted_tests, cancel)
+}
+
+/// Igual que [`run_verify_on_edit`] pero para varios archivos mutateados a la vez
+/// (`fs_batch_edit`): une las rutas candidatas y ejecuta cada comando una sola vez.
+pub fn run_verify_on_edit_files(
+    policy: &WorkspacePolicy,
+    rel_paths: &[String],
+    impacted_tests: &[String],
+    cancel: impl Fn() -> bool,
+) -> Option<String> {
     let cfg = &policy.verify;
     if !cfg.on_edit || cfg.rules.is_empty() {
         return None;
     }
 
-    // 1) Candidatos deterministas: el editado primero, luego los archivos de los tests
+    // 1) Candidatos deterministas: los editados primero, luego los archivos de los tests
     //    impactados (≤ 2 hops) sin duplicados.
     let mut candidates: Vec<String> = Vec::new();
-    let norm = rel_path.replace('\\', "/");
-    if !norm.is_empty() {
-        candidates.push(norm);
+    for rel_path in rel_paths {
+        let norm = rel_path.replace('\\', "/");
+        if !norm.is_empty() && !candidates.iter().any(|c| c == &norm) {
+            candidates.push(norm);
+        }
     }
     for test in impacted_tests {
         if let Some(file) = test.split("::").next() {

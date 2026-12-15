@@ -1,7 +1,7 @@
 //! *Scent-Heated Approval* monótono y extracción de rangos de impacto (`SDD-mix-1` Oleada A).
 //!
-//! Evalúa en best-effort el radio de impacto AST de mutaciones (`fs_edit`, `fs_write`)
-//! usando `onyx-scent` cuando la feature `scent` está habilitada, garantizando siempre:
+//! Evalúa en best-effort el radio de impacto AST de mutaciones (`fs_edit`, `fs_write`,
+//! `fs_batch_edit`) usando `onyx-scent` cuando la feature `scent` está habilitada, garantizando siempre:
 //! - **Monotonía estricta:** `Allow → Ask` cuando supera el umbral; nunca `Deny → Allow`,
 //!   nunca `Deny → Ask`, nunca `Ask → Allow`.
 //! - **Degradación elegante:** si `[impact].enabled = false`, falta la feature `scent` o el
@@ -266,18 +266,106 @@ pub fn apply_impact_escalation(
 }
 
 /// Extrae los rangos de líneas 1-based inclusivos `(rel_path, start_line, end_line)`
-/// afectados por una llamada `fs_edit` o `fs_write` sobre el archivo actual en disco.
+/// afectados por una llamada `fs_edit`, `fs_write` o `fs_batch_edit` sobre el
+/// archivo actual en disco.
 pub fn extract_edit_line_ranges(
     policy: &WorkspacePolicy,
     tool: &str,
     args_json: &str,
 ) -> Vec<(String, usize, usize)> {
-    if !matches!(tool, "fs_edit" | "fs_write") {
+    if !matches!(tool, "fs_edit" | "fs_write" | "fs_batch_edit") {
         return Vec::new();
     }
     let Ok(parsed) = serde_json::from_str::<JsonValue>(args_json) else {
         return Vec::new();
     };
+    // `atomic-batch-edit` REQ-06: evalúa cada entry del batch en best-effort con
+    // las mismas coordenadas que el índice `scent` (archivos en disco pre-edición);
+    // un entry ilegible, malformado o con un hunk inválido se omite (nunca deniega
+    // ni provoca escalado).
+    if tool == "fs_batch_edit" {
+        let mut ranges = Vec::new();
+        for entry in parsed
+            .get("files")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(raw_path) = entry.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let edits = entry.get("edits").and_then(|v| v.as_array());
+            let content = entry.get("content").and_then(|v| v.as_str());
+            match (edits, content) {
+                // Entrada malformada (ambos o ninguno): se ignora.
+                (Some(_), Some(_)) | (None, None) => continue,
+                // `content` = `fs_write`: rangos del archivo en disco que se reemplaza
+                // (no la longitud del texto nuevo). Un archivo nuevo no tiene
+                // callers indexados, igual que en `fs_write`.
+                (None, Some(_)) => {
+                    let Ok(abs_path) = policy.resolve_existing(raw_path) else {
+                        continue;
+                    };
+                    let Ok(original) = fs::read_to_string(&abs_path) else {
+                        continue;
+                    };
+                    let rel = abs_path
+                        .strip_prefix(&policy.root)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| impact_rel_path(policy, raw_path));
+                    let total_lines = original.lines().count().max(1);
+                    ranges.push((rel, 1, total_lines));
+                }
+                (Some(edits), None) => {
+                    let Ok(abs_path) = policy.resolve_existing(raw_path) else {
+                        continue;
+                    };
+                    let Ok(original) = fs::read_to_string(&abs_path) else {
+                        continue;
+                    };
+                    let rel = abs_path
+                        .strip_prefix(&policy.root)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| impact_rel_path(policy, raw_path));
+                    // Dry-run secuencial (valida todos los hunks); los rangos se buscan
+                    // sobre el contenido ORIGINAL, como `fs_edit`, para que las líneas
+                    // coincidan con el `scent_index` pre-edición aunque hunks previos
+                    // desplacen líneas.
+                    let mut post = original.clone();
+                    let mut old_snippets: Vec<String> = Vec::new();
+                    let mut dry_run_ok = true;
+                    for item in edits {
+                        let (Some(old_text), Some(new_text)) = (
+                            item.get("old_text").and_then(|v| v.as_str()),
+                            item.get("new_text").and_then(|v| v.as_str()),
+                        ) else {
+                            dry_run_ok = false;
+                            break;
+                        };
+                        match crate::tools::apply_single_edit_in_memory(&post, old_text, new_text) {
+                            Ok((updated, _)) => {
+                                post = updated;
+                                old_snippets.push(old_text.to_string());
+                            }
+                            Err(_) => {
+                                dry_run_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !dry_run_ok {
+                        continue;
+                    }
+                    for snippet in old_snippets {
+                        if let Some((start, end)) = locate_snippet_line_range(&original, &snippet) {
+                            ranges.push((rel.clone(), start, end));
+                        }
+                    }
+                }
+            }
+        }
+        return ranges;
+    }
     let Some(raw_path) = parsed.get("path").and_then(|v| v.as_str()) else {
         return Vec::new();
     };
@@ -321,6 +409,19 @@ pub fn extract_edit_line_ranges(
         }
     }
     ranges
+}
+
+fn impact_rel_path(policy: &WorkspacePolicy, raw_path: &str) -> String {
+    if let Ok(abs) = policy.resolve_for_write(raw_path) {
+        if let Ok(rel) = abs.strip_prefix(&policy.root) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    raw_path
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .replace('\\', "/")
 }
 
 /// Extrae rangos `(rel_path, start_line, end_line)` 1-based inclusivos a partir de un diff
@@ -427,8 +528,8 @@ fn locate_snippet_line_range(content: &str, snippet: &str) -> Option<(usize, usi
     None
 }
 
-/// Evalúa en best-effort el impacto semántico de una mutación `fs_edit`/`fs_write`
-/// usando el `WorkspaceIndex` compartido.
+/// Evalúa en best-effort el impacto semántico de una mutación `fs_edit`/`fs_write`/
+/// `fs_batch_edit` usando el `WorkspaceIndex` compartido.
 #[cfg(feature = "scent")]
 pub fn evaluate_mutation_impact(
     policy: &WorkspacePolicy,
@@ -436,7 +537,7 @@ pub fn evaluate_mutation_impact(
     args_json: &str,
     scent_index: &Mutex<onyx_scent::WorkspaceIndex>,
 ) -> Option<ImpactAssessment> {
-    if !policy.impact.enabled || !matches!(tool, "fs_edit" | "fs_write") {
+    if !policy.impact.enabled || !matches!(tool, "fs_edit" | "fs_write" | "fs_batch_edit") {
         return None;
     }
     let ranges = extract_edit_line_ranges(policy, tool, args_json);

@@ -38,6 +38,10 @@ A closed block MUST contain only its `<summary>`, MUST NOT issue any network req
 - **WHEN** the user opens a block, opens a file, then closes the block
 - **THEN** the body and the diff nodes are gone from the DOM
 
+#### Scenario: Close while a workspace request is in flight
+- **WHEN** the user closes a block or the sidebar while `/api/v1/workspace/status` or a diff fetch is still in flight
+- **THEN** the in-flight generation is aborted and invalidated, and no uncaught error or late DOM write occurs
+
 ### Requirement: Never forced, never announced on arrival
 The block MUST NOT open by itself, MUST NOT change the Panels alert counter, and MUST NOT be announced when it appears. Test outcomes (`last_run`) SHALL be announced as pinned messages only on a live transition, never while scrubbing the time debugger and never after a page reload.
 
@@ -63,6 +67,11 @@ Diff and excerpt lines SHALL be built with element creation and text nodes (sign
 - **GIVEN** a path containing `<img onerror=...>` and U+202E
 - **WHEN** the file row is rendered
 - **THEN** the path appears as literal text with the control character replaced by a visible `⟦U+202E⟧` marker, and no CSP or Trusted Types violation is logged
+
+#### Scenario: Tab-indented diff line
+- **GIVEN** a diff line with leading tab indentation rendered with `white-space: pre`
+- **WHEN** the file is opened
+- **THEN** the tab is preserved as indentation (no literal `⟦U+0009⟧` marker) while BiDi and other control characters are still escaped
 
 #### Scenario: Forced colors
 - **WHEN** forced-colors is active

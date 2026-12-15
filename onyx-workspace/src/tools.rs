@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use regex::{Regex, RegexBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
 use crate::impact::{
@@ -367,6 +367,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "fs_batch_edit",
                 "scent_outline",
                 "scent_impact",
                 "scent_references",
@@ -379,6 +380,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_batch_edit",
                 "fs_delete",
                 "code_search",
                 "glob_files",
@@ -404,6 +406,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_batch_edit",
                 "fs_delete",
                 "code_search",
                 "glob_files",
@@ -448,6 +451,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "fs_batch_edit",
                 "spawn_agent",
                 "spawn_subagent",
                 "subagent_status",
@@ -471,6 +475,7 @@ impl WorkspaceTools {
         &[
             "fs_write",
             "fs_edit",
+            "fs_batch_edit",
             "fs_delete",
             "shell_exec",
             "service_start",
@@ -667,6 +672,41 @@ impl WorkspaceTools {
                         }
                     },
                     "required": ["path"]
+                }),
+                requires_approval: true,
+            },
+            ToolSchema {
+                name: "fs_batch_edit".into(),
+                description: "Apply coordinated edits to multiple files transactionally: every `files[]` entry is applied all-or-nothing across the whole batch. An entry with `edits` uses `fs_edit` semantics (file must exist); an entry with `content` uses `fs_write` semantics (may create the file). Provide either `edits` or `content` per entry, never both.".into(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": {
+                        "files": {
+                            "type": "ARRAY",
+                            "description": "Ordered file entries applied as one transaction (all-or-nothing).",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "path": { "type": "STRING", "description": "Relative path inside the workspace." },
+                                    "edits": {
+                                        "type": "ARRAY",
+                                        "description": "Sequential `{ old_text, new_text }` hunks applied atomically in order (`fs_edit` semantics; the file must exist). Provide either `edits` or `content`, never both.",
+                                        "items": {
+                                            "type": "OBJECT",
+                                            "properties": {
+                                                "old_text": { "type": "STRING", "description": "Exact text to replace." },
+                                                "new_text": { "type": "STRING", "description": "Replacement text." }
+                                            },
+                                            "required": ["old_text", "new_text"]
+                                        }
+                                    },
+                                    "content": { "type": "STRING", "description": "Full file contents to write (`fs_write` semantics; may create the file). Provide either `edits` or `content`, never both." }
+                                },
+                                "required": ["path"]
+                            }
+                        }
+                    },
+                    "required": ["files"]
                 }),
                 requires_approval: true,
             },
@@ -942,6 +982,11 @@ impl WorkspaceTools {
                 let args: FsEditArgs =
                     serde_json::from_str(raw).map_err(|e| format!("invalid fs_edit args: {e}"))?;
                 self.fs_edit(args)
+            }
+            "fs_batch_edit" => {
+                let args: FsBatchEditArgs = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid fs_batch_edit args: {e}"))?;
+                self.fs_batch_edit(args)
             }
             "fs_delete" => {
                 let args: FsDeleteArgs = serde_json::from_str(raw)
@@ -1339,6 +1384,310 @@ impl WorkspaceTools {
         Ok(obs)
     }
 
+    /// `atomic-batch-edit` (task 1.2): executor transaccional de `fs_batch_edit`.
+    ///
+    /// **Fase 1 (dry-run):** para cada entry se aplican las mismas guardas que
+    /// `fs_edit`/`fs_write` (Control Plane raw, `resolve_batch_target` con guarda de
+    /// `.git/`/Control Plane sobre la ruta resuelta y rechazo de symlink final) y se
+    /// calculan los bytes finales **en memoria**, capturando el contenido original de
+    /// cada archivo sin tocar disco. Los fallos se agregan en un informe estructurado
+    /// `[{ path, hunk_index?, reason }]` y abortan el lote completo.
+    /// **Fase 2 (commit):** solo si la fase 1 pasó para todo el batch se escribe cada
+    /// archivo vía `atomic_write` (creando antes los padres nuevos de `content`). Si
+    /// alguna escritura falla, se restauran en orden inverso los archivos ya
+    /// comprometidos con sus bytes pre-batch (o se eliminan si el entry creó un archivo
+    /// nuevo) y se retiran los directorios creados por el lote.
+    fn fs_batch_edit(&self, args: FsBatchEditArgs) -> Result<String, String> {
+        if args.files.is_empty() {
+            return Err("fs_batch_edit: `files` must contain at least one entry".to_string());
+        }
+
+        struct Prepared {
+            path: PathBuf,
+            final_bytes: Vec<u8>,
+            /// `None` ⇒ el entry `content` crea un archivo nuevo (rollback = borrar).
+            original_bytes: Option<Vec<u8>>,
+            rel: String,
+            hunk_count: Option<usize>,
+            /// Rangos 1-based de cada hunk sobre el contenido original (Verify-on-Edit).
+            edited_ranges: Vec<(usize, usize)>,
+            /// Directorios padre inexistentes antes del lote (orden raíz→hoja) que hay
+            /// que crear en Fase 2 y retirar en rollback si quedan vacíos.
+            missing_dirs: Vec<PathBuf>,
+        }
+
+        let mut prepared: Vec<Prepared> = Vec::with_capacity(args.files.len());
+        let mut errors: Vec<FsBatchEditError> = Vec::new();
+        let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+        // ---------------- Fase 1: dry-run (cero escrituras a disco) ----------------
+        for entry in args.files.iter() {
+            let mut push_error = |hunk_index: Option<usize>, reason: String| {
+                errors.push(FsBatchEditError {
+                    path: entry.path.clone(),
+                    hunk_index,
+                    reason,
+                });
+            };
+            match (&entry.edits, &entry.content) {
+                (Some(_), Some(_)) => {
+                    push_error(
+                        None,
+                        "provide either `edits` or `content`, never both".to_string(),
+                    );
+                    continue;
+                }
+                (None, None) => {
+                    push_error(None, "provide either `edits` or `content`".to_string());
+                    continue;
+                }
+                (Some(hunks), None) => {
+                    if hunks.is_empty() {
+                        push_error(None, "`edits` must contain at least one hunk".to_string());
+                        continue;
+                    }
+                    if crate::policy::is_git_internal_rel_path(&entry.path) {
+                        push_error(
+                            None,
+                            format!(
+                                "blocked by repository protection: `{}` is inside `.git/` and cannot be modified by agent tools",
+                                entry.path
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Err(e) = self.policy.check_control_plane_write(&entry.path) {
+                        push_error(None, e);
+                        continue;
+                    }
+                    let path = match self.policy.resolve_batch_target(&entry.path, true) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            push_error(None, e);
+                            continue;
+                        }
+                    };
+                    let rel = path
+                        .strip_prefix(&self.policy.root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !seen_paths.insert(path.clone()) {
+                        push_error(
+                            None,
+                            format!(
+                                "duplicate target path `{rel}` in batch; combine hunks in one entry's `edits`"
+                            ),
+                        );
+                        continue;
+                    }
+                    let original = match fs::read_to_string(&path) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            push_error(None, format!("failed to read: {e}"));
+                            continue;
+                        }
+                    };
+                    let mut content = original.clone();
+                    let mut failed = false;
+                    for (hi, hunk) in hunks.iter().enumerate() {
+                        match apply_single_edit_in_memory(&content, &hunk.old_text, &hunk.new_text)
+                        {
+                            Ok((updated, _used_trimmed)) => content = updated,
+                            Err(reason) => {
+                                push_error(Some(hi + 1), reason);
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
+                    let edited_ranges: Vec<(usize, usize)> = hunks
+                        .iter()
+                        .filter_map(|h| snippet_line_range(&original, &h.old_text))
+                        .collect();
+                    prepared.push(Prepared {
+                        rel,
+                        path,
+                        final_bytes: content.into_bytes(),
+                        original_bytes: Some(original.into_bytes()),
+                        hunk_count: Some(hunks.len()),
+                        edited_ranges,
+                        missing_dirs: Vec::new(),
+                    });
+                }
+                (None, Some(content)) => {
+                    if crate::policy::is_git_internal_rel_path(&entry.path) {
+                        push_error(
+                            None,
+                            format!(
+                                "blocked by repository protection: `{}` is inside `.git/` and cannot be modified by agent tools",
+                                entry.path
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Err(e) = self.policy.check_control_plane_write(&entry.path) {
+                        push_error(None, e);
+                        continue;
+                    }
+                    let path = match self.policy.resolve_batch_target(&entry.path, false) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            push_error(None, e);
+                            continue;
+                        }
+                    };
+                    let rel = path
+                        .strip_prefix(&self.policy.root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !seen_paths.insert(path.clone()) {
+                        push_error(
+                            None,
+                            format!(
+                                "duplicate target path `{rel}` in batch; declare each file once"
+                            ),
+                        );
+                        continue;
+                    }
+                    let original_bytes = if path.is_file() {
+                        match fs::read(&path) {
+                            Ok(bytes) => Some(bytes),
+                            Err(e) => {
+                                push_error(None, format!("failed to read: {e}"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    // Directorios padre del destino que aún no existen (raíz→hoja).
+                    let mut missing_dirs: Vec<PathBuf> = Vec::new();
+                    let mut cursor = path.parent();
+                    while let Some(dir) = cursor {
+                        if dir == self.policy.root || fs::symlink_metadata(dir).is_ok() {
+                            break;
+                        }
+                        missing_dirs.push(dir.to_path_buf());
+                        cursor = dir.parent();
+                    }
+                    missing_dirs.reverse();
+                    prepared.push(Prepared {
+                        rel,
+                        path,
+                        final_bytes: content.as_bytes().to_vec(),
+                        original_bytes,
+                        hunk_count: None,
+                        edited_ranges: Vec::new(),
+                        missing_dirs,
+                    });
+                }
+            }
+        }
+
+        if !errors.is_empty() {
+            let report = serde_json::to_string(&errors).unwrap_or_else(|_| "[]".to_string());
+            return Err(format!(
+                "fs_batch_edit: batch aborted (0 files modified): {report}"
+            ));
+        }
+
+        // ---------------- Fase 2: commit atómico (con rollback) ----------------
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        for (i, p) in prepared.iter().enumerate() {
+            let mut dir_error: Option<String> = None;
+            for dir in &p.missing_dirs {
+                if fs::symlink_metadata(dir).is_err() {
+                    if let Err(e) = fs::create_dir(dir) {
+                        dir_error = Some(format!(
+                            "failed to create parent dir `{}`: {e}",
+                            dir.display()
+                        ));
+                        break;
+                    }
+                    created_dirs.push(dir.clone());
+                }
+            }
+            let write_result = match dir_error {
+                Some(e) => Err(e),
+                None => atomic_write(&p.path, &p.final_bytes).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = write_result {
+                // Rollback inverso de lo ya comprometido (`0..i`; el fallido no llegó a
+                // reemplazar el destino). Los errores de rollback se reportan, nunca se
+                // silencian ni se declara "0 files left modified".
+                let mut rollback_errors: Vec<String> = Vec::new();
+                for entry in prepared.iter().take(i).rev() {
+                    let res = match &entry.original_bytes {
+                        Some(original) => atomic_write(&entry.path, original),
+                        None => match fs::remove_file(&entry.path) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(err) => Err(err),
+                        },
+                    };
+                    if let Err(err) = res {
+                        rollback_errors.push(format!("{}: {err}", entry.rel));
+                    }
+                }
+                for dir in created_dirs.iter().rev() {
+                    if let Err(err) = fs::remove_dir(dir) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            rollback_errors.push(format!("{}: {err}", dir.display()));
+                        }
+                    }
+                }
+                return if rollback_errors.is_empty() {
+                    Err(format!(
+                        "fs_batch_edit: batch rolled back (0 files left modified); [{i}] {}: {e}",
+                        args.files[i].path
+                    ))
+                } else {
+                    Err(format!(
+                        "fs_batch_edit: partial rollback — failed to restore [{}]; [{i}] {}: {e}",
+                        rollback_errors.join("; "),
+                        args.files[i].path
+                    ))
+                };
+            }
+        }
+
+        // Comprometido: mantener coherente el estado post-escritura (como `fs_edit`/`fs_write`).
+        let mut lines: Vec<String> = Vec::new();
+        for p in &prepared {
+            self.invalidate_seen_file(&p.path);
+            let bytes = p.final_bytes.len();
+            match p.hunk_count {
+                Some(n) => {
+                    lines.push(format!("edited {} ({} hunks applied)", p.rel, n));
+                }
+                None => {
+                    lines.push(format!("wrote {} ({} bytes)", p.rel, bytes));
+                }
+            }
+        }
+        let mut obs = lines.join("\n");
+        // `SDD-05` REQ-05.4: Verify-on-Edit una sola vez para todo el batch (entries con
+        // `edits` llevan sus rangos; los `content` usan la ruta sin rangos, como `fs_write`).
+        let verify_inputs: Vec<BatchVerifyFile> = prepared
+            .iter()
+            .map(|p| {
+                (
+                    p.path.clone(),
+                    p.hunk_count.map(|_| p.edited_ranges.clone()),
+                )
+            })
+            .collect();
+        if let Some(block) = self.verify_after_batch(&verify_inputs) {
+            obs.push_str(&block);
+        }
+        Ok(obs)
+    }
+
     /// Bucle Verify-on-Edit tras una mutación exitosa (`SDD-05` REQ-05.4). Devuelve el
     /// bloque `[verify: ...]` a adjuntar a la observación, o `None` si `[verify]` está
     /// apagado, no hay reglas o ninguna empareja (la salida del tool queda intacta).
@@ -1382,6 +1731,57 @@ impl WorkspaceTools {
         };
 
         crate::verify::run_verify_on_edit(&self.policy, &rel_path, &impacted_tests, || {
+            self.is_cancelled()
+        })
+    }
+
+    /// Variante de [`Self::verify_after_edit`] para el lote de `fs_batch_edit`: une los
+    /// tests impactados (scent) de todas las entradas y ejecuta cada comando de `[verify]`
+    /// una sola vez para el conjunto (no una vez por archivo).
+    fn verify_after_batch(&self, files: &[BatchVerifyFile]) -> Option<String> {
+        if !self.policy.verify.on_edit || self.policy.verify.rules.is_empty() {
+            return None;
+        }
+        let mut rel_paths: Vec<String> = Vec::new();
+        #[cfg_attr(not(feature = "scent"), allow(unused_mut))]
+        let mut impacted_tests: Vec<String> = Vec::new();
+        for (abs_path, line_ranges) in files {
+            let rel_path = abs_path
+                .strip_prefix(&self.policy.root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel_path.is_empty() {
+                continue;
+            }
+            #[cfg(feature = "scent")]
+            {
+                if let Ok(mut guard) = self.scent_index.lock() {
+                    let _ = guard.index_workspace_with_cache(&self.policy.root);
+                    let tests = guard.impacted_tests_for_path(
+                        &rel_path,
+                        line_ranges.as_deref(),
+                        crate::verify::IMPACTED_TEST_MAX_HOPS,
+                    );
+                    for t in tests {
+                        if !impacted_tests.contains(&t) {
+                            impacted_tests.push(t);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "scent"))]
+            {
+                let _ = line_ranges;
+            }
+            if !rel_paths.contains(&rel_path) {
+                rel_paths.push(rel_path);
+            }
+        }
+        if rel_paths.is_empty() {
+            return None;
+        }
+        crate::verify::run_verify_on_edit_files(&self.policy, &rel_paths, &impacted_tests, || {
             self.is_cancelled()
         })
     }
@@ -2100,7 +2500,7 @@ struct FsDeleteArgs {
     path: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FsEditHunk {
     pub old_text: String,
     pub new_text: String,
@@ -2116,6 +2516,37 @@ struct FsEditArgs {
     #[serde(default)]
     edits: Option<Vec<FsEditHunk>>,
 }
+
+/// `atomic-batch-edit`: una entrada del batch. `edits` reutiliza la semántica de
+/// `fs_edit` (el archivo debe existir) y `content` la de `fs_write` (puede
+/// crear el archivo); se permite exactamente uno de los dos por entrada.
+#[derive(Deserialize, Serialize)]
+struct FsBatchEditEntry {
+    path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edits: Option<Vec<FsEditHunk>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+}
+
+/// Entrada del informe estructurado de fallos de Fase 1 de `fs_batch_edit`
+/// (`[{ path, hunk_index?, reason }]`, `hunk_index` 1-based como en `fs_edit`).
+#[derive(Serialize)]
+struct FsBatchEditError {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hunk_index: Option<usize>,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct FsBatchEditArgs {
+    files: Vec<FsBatchEditEntry>,
+}
+
+/// Entrada de [`WorkspaceTools::verify_after_batch`]: ruta absoluta y rangos de líneas
+/// editados (`None` para entries `content`, sin rangos como `fs_write`).
+type BatchVerifyFile = (PathBuf, Option<Vec<(usize, usize)>>);
 
 #[derive(Deserialize)]
 struct LoadSkillArgs {
@@ -2302,7 +2733,7 @@ fn snippet_line_range(content: &str, needle: &str) -> Option<(usize, usize)> {
     Some((start_line, end_line))
 }
 
-fn apply_single_edit_in_memory(
+pub(crate) fn apply_single_edit_in_memory(
     content: &str,
     old_text: &str,
     new_text: &str,
@@ -2561,6 +2992,46 @@ pub fn preview_tool_diff(
                     "--- a/{rel}\n+++ /dev/null\n(delete binary file, {size_bytes} bytes)"
                 ))
             }
+        }
+        "fs_batch_edit" => {
+            let args: FsBatchEditArgs = serde_json::from_str(args_json).ok()?;
+            if args.files.is_empty() {
+                return None;
+            }
+            // `atomic-batch-edit` REQ-03: una única aprobación cubre el batch y el
+            // resumen enumera todas las rutas afectadas (aunque el diff se recorte).
+            let paths: Vec<String> = args
+                .files
+                .iter()
+                .map(|e| e.path.trim().replace('\\', "/"))
+                .collect();
+            let mut lines = vec![format!(
+                "fs_batch_edit files ({}): {}",
+                paths.len(),
+                paths.join(", ")
+            )];
+            for entry in &args.files {
+                let Some(entry_json) = serde_json::to_string(entry).ok() else {
+                    continue;
+                };
+                let sub_tool = if entry.content.is_some() {
+                    "fs_write"
+                } else {
+                    "fs_edit"
+                };
+                if let Some(diff) = preview_tool_diff(root, sub_tool, &entry_json, cap) {
+                    lines.extend(diff.lines().map(str::to_string));
+                } else {
+                    lines.push(format!("--- a/{}", entry.path.trim().replace('\\', "/")));
+                }
+            }
+            if lines.len() > cap {
+                let keep = cap.saturating_sub(1);
+                let omitted = lines.len().saturating_sub(keep);
+                lines.truncate(keep);
+                lines.push(format!("... (+{omitted} more lines)"));
+            }
+            Some(lines.join("\n"))
         }
         _ => None,
     }

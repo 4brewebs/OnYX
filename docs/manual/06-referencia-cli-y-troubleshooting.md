@@ -28,7 +28,7 @@ openonyx [--help | -h | --version | -V]
 | Flag | Aplica a | Descripción / Default |
 | --- | --- | --- |
 | `-w, --workspace <dir>` | Todos | Directorio del proyecto objetivo (default: directorio actual). |
-| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind`, `serve` | Backend LLM (`gemini` por defecto; `openai` para OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` para la Messages API nativa). |
+| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind`, `serve` | Backend LLM (`gemini` por defecto en modo headless `run`/`bench`; `openai` para OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` para la Messages API nativa). `chat`/`serve` interactivos sin flag de proveedor, sin perfil `[[llm_profiles]]` disponible y sin credenciales arrancan `unconfigured` (0 llamadas de red) y se configuran con `/llm` o `POST /api/v1/llm/config` (capítulo 07). |
 | `--model <name>` | `chat`, `run`, `rewind`, `serve` | Nombre del modelo (defaults: `gemini-4-hydrogen` en Gemini, `gpt-4o` en OpenAI, `claude-sonnet-4-5` en Anthropic). |
 | `--effort <low\|medium\|high>` | `chat`, `run`, `rewind`, `serve` | Esfuerzo de razonamiento/pensamiento (`thinkingLevel` / `reasoning_effort`; en `anthropic` mapea al presupuesto de thinking 2048/8192/16384 salvo presupuesto explícito). |
 | `--thinking-budget <n>` | `chat`, `run`, `rewind`, `serve` | Presupuesto de *extended thinking* de Anthropic en tokens (`0` = off, o `1024..=60000`; o `ANTHROPIC_THINKING_BUDGET`). Eleva `max_tokens` por encima del presupuesto. |
@@ -142,6 +142,7 @@ El adaptador nativo `open-onyx/src/anthropic.rs` aplica la misma política de re
 ### 1. `GEMINI_API_KEY environment variable is not set`
 - Si quieres usar **Gemini**: exporta `GEMINI_API_KEY` (PowerShell: `$env:GEMINI_API_KEY="..."`; bash/zsh: `export GEMINI_API_KEY="..."`).
 - Si quieres usar **Ollama / vLLM / LM Studio**: añade `--provider openai --api-base http://localhost:11434/v1 --model <tu-modelo>` (así no se exige API key).
+- Si usas **`chat` / `serve`** interactivos sin ninguna clave: arrancan en modo `unconfigured` (0 llamadas de red) y abren el overlay `/llm` (TUI) o el modal LLM (Web) para configurar proveedor, modelo y una API key solo en RAM.
 - Si solo quieres usar `inspect`, `replay`, `rewind --dry-run` o `doctor`: ninguno de ellos requiere API key.
 
 ### 2. El agente intenta leer un `.tr`, `.onyxpack` o `tick-*.bin` con `fs_read`

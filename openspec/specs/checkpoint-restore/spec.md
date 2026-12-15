@@ -60,12 +60,18 @@ The system SHALL leave the repository's real index unchanged by a checkpoint, a 
 
 ### Requirement: Checkpoint and restore ignore repository-controlled programs
 
-The system SHALL run every git process of checkpoint and restore without executing programs configured by the repository, the user's global or the system git configuration (fsmonitor hooks, `filter.<x>.clean`/`smudge`/`process` drivers, external diff, textconv, pagers, credential prompts).
+The system SHALL run every git process of checkpoint and restore without executing programs configured by the repository, the user's global or the system git configuration (fsmonitor, repository hooks under `.git/hooks/**` or `core.hooksPath`, `filter.<x>.clean`/`smudge`/`process` drivers, external diff, textconv, pagers, credential prompts).
 
 #### Scenario: fsmonitor canary during checkpoint and restore
 
 - **GIVEN** a repository whose `.git/config` sets `core.fsmonitor` to a script that creates a canary file
 - **WHEN** the agent runs `fs_write` (checkpoint) and the user rewinds (restore)
+- **THEN** the canary file does not exist
+
+#### Scenario: repository hook canary
+
+- **GIVEN** a repository with an executable `.git/hooks/post-index-change` hook (or `core.hooksPath` pointing to a script) that creates a canary file
+- **WHEN** a checkpoint and a restore run
 - **THEN** the canary file does not exist
 
 #### Scenario: filter driver canary

@@ -54,9 +54,9 @@ When terminal width is at least **100 columns**, the center area splits `70%` (`
 - When both are active, the right pane splits vertically `50%` / `50%`.
 
 ### Approval Box with Colorized Unified Diff (`y` / `n`)
-Whenever an agent requests a mutating tool (`fs_write`, `fs_edit`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) requiring confirmation:
+Whenever an agent requests a mutating tool (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) requiring confirmation:
 - The banner identifies the requesting agent explicitly: **`[agent #id name]`**.
-- For `fs_write` and `fs_edit` (including atomic multi-hunk edits), a **colorized unified diff preview** is rendered before anything touches disk.
+- For `fs_write`, `fs_edit` (including atomic multi-hunk edits) and each entry of `fs_batch_edit` (one approval lists every path in the batch), a **colorized unified diff preview** is rendered before anything touches disk.
 - Press **`y`** to approve or **`n`** to deny.
 - **Only from `F1 Chat`**: in the ephemeral `F2..F5` views, `y`/`n` **never** approve or deny; the tab strip shows the `[F1 Chat !APPROVAL]` badge to remind you to return to `F1` and review the diff and the `# impact:` line.
 
@@ -88,9 +88,10 @@ Beyond effort, the full LLM target (provider, model, `api_base`, and effort) is 
 
 - **Profiles**: `[[llm_profiles]]` blocks in `.onyx/config.toml` (trusted workspace) with `id`, `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort`, optional `api_base`, and optional `api_key_env`. **Never** literal keys in the file (details in chapter 03).
 - **Slash commands**: `/profile [id]` lists or applies a profile, `/provider <gemini|openai|anthropic>`, `/model <name>`, and `/effort <auto|low|medium|high>`. Changes apply at the next tick boundary and are sealed in the `ONYXTR2` transcript (deterministic replay).
+- **`unconfigured` startup and `/llm`**: if there is no provider, no available profile and no credentials, `chat`/`serve` start without a target (0 network calls) and open the local `/llm` overlay (alias `/setup`, also in `Ctrl+K`) or the Web modal; configuration is applied in RAM (the API key never touches disk or ticks). In `serve` it is submitted via `POST /api/v1/llm/config` (chapter 07). An explicit CLI `--thinking-budget`/`ANTHROPIC_THINKING_BUDGET` or `--api-base` also wins when the profile is auto-detected.
 - **Live header**: the title row switches to showing `provider/model (effort:...)` of the active target instead of the startup one.
 - **`Ctrl+K` palette**: a typing-free alternative — filter profiles, providers, and efforts, then run with `Enter` (LLM actions go through the deterministic bus exactly as if typed; a profile without credentials is shown as `unavailable` with its reason and is not selectable).
-- **Web UI (`openonyx serve`)**: the *LLM target* button (brand subtitle) opens a modal dialog with profile/model/effort and Apply/Cancel buttons, without exposing credentials to the browser.
+- **Web UI (`openonyx serve`)**: the *LLM target* button (brand subtitle) opens the centralized `#llm-modal` manager (profiles, provider, model, `api_base`, effort and a RAM-only API key input), without exposing credentials to the browser (chapter 07).
 
 > Credentials **never** live in the config: each profile resolves its key via `api_key_env` (or the provider's standard variable → `ONYX_API_KEY`). A profile missing its key or with a rejected `api_base` is listed as `unavailable` with the actionable reason.
 
@@ -247,7 +248,8 @@ These primitives are **sealed into `ONYXTR2`** (`/__onyx_det_*`): offline replay
 | `/services` | Print `@TOON v1` status of services defined in `sprout.toml` |
 | `/service <start\|stop\|logs> <id\|all> [tail]` | Control Sprout services directly from the TUI |
 | `/new [goal]` | Prepare or immediately launch a fresh root agent |
-| `/profile [id]`, `/provider <gemini\|openai>`, `/model <name>`, `/effort <auto\|low\|medium\|high>` | Hot-swap the LLM target (section 2.1) |
+| `/llm` (alias `/setup`) | Open the local LLM setup overlay: provider, model, `api_base`, effort and a RAM-only API key (chapter 07) |
+| `/profile [id]`, `/provider <gemini\|openai\|anthropic>`, `/model <name>`, `/effort <auto\|low\|medium\|high>` | Hot-swap the LLM target (section 2.1) |
 | `/spawn [--driver <id>] <goal>` | Launch an async job in an isolated Git worktree (chapter 05) |
 | `/subagents` | List async `[bg]` jobs (status, branch, touched files) |
 | `/merge <job_id>` | 3-way merge the job's worktree (`Ask`/`Deny` governance, chapter 03) |

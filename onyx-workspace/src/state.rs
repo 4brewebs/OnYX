@@ -265,9 +265,13 @@ const CHECKPOINT_GIT_TIMEOUTS: CheckpointGitTimeouts = CheckpointGitTimeouts {
 ///   `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` al dispositivo nulo
 ///   (`/dev/null`, `NUL` en Windows), `GIT_PAGER=cat` y `GIT_NO_LAZY_FETCH=1`.
 /// - Sobrescribe por línea de comandos (máxima precedencia)
-///   `-c core.fsmonitor=false -c core.untrackedCache=false -c diff.external=
-///   -c color.ui=false`. `diff.external=` es defensa en profundidad: ningún
-///   comando de checkpoint/restore produce hoy un diff.
+///   `-c core.fsmonitor=false -c core.untrackedCache=false
+///   -c core.hooksPath=<dispositivo nulo> -c diff.external= -c color.ui=false`.
+///   `core.hooksPath` apunta al dispositivo nulo (`/dev/null`, `NUL` en Windows)
+///   para que los hooks del repositorio (`.git/hooks/post-index-change`, etc.)
+///   no se ejecuten en las escrituras de índice del checkpoint (`git add -A`) ni
+///   del restore. `diff.external=` es defensa en profundidad: ningún comando de
+///   checkpoint/restore produce hoy un diff.
 /// - Entrada estándar nula y directorio de trabajo `root`.
 ///
 /// Los drivers `filter.<x>` del repositorio se neutralizan aparte, en
@@ -322,11 +326,18 @@ pub(crate) fn git_cmd(root: &Path) -> Command {
         )
         .env("GIT_PAGER", "cat")
         .env("GIT_NO_LAZY_FETCH", "1");
+    let hooks_path = if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
     cmd.args([
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.untrackedCache=false",
+        "-c",
+        hooks_path,
         "-c",
         "diff.external=",
         "-c",
@@ -1187,8 +1198,15 @@ pub fn mark_latest_effect_undone<G: Graph + ?Sized>(
 ) -> Option<RecordedEffect> {
     let eff = latest_undoable_effect(graph, ws)?;
     graph.set(eff.id, ws.effect_undone, Value::Bool(true));
-    let file_id = ensure_file_node(graph, ws, &eff.target);
-    graph.set(file_id, ws.file_dirty, Value::Bool(true));
+    if eff.tool == "fs_batch_edit" {
+        for path in parse_batch_effect_target(&eff.target) {
+            let file_id = ensure_file_node(graph, ws, &path);
+            graph.set(file_id, ws.file_dirty, Value::Bool(true));
+        }
+    } else {
+        let file_id = ensure_file_node(graph, ws, &eff.target);
+        graph.set(file_id, ws.file_dirty, Value::Bool(true));
+    }
     Some(eff)
 }
 
@@ -1363,14 +1381,22 @@ fn record_tool_observation(
                 graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
             }
         }
-        "fs_write" | "fs_edit" | "fs_delete" => {
-            let raw_path = parsed
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let file_id = ensure_file_node(graph, wv, raw_path);
-            graph.set(file_id, wv.file_dirty, Value::Bool(true));
-            graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
+        "fs_write" | "fs_edit" | "fs_delete" | "fs_batch_edit" => {
+            let is_batch = obs.tool == "fs_batch_edit";
+            let batch_paths = if is_batch {
+                batch_edit_paths_from_parsed(&parsed)
+            } else {
+                let raw_path = parsed
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                vec![normalize_rel_path(raw_path)]
+            };
+            for path in &batch_paths {
+                let file_id = ensure_file_node(graph, wv, path);
+                graph.set(file_id, wv.file_dirty, Value::Bool(true));
+                graph.set(file_id, wv.file_read_tick, Value::Int(obs.tick));
+            }
 
             let eff = graph.create();
             graph.set(eff, wv.effect_tick, Value::Int(obs.tick));
@@ -1380,18 +1406,23 @@ fn record_tool_observation(
                 Value::Int(i64::try_from(obs.agent_id).unwrap_or(0)),
             );
             graph.set(eff, wv.effect_tool, Value::Text(obs.tool.to_string()));
-            let target = normalize_rel_path(raw_path);
+            let target = if is_batch {
+                batch_edit_target_from_paths(&batch_paths)
+            } else {
+                batch_paths.first().cloned().unwrap_or_default()
+            };
             graph.set(eff, wv.effect_target, Value::Text(target.clone()));
             graph.set(
                 eff,
                 wv.effect_reversibility,
                 Value::Text(EffectReversibility::AutoReversible.as_str().to_string()),
             );
-            graph.set(
-                eff,
-                wv.effect_summary,
-                Value::Text(format!("{} on {target}", obs.tool)),
-            );
+            let summary = if is_batch {
+                format!("fs_batch_edit on {}", batch_paths.join(", "))
+            } else {
+                format!("{} on {target}", obs.tool)
+            };
+            graph.set(eff, wv.effect_summary, Value::Text(summary));
             let cp_from_map = checkpoints.and_then(|cp_map| {
                 cp_map.lock().ok().and_then(|mut guard| {
                     guard.remove(&(obs.agent_id, obs.tool.to_string(), target))
@@ -1707,6 +1738,52 @@ pub(crate) fn normalize_rel_path(raw: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches(".\\")
         .replace('\\', "/")
+}
+
+fn batch_edit_paths_from_parsed(parsed: &JsonValue) -> Vec<String> {
+    parsed
+        .get("files")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("path").and_then(|v| v.as_str()))
+        .map(normalize_rel_path)
+        .collect()
+}
+
+/// Clave canónica de batch usada tanto en `PendingCheckpoints` como en
+/// `RecordedEffect.target`: array JSON de rutas normalizadas, determinista y
+/// sin ambigüedad para rutas con comas.
+pub(crate) fn batch_edit_target_from_paths(paths: &[String]) -> String {
+    serde_json::to_string(paths).unwrap_or_else(|_| paths.join(","))
+}
+
+/// Deriva la clave/objetivo canónico de un `fs_batch_edit` desde sus args JSON.
+pub(crate) fn batch_edit_target_from_args(args_json: &str) -> String {
+    let parsed: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
+    batch_edit_target_from_paths(&batch_edit_paths_from_parsed(&parsed))
+}
+
+/// Rutas objetivo de un efecto mutante para `restore_git_tree_checkpoint_for_targets`:
+/// un `fs_write` tiene una única ruta; un `fs_batch_edit` contiene todas las del lote.
+pub fn effect_created_targets(eff: &RecordedEffect) -> Vec<String> {
+    match eff.tool.as_str() {
+        "fs_write" => vec![eff.target.clone()],
+        "fs_batch_edit" => parse_batch_effect_target(&eff.target),
+        _ => Vec::new(),
+    }
+}
+
+/// Decodifica las rutas de un objetivo de batch (`fs_batch_edit`); degrada a
+/// un único objetivo literal si el valor no es un array JSON.
+pub fn parse_batch_effect_target(target: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(target).unwrap_or_else(|_| {
+        if target.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![target.to_string()]
+        }
+    })
 }
 
 fn prop_text<G: GraphView + ?Sized>(g: &G, id: ConceptId, attr: Attr) -> Option<String> {
@@ -2123,6 +2200,41 @@ mod tests {
         );
     }
 
+    /// FIX-102: un repositorio hostil no puede ejecutar sus hooks Git durante el
+    /// checkpoint (`git add -A` escribe el índice y dispara `post-index-change`) ni
+    /// durante el restore (`read-tree`/`checkout-index`). El hook y `core.hooksPath`
+    /// quedan neutralizados por `-c core.hooksPath=/dev/null` en [`git_cmd`].
+    #[test]
+    fn checkpoint_and_restore_ignore_repo_hooks() {
+        let repo = TestGitDir::new("fix102_hooks");
+        std::fs::write(repo.0.join("a.txt"), "a-orig\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+
+        let canary = repo.0.join(".git/canary_hook");
+        let hook = repo.0.join(".git/hooks/post-index-change");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", canary.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        std::fs::write(repo.0.join("a.txt"), "a-before-checkpoint\n").unwrap();
+        let (_head, tree_sha) =
+            capture_git_tree_checkpoint(&repo.0).expect("checkpoint must succeed");
+        std::fs::write(repo.0.join("a.txt"), "a-after-checkpoint\n").unwrap();
+        restore_git_tree_checkpoint(&repo.0, &tree_sha).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.0.join("a.txt")).unwrap(),
+            "a-before-checkpoint\n"
+        );
+        assert!(
+            !canary.exists(),
+            "repository git hooks must not run during checkpoint/restore"
+        );
+    }
+
     /// FIX-102: los drivers `filter.<x>.*` del propio repositorio (en `.git/config`,
     /// en un fichero incluido con `include.path`, y referenciados desde
     /// `.gitattributes` o `$GIT_DIR/info/attributes`) no deben ejecutarse durante el
@@ -2287,6 +2399,7 @@ mod tests {
             "-c",
             "core.fsmonitor=false",
             "core.untrackedCache=false",
+            "core.hooksPath=/dev/null",
             "diff.external=",
             "color.ui=false",
             "status",

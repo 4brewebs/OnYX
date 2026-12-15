@@ -677,7 +677,7 @@ fn help_text() -> String {
 
 OPTIONS:
   -w, --workspace <dir>    Target workspace directory (default: current working directory)
-      --provider <name>    LLM backend: `gemini` (default), `openai` (OpenAI-compatible / Ollama / vLLM / LM Studio) or `anthropic` (native Messages API)
+      --provider <name>    LLM backend: `gemini` (headless default), `openai` (OpenAI-compatible / Ollama / vLLM / LM Studio) or `anthropic` (native Messages API). Interactive `chat`/`serve` with no provider flag, no available `[[llm_profiles]]` profile and no credentials start `unconfigured` (0 network calls) and configure via `/llm` or `POST /api/v1/llm/config`
       --model <name>       Model name (defaults: Gemini `__GEMINI_MODEL__`, OpenAI `__OPENAI_MODEL__`, Anthropic `__ANTHROPIC_MODEL__`)
       --effort <level>     Reasoning/thinking effort: `low`, `medium`, or `high` (or `ONYX_EFFORT`); for `anthropic` it maps to a thinking budget (low 2048 / medium 8192 / high 16384) when no explicit budget is set
       --thinking-budget <n>
@@ -692,7 +692,7 @@ OPTIONS:
       --behind-tls         A TLS-terminating reverse proxy sits in front: enables exposed/secure mode (HSTS, `__Host-`/`Secure` cookies, `https` links) without trusting `X-Forwarded-Proto`
       --allowed-hosts <a,b>
                            Strict allowlist (opt-in) of accepted `Host` header values; a missing or foreign `Host` is rejected with `421 Misdirected Request`
-      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `shell_exec`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
+      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_*`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
       --allow-unconfined-auto-approve
                            Explicit opt-out (issue-43): allow `--auto-approve` even when the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write` with `win32-job`, badge `env+job (no-FS)`). Without it, startup is refused on that combination
       --ignore-deny        Explicitly bypass `[permissions].deny` rules loaded from `.onyx/config.toml`
@@ -770,6 +770,7 @@ TUI CONTROLS & SLASH COMMANDS (chat):
   /trust [status|revoke]   Approve, inspect, or revoke Workspace Trust for the current workspace
   /mode [plan|build|explore]
                            Switch or toggle workspace mode
+  /llm (alias /setup)      Open the local LLM setup overlay (provider, model, api_base, effort, RAM-only API key); opens automatically while `unconfigured`
   /profile [id]             List LLM profiles or switch to a registered one (`[[llm_profiles]]`)
   /provider <gemini|openai|anthropic>
                           Hot-swap the LLM provider without restarting the session
@@ -904,18 +905,8 @@ fn resolve_llm_config(
     let allow_custom_auth_host = cli.allow_custom_auth_host || allow_custom_auth_host_from_env();
 
     // `REQ-04.2`: presupuesto explícito de extended thinking, resuelto una vez
-    // antes del match: la CLI manda; el env se valida con el mismo contrato
-    // (`0` = off, >= 1024, <= 60000) y un valor inválido es **error duro**
-    // (mismo trato que el flag CLI). Se puebla en los tres proveedores para
-    // conservarlo en caliente (`/provider anthropic`).
-    let thinking_budget = match cli.thinking_budget {
-        Some(value) => Some(value),
-        None => env::var("ANTHROPIC_THINKING_BUDGET")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|raw| parse_thinking_budget(&raw))
-            .transpose()?,
-    };
+    // antes del match (ver [`resolve_thinking_budget`]).
+    let thinking_budget = resolve_thinking_budget(cli)?;
 
     match provider {
         LlmProvider::Gemini => {
@@ -1041,6 +1032,23 @@ fn resolve_llm_config(
     }
 }
 
+/// `REQ-04.2`: presupuesto explícito de extended thinking, resuelto una vez antes
+/// de construir el `LlmConfig`: la CLI manda; el env (`ANTHROPIC_THINKING_BUDGET`)
+/// se valida con el mismo contrato (`0` = off, >= 1024, <= 60000) y un valor
+/// inválido es **error duro** (mismo trato que el flag CLI). Se puebla en los tres
+/// proveedores para conservarlo en caliente (`/provider anthropic`).
+fn resolve_thinking_budget(cli: &CliArgs) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    match cli.thinking_budget {
+        Some(value) => Ok(Some(value)),
+        None => env::var("ANTHROPIC_THINKING_BUDGET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| parse_thinking_budget(&raw))
+            .transpose()
+            .map_err(Into::into),
+    }
+}
+
 /// Resolución interactiva para `openonyx chat` y `openonyx serve`
 /// (`add-llm-setup-manager`):
 /// - Si el usuario especificó `--provider` o `ONYX_PROVIDER`, aplica la misma
@@ -1094,6 +1102,27 @@ fn resolve_llm_config_interactive(
             }
             if let Some(e) = cli.effort {
                 cfg.effort = Some(e);
+            }
+            // Los flags de CLI que afectan al transporte/thinking no se pierden
+            // cuando el perfil se autodetecta (antes solo aplicaban con
+            // `--provider` explícito): `--thinking-budget` / env Anthropic y
+            // `--api-base` explícito prevalecen sobre el perfil.
+            if let Some(budget) = resolve_thinking_budget(cli)? {
+                cfg.thinking_budget = Some(budget);
+            }
+            if let Some(raw) = cli
+                .api_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let has_key = !cfg.api_key.trim().is_empty();
+                cfg.api_base = Some(validate_api_base(
+                    cfg.provider,
+                    raw,
+                    has_key,
+                    allow_custom_auth_host,
+                )?);
             }
             return Ok((Some(cfg), timeouts, project_instructions));
         }
@@ -1303,6 +1332,23 @@ fn pin_subagent_responder_factory(
     timeouts: LlmTimeouts,
 ) -> PinnedResponderFactory {
     Arc::new(move || {
+        // En arranque interactivo `unconfigured` (`chat`/`serve`) el objetivo
+        // activo es un marcador OpenAI con modelo y clave vacíos: sin este
+        // guard, un `/spawn` construiría un `OpenAiResponder` contra
+        // `api.openai.com` y rompería la promesa de 0 sockets mientras no hay
+        // proveedor configurado. Igual que el driver principal, respondemos
+        // con un mensaje accionable y sin red.
+        if !handle.is_configured() {
+            return Box::new(|| -> Box<dyn Responder> {
+                Box::new(|req: &AgentView| {
+                    Some(Reply::done(
+                        req.agent,
+                        req.request,
+                        "No LLM provider is configured yet. Open Session -> LLM (Web UI) or `/llm` (TUI) to select a profile or enter a provider, model, and session API key.",
+                    ))
+                })
+            });
+        }
         let target = handle.active_target();
         // El objetivo congelado no lleva timeouts (son de sesión): se aplican
         // los de la sesión de arranque (`FIX-02`).
@@ -2845,6 +2891,66 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn pinned_subagent_factory_answers_unconfigured_without_network() {
+        use onyx_soul_agents::ConceptId;
+
+        let handle = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        let pinned = pin_subagent_responder_factory(handle, LlmTimeouts::default());
+        let build_responder = pinned();
+        let mut responder = build_responder();
+        let req = AgentView {
+            agent: ConceptId(1),
+            request: 7,
+            name: "sub".to_string(),
+            goal: "do something".to_string(),
+            tools: Vec::new(),
+            memory: Vec::new(),
+            pending_approval: None,
+            props: Vec::new(),
+        };
+        let reply = responder.respond(&req).expect("unconfigured reply");
+        assert_eq!(reply.agent, ConceptId(1));
+        assert_eq!(reply.request, 7);
+        assert_eq!(reply.verb, Verb::Done);
+        assert!(
+            reply.payload.contains("No LLM provider is configured yet"),
+            "unexpected unconfigured payload: {}",
+            reply.payload
+        );
+    }
+
+    #[test]
+    fn interactive_auto_profile_honors_cli_thinking_budget_and_api_base() {
+        let cli = parse_args_from(
+            [
+                "chat",
+                "--thinking-budget",
+                "4096",
+                "--api-base",
+                "http://127.0.0.1:12345/v1",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .unwrap();
+        let profiles = vec![onyx_workspace::LlmProfileConfig {
+            id: "local-qwen".to_string(),
+            provider: "openai".to_string(),
+            model: "qwen2.5-coder:14b".to_string(),
+            effort: Some("low".to_string()),
+            api_base: Some("http://localhost:11434/v1".to_string()),
+            api_key_env: None,
+        }];
+        let (cfg, _timeouts, _instr) =
+            resolve_llm_config_interactive(&cli, &cli.workspace, &profiles).unwrap();
+        let cfg = cfg.expect("an available profile must configure the session");
+        assert_eq!(cfg.provider, LlmProvider::OpenAi);
+        assert_eq!(cfg.model, "qwen2.5-coder:14b");
+        assert_eq!(cfg.thinking_budget, Some(4096));
+        assert_eq!(cfg.api_base.as_deref(), Some("http://127.0.0.1:12345/v1"));
+    }
+
     /// `FIX-02` (cierre de auditoría): precedencia CLI > env > default y el
     /// contrato `> 0`: `0` o no numérico en env cuentan como no fijado (nunca
     /// `Duration::ZERO` para ureq). El `0` en la CLI se rechaza con error
@@ -4097,6 +4203,8 @@ mod tests {
             "/compact",
             "/mode",
             "/new",
+            "/llm",
+            "/setup",
             "Tab",
             "PgUp",
             "PROJECT INSTRUCTIONS, SKILLS & SIDE PANELS:",
