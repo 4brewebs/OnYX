@@ -2568,6 +2568,7 @@ impl TuiInner {
                 effort: effort.map(|e| e.as_str().to_string()),
                 api_base: validated_base,
                 api_key_env: api_key_env.clone(),
+                harness: "classic".to_string(),
             };
             let Some(path) = user_global_config_path() else {
                 self.llm_setup.error =
@@ -3408,6 +3409,7 @@ mod tests {
 
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: crate::llm_profile::LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,

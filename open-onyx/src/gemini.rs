@@ -22,8 +22,9 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::context::{
-    ContextBudget, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle, TieredContextConfig,
-    extract_gemini_usage, project_memory,
+    ContextBudget, MeterSink, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle,
+    TieredContextConfig, append_meter_line, build_meter_report, extract_gemini_usage,
+    meter_line_for, project_memory,
 };
 use crate::llm_profile::{LlmTimeouts, api_base_host, is_loopback_host};
 use crate::openai::{
@@ -140,9 +141,25 @@ pub(crate) struct GeminiSharedState {
     pub(crate) mcp_schemas: Arc<Vec<ToolSchema>>,
     /// `FIX-02`: timeouts HTTP de las llamadas al proveedor (connect/read).
     pub(crate) timeouts: LlmTimeouts,
+    /// proposal1 D-4: deterministic per-turn meter sink (dynamic driver channel
+    /// or sync responder outbox).
+    pub(crate) meter_sink: Option<MeterSink>,
+    /// proposal1 D-4: sync responder meter outbox (drained by RecordingBridge).
+    pub(crate) meter_outbox: Arc<Mutex<Vec<onyx_soul_agents::MeterReport>>>,
+    /// proposal1 D-6: selected harness variant (`classic` default).
+    pub(crate) harness: crate::llm_profile::LlmHarness,
 }
 
 impl GeminiSharedState {
+    pub(crate) fn enable_meter_outbox(&mut self) {
+        let outbox = Arc::clone(&self.meter_outbox);
+        self.meter_sink = Some(Arc::new(move |report| {
+            if let Ok(mut guard) = outbox.lock() {
+                guard.push(report);
+            }
+        }));
+    }
+
     pub(crate) fn clear_thought_signatures(&self) {
         if let Ok(mut guard) = self.thought_signatures.lock() {
             guard.clear();
@@ -306,7 +323,28 @@ pub(crate) fn host_os_instruction_hint() -> &'static str {
     }
 }
 
+pub(crate) const FREE_HARNESS_INSTRUCTION: &str = "\
+You are an agent working in a workspace with one tool: `shell_exec`.
+
+Each turn, the loop sends `shell_exec` a command and an optional `timeout_s` (seconds). The result comes back in the next request. When the task is finished, the agent replies with the final answer and no tool call.
+
+A `[meter]` line at the end of the last message reports the turn number, context size, cumulative tokens (with cached share), cost estimate, and elapsed time.";
+
+#[cfg(test)]
 pub(crate) fn system_instruction_text(project_instructions: &str) -> String {
+    system_instruction_text_for(
+        crate::llm_profile::LlmHarness::Classic,
+        project_instructions,
+    )
+}
+
+pub(crate) fn system_instruction_text_for(
+    harness: crate::llm_profile::LlmHarness,
+    project_instructions: &str,
+) -> String {
+    if harness == crate::llm_profile::LlmHarness::Free {
+        return FREE_HARNESS_INSTRUCTION.to_string();
+    }
     let os_hint = host_os_instruction_hint();
     if project_instructions.trim().is_empty() {
         format!("{BASE_INSTRUCTION}\n\n{os_hint}")
@@ -383,7 +421,34 @@ pub(crate) fn build_request_body_with_context(
     mcp_schemas: &[ToolSchema],
     model: &str,
 ) -> JsonValue {
-    let projected = project_memory(&req.goal, &req.memory, &budget);
+    build_request_body_with_harness(
+        req,
+        thought_signatures,
+        budget,
+        project_instructions,
+        effort,
+        driver_ids,
+        mcp_schemas,
+        model,
+        crate::llm_profile::LlmHarness::Classic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_request_body_with_harness(
+    req: &AgentView,
+    thought_signatures: &HashMap<(u64, usize), JsonValue>,
+    budget: TieredContextConfig,
+    project_instructions: &str,
+    effort: Option<ReasoningEffort>,
+    driver_ids: &[String],
+    mcp_schemas: &[ToolSchema],
+    model: &str,
+    harness: crate::llm_profile::LlmHarness,
+) -> JsonValue {
+    let mut projected = project_memory(&req.goal, &req.memory, &budget);
+    let meter = meter_line_for(req, &projected, model);
+    append_meter_line(&mut projected.turns, &meter);
     let mut contents: Vec<JsonValue> = Vec::with_capacity(projected.turns.len());
     for turn in projected.turns {
         match turn {
@@ -437,7 +502,7 @@ pub(crate) fn build_request_body_with_context(
                 );
             }
             ProjectedTurn::ToolDenied { name, reason, .. } => {
-                let msg_text = format!("Tool call denied: {reason}. Adjust your plan.");
+                let msg_text = crate::context::format_tool_denied(&reason);
                 push_turn_parts(
                     &mut contents,
                     "user",
@@ -452,35 +517,42 @@ pub(crate) fn build_request_body_with_context(
         }
     }
 
-    let mut declarations: Vec<JsonValue> =
+    let free = harness == crate::llm_profile::LlmHarness::Free;
+    let schemas = if free {
+        vec![WorkspaceTools::shell_exec_free_schema()]
+    } else {
         WorkspaceTools::schemas_with_subagents_and_drivers(true, driver_ids)
-            .into_iter()
-            .filter(|s| req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
-            .map(|s| {
-                json!({
-                    "name": s.name,
-                    "description": s.description,
-                    "parameters": s.parameters
-                })
+    };
+    let mut declarations: Vec<JsonValue> = schemas
+        .into_iter()
+        .filter(|s| free || req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "parameters": s.parameters
             })
-            .collect();
+        })
+        .collect();
     // `SDD-04 REQ-04.3`: declaraciones MCP `mcp__*` (schemas del registro,
     // filtradas por los tools del spec y normalizados al formato
     // `functionDeclarations` de Gemini: ver `sanitize_gemini_mcp_schema`).
-    for s in mcp_schemas
-        .iter()
-        .filter(|s| req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
-    {
-        let mut params = s.parameters.clone();
-        sanitize_gemini_mcp_schema(&mut params);
-        declarations.push(json!({
-            "name": s.name,
-            "description": s.description,
-            "parameters": params
-        }));
+    if !free {
+        for s in mcp_schemas
+            .iter()
+            .filter(|s| req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
+        {
+            let mut params = s.parameters.clone();
+            sanitize_gemini_mcp_schema(&mut params);
+            declarations.push(json!({
+                "name": s.name,
+                "description": s.description,
+                "parameters": params
+            }));
+        }
     }
 
-    let system_text = system_instruction_text(project_instructions);
+    let system_text = system_instruction_text_for(harness, project_instructions);
 
     let mut body = json!({
         "systemInstruction": {
@@ -639,6 +711,7 @@ fn sanitize_gemini_mcp_schema(val: &mut JsonValue) {
 /// telemetría por la **llamada real** (`SDD-03` Fase 2: `record_turn_for` con el
 /// modelo/endpoint despachados, no los del handle, que pueden haber cambiado
 /// en caliente entre el despacho y la respuesta).
+#[cfg(test)]
 pub(crate) fn parse_gemini_response(
     json: &JsonValue,
     agent: ConceptId,
@@ -648,9 +721,42 @@ pub(crate) fn parse_gemini_response(
     model: &str,
     is_local_endpoint: bool,
 ) -> Reply {
+    parse_gemini_response_with_meter(
+        json,
+        agent,
+        request,
+        call_index,
+        shared,
+        model,
+        is_local_endpoint,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_gemini_response_with_meter(
+    json: &JsonValue,
+    agent: ConceptId,
+    request: u64,
+    call_index: usize,
+    shared: &GeminiSharedState,
+    model: &str,
+    is_local_endpoint: bool,
+    meter_elapsed_ms: Option<u64>,
+) -> Reply {
     if let Some(usage) = extract_gemini_usage(json) {
         if let Some(telemetry) = &shared.telemetry {
             telemetry.record_turn_for(model, is_local_endpoint, usage);
+        }
+        if let (Some(sink), Some(elapsed_ms)) = (&shared.meter_sink, meter_elapsed_ms) {
+            sink(build_meter_report(
+                agent,
+                request,
+                model,
+                is_local_endpoint,
+                usage,
+                elapsed_ms,
+            ));
         }
     }
     if let Some(err) = json.get("error") {
@@ -1026,6 +1132,7 @@ pub(crate) fn execute_gemini_http(
     model: &str,
     is_local_endpoint: bool,
 ) -> Reply {
+    let started = std::time::Instant::now();
     for attempt in 0..=MAX_TRANSIENT_RETRIES {
         let resp = match post_gemini_json(url, api_key, &body, agent, request, shared.timeouts) {
             Ok(r) => r,
@@ -1053,7 +1160,7 @@ pub(crate) fn execute_gemini_http(
             }
         };
 
-        return parse_gemini_response(
+        return parse_gemini_response_with_meter(
             &json,
             agent,
             request,
@@ -1061,6 +1168,7 @@ pub(crate) fn execute_gemini_http(
             shared,
             model,
             is_local_endpoint,
+            Some(started.elapsed().as_millis() as u64),
         );
     }
     unreachable!("retry loop always returns on final attempt")
@@ -1082,6 +1190,7 @@ pub(crate) struct GeminiStreamTarget<'a> {
 }
 
 pub(crate) fn execute_gemini_stream_http(target: GeminiStreamTarget<'_>, body: JsonValue) -> Reply {
+    let started = std::time::Instant::now();
     for attempt in 0..=MAX_TRANSIENT_RETRIES {
         let resp = match post_gemini_json(
             target.url,
@@ -1111,7 +1220,7 @@ pub(crate) fn execute_gemini_stream_http(target: GeminiStreamTarget<'_>, body: J
                 if let Some(prev) = target.preview {
                     prev.clear_for(target.agent.0, target.request);
                 }
-                return parse_gemini_response(
+                return parse_gemini_response_with_meter(
                     &json,
                     target.agent,
                     target.request,
@@ -1119,6 +1228,7 @@ pub(crate) fn execute_gemini_stream_http(target: GeminiStreamTarget<'_>, body: J
                     target.shared,
                     target.model,
                     target.is_local_endpoint,
+                    Some(started.elapsed().as_millis() as u64),
                 );
             }
             Err(e) => {
@@ -1152,11 +1262,13 @@ pub struct GeminiResponder {
 
 impl GeminiResponder {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        let mut shared = GeminiSharedState::default();
+        shared.enable_meter_outbox();
         Self {
             api_key: api_key.into(),
             model: model.into(),
             api_base: DEFAULT_GEMINI_API_BASE.to_string(),
-            shared: GeminiSharedState::default(),
+            shared,
         }
     }
 
@@ -1190,6 +1302,11 @@ impl GeminiResponder {
         self
     }
 
+    pub fn with_harness(mut self, harness: crate::llm_profile::LlmHarness) -> Self {
+        self.shared.harness = harness;
+        self
+    }
+
     pub fn with_external_driver_ids(mut self, driver_ids: Vec<String>) -> Self {
         self.shared.driver_ids = driver_ids;
         self
@@ -1209,6 +1326,19 @@ impl GeminiResponder {
 }
 
 impl Responder for GeminiResponder {
+    fn take_ingress_events(&mut self) -> Vec<(String, Vec<u8>)> {
+        let reports = self
+            .shared
+            .meter_outbox
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        reports
+            .into_iter()
+            .map(|r| (onyx_soul_agents::METER_SOURCE.to_string(), r.encode()))
+            .collect()
+    }
+
     fn respond(&mut self, req: &AgentView) -> Option<Reply> {
         if let Some(queued_reply) = next_queued_call(&self.shared.pending_calls, req) {
             return Some(queued_reply);
@@ -1225,7 +1355,7 @@ impl Responder for GeminiResponder {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            build_request_body_with_context(
+            build_request_body_with_harness(
                 req,
                 &sigs,
                 self.shared.context_config,
@@ -1234,6 +1364,7 @@ impl Responder for GeminiResponder {
                 &self.shared.driver_ids,
                 &self.shared.mcp_schemas,
                 &self.model,
+                self.shared.harness,
             )
         };
         Some(execute_gemini_http(
