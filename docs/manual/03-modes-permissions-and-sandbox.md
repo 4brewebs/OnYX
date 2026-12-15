@@ -10,7 +10,7 @@
 
 The active mode (`ws.mode`) lives inside the EAV graph and is recorded in `ONYXTR2` transcripts so `rewind` and `replay` reproduce it faithfully.
 
-| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `shell_exec`, `service_start/stop/exec`) | Best For |
+| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Best For |
 | --- | --- | --- | --- |
 | **`BUILD`** *(default)* | Allowed | Allowed with approval (or per `.onyx/config.toml` rules). `fs_edit` requires prior `fs_read`. | Implementation, refactoring, running tests. |
 | **`PLAN`** | Allowed | **Unconditionally blocked** (even with `allow` rules or `--auto-approve`). | Architecture analysis, design planning, PR reviews. |
@@ -135,6 +135,7 @@ api_base = "http://localhost:11434/v1"
 - **`api_base` validated at registration:** same policy as `--api-base` (`http://` only on loopback; remote hosts require `https://`; non-official hosts require `--allow-custom-auth-host`).
 - **Trust gate:** an **untrusted** workspace ignores its `[[llm_profiles]]` blocks and shows the warning `ignored N [[llm_profiles]] block(s); run openonyx trust or /trust to approve`. With a trusted workspace, precedence is global (`~/.onyx/config.toml`) < project (merge *replace-by-id*).
 - **Availability:** a profile with no resolved key or a rejected `api_base` is listed as `unavailable` with the actionable reason (`/profile`, `Ctrl+K` palette, and the Web selector). The TUI and Web only expose metadata (`public_snapshot`): provider, model, effort, reason — **never** keys.
+- **CLI flags with an auto-detected profile:** when `chat`/`serve` start without an explicit `--provider` and an available `[[llm_profiles]]` profile is auto-selected, CLI `--thinking-budget` / `ANTHROPIC_THINKING_BUDGET` or `--api-base` still take precedence (the `api_base` is re-validated with `validate_api_base`).
 
 ---
 
@@ -234,7 +235,7 @@ Even in `BUILD` mode with `--auto-approve`, `onyx-workspace` protects sensitive 
 - `.git/hooks/**` and `.git/config` (prevents arbitrary code injection via Git hooks).
 - `.env` and `.env.*` (prevents secret exfiltration or corruption).
 
-This check applies across `fs_write`, `fs_edit`, and write inspection on `shell_exec`.
+This check applies across `fs_write`, `fs_edit`, `fs_delete`, and write inspection on `shell_exec`.
 
 ### Governance of the `subagent_merge` Delta (3-way merge)
 

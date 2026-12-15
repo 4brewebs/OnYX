@@ -73,11 +73,13 @@ openonyx inspect feat-auth --tick 24
 openonyx inspect feat-auth --tick 24 --json
 ```
 
+Inside a session, the read-only `timeline_info` tool exposes the same lineage metadata (`present_tick`, `TimeFreeze` cursor, recorded checkpoints, fork branches and, optionally with `include_vault_sessions: true`, the vault sessions) without exposing raw blobs or host absolute paths (chapter 05).
+
 ---
 
 ## 4. Step-by-Step Rollback (`/undo`)
 
-Before every `fs_write` or `fs_edit` in `BUILD` mode, `WorkspaceToolBridge` captures a lightweight **Git tree checkpoint** using a temporary `GIT_INDEX_FILE` (`git add -A` + `git write-tree`):
+Before every `fs_write`, `fs_edit` or `fs_delete` in `BUILD` mode, `WorkspaceToolBridge` captures a lightweight **Git tree checkpoint** using a temporary `GIT_INDEX_FILE` (`git add -A` + `git write-tree`):
 
 - **Never touches `HEAD` or your commits.**
 - **Never alters your staging index (`git add`).**

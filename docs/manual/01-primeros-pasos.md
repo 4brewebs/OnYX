@@ -32,7 +32,9 @@ openonyx doctor
 
 ## 2. Configurar tu proveedor LLM
 
-`openonyx` soporta de forma nativa **Gemini** (por defecto) y cualquier API compatible con **OpenAI `/v1/chat/completions`** (OpenAI, OpenRouter, Ollama, vLLM, LM Studio).
+`openonyx` soporta de forma nativa **Gemini** (proveedor por defecto en modo headless), **Anthropic** (Messages API) y cualquier API compatible con **OpenAI `/v1/chat/completions`** (OpenAI, OpenRouter, Ollama, vLLM, LM Studio).
+
+> **Arranque sin configuración (`unconfigured`):** en modo interactivo (`openonyx chat` / `openonyx serve`), si no pasas `--provider` ni defines credenciales en el entorno ni hay un perfil `[[llm_profiles]]` disponible, la sesión arranca sin proveedor (0 llamadas de red) y abre el asistente `/llm` (TUI) o el modal LLM (Web) para configurar proveedor, modelo, `api_base` opcional y una API key que vive **solo en RAM** (capítulo 07). Los modos headless (`run`, `bench`) siguen exigiendo un proveedor resuelto.
 
 ### Opción A — Google Gemini (default)
 
@@ -117,7 +119,7 @@ Pulsa **`Tab`** de nuevo para pasar a **`[BUILD]`** y escribe:
 Implementa el cambio en el archivo principal y ejecuta los tests.
 ```
 
-Cuando el agente invoque `fs_edit`, `fs_write` o `shell_exec`, la TUI se pausará en **`WaitingApproval`**:
+Cuando el agente invoque `fs_edit`, `fs_write`, `fs_delete` o `shell_exec`, la TUI se pausará en **`WaitingApproval`**:
 
 - Verás qué agente pide la acción (`[agent #1 ...]`).
 - Para ediciones de archivos, verás un **diff unificado en color** antes de tocar el disco.

@@ -73,11 +73,13 @@ openonyx inspect .snaps_feat --tick 24
 openonyx inspect .snaps_feat --tick 24 --json
 ```
 
+Dentro de una sesión, la herramienta de solo lectura `timeline_info` expone estos mismos metadatos de linaje (`present_tick`, cursor de `TimeFreeze`, checkpoints, ramas de fork y, opcionalmente con `include_vault_sessions: true`, las sesiones del vault) sin exponer blobs crudos ni rutas absolutas del host (capítulo 05).
+
 ---
 
 ## 4. Deshacer cambios paso a paso (`/undo`)
 
-Cada vez que `fs_write` o `fs_edit` va a modificar el disco en modo `BUILD`, `WorkspaceToolBridge` captura automáticamente un **checkpoint de árbol Git ligero** usando un `GIT_INDEX_FILE` temporal (`git add -A` + `git write-tree`):
+Cada vez que `fs_write`, `fs_edit` o `fs_delete` va a modificar el disco en modo `BUILD`, `WorkspaceToolBridge` captura automáticamente un **checkpoint de árbol Git ligero** usando un `GIT_INDEX_FILE` temporal (`git add -A` + `git write-tree`):
 
 - **Nunca toca `HEAD` ni tus commits.**
 - **Nunca altera tu staging area (`git add`).**

@@ -54,11 +54,13 @@ With `--auto-save` (or `ONYX_AUTO_SAVE=1`), openOnyx stores `snapshots.onyxpack`
 
 | Provider | `--provider` | Default Model | API Key Env Var | Custom Base URL |
 | --- | --- | --- | --- | --- |
-| Google Gemini | `gemini` *(default)* | `gemini-4-hydrogen` | `GEMINI_API_KEY` | `--api-base` / `GEMINI_API_BASE` |
+| Google Gemini | `gemini` *(headless default)* | `gemini-4-hydrogen` | `GEMINI_API_KEY` | `--api-base` / `GEMINI_API_BASE` |
 | OpenAI & compatible | `openai` | `gpt-4o` | `OPENAI_API_KEY` | `--api-base` / `OPENAI_API_BASE` / `OPENAI_BASE_URL` |
 | Anthropic | `anthropic` | `claude-sonnet-4-5` | `ANTHROPIC_API_KEY` | `--api-base` / `ANTHROPIC_API_BASE` |
 
 You can also set `ONYX_API_KEY` as a shared fallback key, as well as `ONYX_PROVIDER`, `ONYX_MODEL`, and `ONYX_EFFORT` (`low`, `medium`, `high`).
+
+> **Zero-config startup:** interactive `openonyx chat` and `openonyx serve` start in the `unconfigured` state (0 network calls) when there is no provider, no available `[[llm_profiles]]` profile and no credentials; configure them in place via `/llm` (TUI) or the Web modal, with the API key kept only in RAM. Headless `run`/`bench` still default to Gemini and require a resolved provider.
 
 ### Common Provider Examples
 
@@ -152,7 +154,7 @@ The TUI organizes conversations, agents, services, plans, and snapshots into fiv
 
 ### Workspace Modes (`Tab` or `/mode`)
 
-| Mode | Read & AST Tools | Mutating Tools (`fs_write`, `fs_edit`, `shell_exec`, `service_*`, `mcp__*`) |
+| Mode | Read & AST Tools | Mutating Tools (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_*`, `mcp__*`) |
 | --- | --- | --- |
 | `PLAN` | Allowed without prompt | Automatically blocked (ideal for safe architecture review and planning). |
 | `EXPLORE` | Allowed without prompt | Automatically blocked (focused on deep codebase exploration). |

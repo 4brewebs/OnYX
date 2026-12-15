@@ -2,11 +2,11 @@
 
 > 🇬🇧 **[Read this chapter in English](05-tools-scent-sprout-and-skills.md)**
 
-Este capítulo recoge el catálogo completo de las **24 herramientas** disponibles para el agente dentro de `openonyx` (19 base + `spawn_agent` + 4 asíncronas de subagentes en worktrees Git aislados), cómo aprovechar la navegación AST multilenguaje (`onyx-scent` 2.0), cómo orquestar procesos y contenedores locales con `sprout.toml`, cómo personalizar el comportamiento mediante `ONYX.md` / skills y cómo ejecutar tareas en modo headless (`openonyx run`) o en benchmark multi-modelo (`openonyx bench`).
+Este capítulo recoge el catálogo completo de las **26 herramientas** disponibles para el agente dentro de `openonyx` (21 base + `spawn_agent` + 4 asíncronas de subagentes en worktrees Git aislados), cómo aprovechar la navegación AST multilenguaje (`onyx-scent` 2.0), cómo orquestar procesos y contenedores locales con `sprout.toml`, cómo personalizar el comportamiento mediante `ONYX.md` / skills y cómo ejecutar tareas en modo headless (`openonyx run`) o en benchmark multi-modelo (`openonyx bench`).
 
 ---
 
-## 1. Catálogo Completo de las 24 Herramientas
+## 1. Catálogo Completo de las 26 Herramientas
 
 ### Herramientas de solo lectura y coordinación (sin aprobación)
 
@@ -21,6 +21,7 @@ Este capítulo recoge el catálogo completo de las **24 herramientas** disponibl
 | `scent_references` | Resuelve la definición exacta de un símbolo y sus referencias cruzadas directas (callers, callees, implementers, usuarios del tipo) como tuplas `@TOON v1`. | `target` (nombre de símbolo, `Type::method` o `file::symbol`); filtros opcionales `public_only`, `exclude_tests`, paginación `cursor`/`max_rows` (`1..=500`). |
 | `git_status` | Ejecuta `git status --short --branch` de solo lectura. | Úsala en lugar de `shell_exec` para comprobar cambios locales. |
 | `git_diff` | Ejecuta `git diff --no-color` con `path`, `staged` y `context_lines` opcionales. | Pasa `path` estrictamente tras `--`. |
+| `timeline_info` | Metadatos de solo lectura de la línea temporal de la sesión activa: cursor de `TimeFreeze`, checkpoints registrados y linaje de forks del vault. | Acepta `include_vault_sessions` (booleano, default `false`); nunca expone blobs crudos de snapshots ni rutas absolutas del host (`requires_approval: false`). |
 | `load_skill` | Carga bajo demanda una guía Markdown/skill por nombre. | Busca en `.onyx/skills/`, `skills/`, `~/.onyx/skills/` y las integradas `scent` y `rust`. |
 | `plan_update` | Actualiza el checklist estructurado de progreso (`pending`, `in_progress`, `completed`). | Se persiste en `ws.plan.text` y se renderiza en el panel derecho `Live Plan`. |
 | `service_status` | Consulta el estado `@TOON v1` de todos los servicios de `sprout.toml`. | Reflejado también en el panel derecho `Services (Sprout)`. |
@@ -33,6 +34,7 @@ Este capítulo recoge el catálogo completo de las **24 herramientas** disponibl
 | --- | --- | --- |
 | `fs_write` | Crear o sobrescribir un archivo UTF-8. | Captura checkpoint Git previo, muestra diff en color antes de aprobar, bloqueado en Control Plane RO. |
 | `fs_edit` | Reemplazo exacto único (`old_text`/`new_text`) o multi-hunk atómico (`edits: [...]`). | Exige lectura previa con `fs_read`. Aplica *fallback* por líneas y re-indentado relativo en memoria antes de escribir. Captura checkpoint Git previo. |
+| `fs_delete` | Elimina un único archivo regular dentro del workspace (`path`). | Bloqueada en directorios, symlinks, `.git/` y rutas del Control Plane; captura checkpoint Git previo para `/undo` y está bloqueada en `PLAN`/`EXPLORE`. |
 | `shell_exec` | Ejecutar comando de shell dentro del workspace. | Timeout configurable (`--shell-timeout`, default `30s`), `env_clear()`, sandbox OS, `ProcessJob` RAII, `scrub_secrets`, límite `32 KiB` e invalidación de cachés `fs_read`/`scent_outline`. |
 | `service_start` | Arranca un servicio (`id`) o todo el DAG (`all: true`) de `sprout.toml`. | Respeta `depends_on` en orden topológico y espera sondas reales (`ready_port`, `ready_log`, `ready_cmd`). |
 | `service_stop` | Detiene un servicio (`id`) o todos (`all: true`). | Cierre limpio con `stop_cmd` / `ProcessJob`. |

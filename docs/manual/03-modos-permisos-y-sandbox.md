@@ -10,7 +10,7 @@
 
 El modo activo (`ws.mode`) se almacena dentro del grafo EAV y se graba en las transcripciones `ONYXTR2`, de modo que `rewind` y `replay` lo restauran exactamente.
 
-| Modo | Lectura / Búsqueda / AST | Mutaciones (`fs_write`, `fs_edit`, `shell_exec`, `service_start/stop/exec`) | Uso recomendado |
+| Modo | Lectura / Búsqueda / AST | Mutaciones (`fs_write`, `fs_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Uso recomendado |
 | --- | --- | --- | --- |
 | **`BUILD`** *(default)* | Permitido | Permitido con aprobación (o según reglas `.onyx/config.toml`). `fs_edit` exige lectura previa del archivo con `fs_read`. | Implementación, refactorización, ejecución de tests. |
 | **`PLAN`** | Permitido | **Bloqueado incondicionalmente** (incluso con `allow` en `config.toml` o `--auto-approve`). | Análisis de arquitectura, diseño de planes, revisión de PRs. |
@@ -135,6 +135,7 @@ api_base = "http://localhost:11434/v1"
 - **`api_base` validado al registro:** con la misma política que `--api-base` (`http://` solo en loopback; hosts remotos exigen `https://`; hosts no oficiales requieren `--allow-custom-auth-host`).
 - **Gate de Trust:** un workspace **no confiado** ignora sus bloques `[[llm_profiles]]` y muestra la advertencia `ignored N [[llm_profiles]] block(s); run openonyx trust or /trust to approve`. Con workspace confiado, la precedencia es global (`~/.onyx/config.toml`) < proyecto (fusion *replace-by-id*).
 - **Disponibilidad:** un perfil sin clave resuelta o con `api_base` rechazada se lista como `unavailable` con motivo accionable (`/profile`, paleta `Ctrl+K` y selector Web). La TUI y la Web solo exponen metadatos (`public_snapshot`): proveedor, modelo, esfuerzo y motivo — **nunca** claves.
+- **Flags CLI con perfil autodetectado:** al arrancar `chat`/`serve` sin `--provider` explícito, si se elige automáticamente un perfil `[[llm_profiles]]` disponible, un `--thinking-budget` / `ANTHROPIC_THINKING_BUDGET` o `--api-base` de CLI sigue prevaleciendo (el `api_base` se revalida con `validate_api_base`).
 
 ---
 
@@ -234,7 +235,7 @@ Incluso en modo `BUILD` y con `--auto-approve`, `onyx-workspace` protege como **
 - `.git/hooks/**` y `.git/config` (evita inyección de código al ejecutar comandos Git).
 - `.env` y `.env.*` (evita exfiltración o corrupción de secretos locales).
 
-Esta protección se aplica tanto en `fs_write` / `fs_edit` como en inspecciones de escritura sobre `shell_exec`.
+Esta protección se aplica tanto en `fs_write` / `fs_edit` / `fs_delete` como en inspecciones de escritura sobre `shell_exec`.
 
 ### Gobernanza del delta de `subagent_merge` (3-way merge)
 

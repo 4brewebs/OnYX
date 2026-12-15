@@ -28,7 +28,7 @@ openonyx [--help | -h | --version | -V]
 | Flag | Applies To | Description / Default |
 | --- | --- | --- |
 | `-w, --workspace <dir>` | All | Target workspace directory (default: current working directory). |
-| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind`, `serve` | LLM backend (`gemini` default; `openai` for OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` for the native Messages API). |
+| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind`, `serve` | LLM backend (`gemini` default in headless `run`/`bench`; `openai` for OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` for the native Messages API). Interactive `chat`/`serve` with no provider flag, no available `[[llm_profiles]]` profile and no credentials start `unconfigured` (0 network calls) and configure via `/llm` or `POST /api/v1/llm/config` (chapter 07). |
 | `--model <name>` | `chat`, `run`, `rewind`, `serve` | Model name (defaults: `gemini-4-hydrogen` on Gemini, `gpt-4o` on OpenAI, `claude-sonnet-4-5` on Anthropic). |
 | `--effort <low\|medium\|high>` | `chat`, `run`, `rewind`, `serve` | Reasoning/thinking effort (`thinkingLevel` / `reasoning_effort`; on `anthropic` it maps to a thinking budget of 2048/8192/16384 unless an explicit budget is set). |
 | `--thinking-budget <n>` | `chat`, `run`, `rewind`, `serve` | Anthropic extended-thinking budget in tokens (`0` = off, or `1024..=60000`; or `ANTHROPIC_THINKING_BUDGET`). Raises `max_tokens` above the budget. |
@@ -142,6 +142,7 @@ The native `open-onyx/src/anthropic.rs` adapter applies the same retry policy (`
 ### 1. `GEMINI_API_KEY environment variable is not set`
 - For **Gemini**: set `GEMINI_API_KEY` (PowerShell: `$env:GEMINI_API_KEY="..."`; bash/zsh: `export GEMINI_API_KEY="..."`).
 - For **Ollama / vLLM / LM Studio**: pass `--provider openai --api-base http://localhost:11434/v1 --model <model>` (no API key needed).
+- For interactive **`chat` / `serve`** without any key: they start in `unconfigured` mode (0 network calls) and open the `/llm` overlay (TUI) or LLM modal (Web) to configure provider, model and a RAM-only API key.
 - For `inspect`, `replay`, `rewind --dry-run`, and `doctor`: no API key is ever required.
 
 ### 2. Agent attempts to read a `.tr`, `.onyxpack`, or `tick-*.bin` file with `fs_read`
