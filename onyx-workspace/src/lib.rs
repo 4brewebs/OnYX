@@ -17,6 +17,7 @@ pub mod worktree;
 
 pub use bridge::{
     IsolatedWorktreeResult, IsolatedWorktreeState, ToolCompletionHook, WorkspaceToolBridge,
+    parse_context_edit_ops,
 };
 pub use external_driver::{
     builtin_external_driver_presets, load_external_drivers, merge_external_drivers,
@@ -35,9 +36,9 @@ pub use mcp::{
     McpTransport, StdioMcpClient, load_mcp_config, merge_mcp_configs,
 };
 pub use policy::{
-    MergeDeltaVerdict, PermissionDecision, PermissionRules, WorkspacePolicy, classify_merge_delta,
-    compile_glob_regex, is_control_plane_rel_path, is_governance_rel_path, is_mutating_tool,
-    is_secret_like_rel_path,
+    MergeDeltaVerdict, PermissionDecision, PermissionRules, PolicyError, WorkspacePolicy,
+    classify_merge_delta, compile_glob_regex, is_control_plane_rel_path, is_governance_rel_path,
+    is_mutating_tool, is_secret_like_rel_path,
 };
 pub use sandbox::{
     ContainerCli, ExternalHarnessFsJail, JobCgroup, NetworkPolicy, ProcessJob,

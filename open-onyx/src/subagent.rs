@@ -2715,6 +2715,7 @@ mod tests {
         // Registro LLM: el objetivo activo al lanzar es Gemini/hidrógeno.
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: crate::llm_profile::LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,

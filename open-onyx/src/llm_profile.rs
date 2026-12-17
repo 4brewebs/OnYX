@@ -119,9 +119,29 @@ impl Default for LlmTimeouts {
 }
 
 /// Configuración LLM efectiva de una sesión (arranque CLI o objetivo activo).
+/// Harness variant selected by an LLM profile (`harness = "classic"` default,
+/// or `"free"` for proposal1 D-6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LlmHarness {
+    #[default]
+    Classic,
+    Free,
+}
+
+impl LlmHarness {
+    pub(crate) fn from_config(raw: &str) -> Self {
+        if raw == "free" {
+            Self::Free
+        } else {
+            Self::Classic
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LlmConfig {
     pub(crate) provider: LlmProvider,
+    pub(crate) harness: LlmHarness,
     pub(crate) api_key: String,
     pub(crate) model: String,
     pub(crate) effort: Option<ReasoningEffort>,
@@ -241,6 +261,7 @@ pub(crate) fn validate_api_base(
 pub(crate) struct ResolvedLlmTarget {
     pub(crate) profile_id: String,
     pub(crate) provider: LlmProvider,
+    pub(crate) harness: LlmHarness,
     pub(crate) model: String,
     pub(crate) effort: Option<ReasoningEffort>,
     /// Presupuesto explícito de extended thinking Anthropic (`REQ-04.2`),
@@ -325,6 +346,7 @@ enum LlmKeySource {
 struct LlmProfileEntry {
     id: String,
     provider: LlmProvider,
+    harness: LlmHarness,
     model: String,
     effort: Option<ReasoningEffort>,
     /// Base URL ya validada con [`validate_api_base`] en el registro.
@@ -339,6 +361,7 @@ struct LlmProfileEntry {
 struct LlmActiveState {
     profile_id: String,
     provider: LlmProvider,
+    harness: LlmHarness,
     model: String,
     effort: Option<ReasoningEffort>,
     thinking_budget: Option<u64>,
@@ -427,6 +450,7 @@ impl LlmProfileHandle {
             active: LlmActiveState {
                 profile_id: "unconfigured".to_string(),
                 provider: LlmProvider::OpenAi,
+                harness: LlmHarness::Classic,
                 model: String::new(),
                 effort: None,
                 thinking_budget: None,
@@ -506,6 +530,7 @@ impl LlmProfileHandle {
         Some(LlmProfileEntry {
             id: p.id.clone(),
             provider,
+            harness: LlmHarness::from_config(&p.harness),
             model: p.model.clone(),
             effort,
             api_base,
@@ -524,6 +549,7 @@ impl LlmProfileHandle {
         let mut entries: Vec<LlmProfileEntry> = vec![LlmProfileEntry {
             id: "default".to_string(),
             provider: cfg.provider,
+            harness: cfg.harness,
             model: cfg.model.clone(),
             effort: cfg.effort,
             api_base: cfg.api_base.clone(),
@@ -564,12 +590,18 @@ impl LlmProfileHandle {
             .map(|e| e.id.clone())
             .unwrap_or_else(|| "default".to_string());
 
+        let active_harness = entries
+            .iter()
+            .find(|e| e.id == active_profile_id)
+            .map(|e| e.harness)
+            .unwrap_or(cfg.harness);
         let state = LlmRegistryState {
             configured: true,
             entries,
             active: LlmActiveState {
                 profile_id: active_profile_id,
                 provider: cfg.provider,
+                harness: active_harness,
                 model: cfg.model.clone(),
                 effort: cfg.effort,
                 thinking_budget: cfg.thinking_budget,
@@ -675,6 +707,7 @@ impl LlmProfileHandle {
         ResolvedLlmTarget {
             profile_id: st.active.profile_id.clone(),
             provider: st.active.provider,
+            harness: st.active.harness,
             model: st.active.model.clone(),
             effort: st.active.effort,
             thinking_budget: st.active.thinking_budget,
@@ -728,6 +761,7 @@ impl LlmProfileHandle {
         let next_active = LlmActiveState {
             profile_id: entry.id.clone(),
             provider: entry.provider,
+            harness: entry.harness,
             model: entry.model.clone(),
             effort: entry.effort,
             thinking_budget: st.active.thinking_budget,
@@ -820,9 +854,16 @@ impl LlmProfileHandle {
             .unwrap_or_else(|| "custom".to_string());
 
         st.configured = true;
+        let harness = st
+            .entries
+            .iter()
+            .find(|e| e.id == profile_id)
+            .map(|e| e.harness)
+            .unwrap_or(LlmHarness::Classic);
         st.active = LlmActiveState {
             profile_id,
             provider: req.provider,
+            harness,
             model: model.to_string(),
             effort: req.effort,
             thinking_budget: req.thinking_budget.or(st.active.thinking_budget),
@@ -896,6 +937,7 @@ impl LlmProfileHandle {
             st.active = LlmActiveState {
                 profile_id: entry.id.clone(),
                 provider,
+                harness: entry.harness,
                 model: entry.model.clone(),
                 effort: st.active.effort,
                 thinking_budget: st.active.thinking_budget,
@@ -933,6 +975,7 @@ impl LlmProfileHandle {
             st.active = LlmActiveState {
                 profile_id: "custom".to_string(),
                 provider,
+                harness: LlmHarness::Classic,
                 model: provider.default_model().to_string(),
                 effort: st.active.effort,
                 thinking_budget: st.active.thinking_budget,
@@ -1287,6 +1330,7 @@ mod tests {
     fn startup_cfg(provider: LlmProvider, model: &str, api_base: Option<&str>) -> LlmConfig {
         LlmConfig {
             provider,
+            harness: LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: model.to_string(),
             effort: None,
@@ -1311,6 +1355,7 @@ mod tests {
             effort: None,
             api_base: api_base.map(|s| s.to_string()),
             api_key_env: api_key_env.map(|s| s.to_string()),
+            harness: "classic".to_string(),
         }
     }
 
@@ -1615,6 +1660,7 @@ mod tests {
             effort: Some("high".to_string()),
             api_base: None,
             api_key_env: Some(key_env.to_string()),
+            harness: "classic".to_string(),
         };
         let handle = LlmProfileHandle::new(
             &startup_cfg(LlmProvider::Gemini, DEFAULT_GEMINI_MODEL, None),
@@ -1777,6 +1823,7 @@ mod tests {
             effort: Some("medium".to_string()),
             api_base: Some("http://127.0.0.1:11434/v1".to_string()),
             api_key_env: Some("OLLAMA_KEY".to_string()),
+            harness: "classic".to_string(),
         };
         save_profile_metadata_to_path(&cfg_path, &prof).expect("save profile metadata");
         let saved_text = fs::read_to_string(&cfg_path).unwrap();
@@ -1805,5 +1852,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harness_free_profile_propagates_to_active_target() {
+        let key_env = "OPENONYX_TEST_FREE_HARNESS_KEY";
+        let saved = env::var(key_env).ok();
+        set_test_env(key_env, "free-key");
+        let startup = startup_cfg(LlmProvider::Gemini, DEFAULT_GEMINI_MODEL, None);
+        let mut free = profile_cfg("free", "openai", "gpt-4o", None, Some(key_env));
+        free.harness = "free".to_string();
+        let handle = LlmProfileHandle::new(&startup, &[free], false);
+        assert_eq!(handle.active_target().harness, LlmHarness::Classic);
+        let switched = handle.switch_profile("free").unwrap();
+        assert_eq!(switched.harness, LlmHarness::Free);
+        let back = handle.switch_profile("default").unwrap();
+        assert_eq!(back.harness, LlmHarness::Classic);
+        restore_test_env(key_env, saved);
     }
 }

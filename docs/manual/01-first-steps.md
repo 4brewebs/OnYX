@@ -32,7 +32,9 @@ openonyx doctor
 
 ## 2. Configure an LLM Provider
 
-`openonyx` natively supports **Google Gemini** (default) and any **OpenAI-compatible `/v1/chat/completions`** endpoint (OpenAI, OpenRouter, Ollama, vLLM, LM Studio).
+`openonyx` natively supports **Google Gemini** (default provider in headless mode), **Anthropic** (Messages API) and any **OpenAI-compatible `/v1/chat/completions`** endpoint (OpenAI, OpenRouter, Ollama, vLLM, LM Studio).
+
+> **Zero-config startup (`unconfigured`):** in interactive mode (`openonyx chat` / `openonyx serve`), if you pass no `--provider`, have no credentials in the environment and no available `[[llm_profiles]]` profile, the session starts without a provider (0 network calls) and opens the `/llm` assistant (TUI) or the LLM modal (Web) to configure provider, model, optional `api_base` and an API key that lives **only in RAM** (chapter 07). Headless modes (`run`, `bench`) still require a resolved provider.
 
 ### Option A — Google Gemini (default)
 
@@ -117,7 +119,7 @@ Press **`Tab`** again to switch back to **`[BUILD]`** and send a follow-up promp
 Implement the change and run the test suite.
 ```
 
-Whenever the agent proposes `fs_edit`, `fs_write`, or `shell_exec`, the TUI pauses in **`WaitingApproval`**:
+Whenever the agent proposes `fs_edit`, `fs_write`, `fs_batch_edit`, `fs_delete`, or `shell_exec`, the TUI pauses in **`WaitingApproval`**:
 
 - The banner shows which agent requested the action (`[agent #1 ...]`).
 - File edits show a **colorized unified diff preview** before writing to disk.

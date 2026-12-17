@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use onyx_soul_agents::{
-    AgentState, Attr, ConceptId, EventBus, GraphView, PlatformDriver, Reply, SurfaceBinding, Value,
-    Vocab, pending_approvals, pending_tool_calls,
+    AgentState, Attr, ConceptId, EventBus, GraphView, MemoryOp, OnyxEvent, PlatformDriver, Reply,
+    SurfaceBinding, Value, Vocab, memory_edit_event, pending_approvals, pending_tool_calls,
 };
 use serde_json::Value as JsonValue;
 
@@ -52,6 +52,8 @@ pub struct WorkspaceToolBridge {
     handled_approvals: BTreeSet<(u64, u64)>,
     applied_undos: BTreeSet<u64>,
     queued: Vec<Reply>,
+    /// Domain events queued in `present` for the next `poll` (context edits).
+    queued_events: Vec<OnyxEvent>,
     ready_flag: Option<Arc<AtomicBool>>,
     /// Override explícito del directorio base de *worktrees* aislados (tests herméticos);
     /// `None` → resolución estándar (`ONYX_WT_DIR`, carpeta hermana, temp).
@@ -136,6 +138,7 @@ impl WorkspaceToolBridge {
             handled_approvals: BTreeSet::new(),
             applied_undos: BTreeSet::new(),
             queued: Vec::new(),
+            queued_events: Vec::new(),
             ready_flag: None,
             worktree_base_dir: None,
             worktree_mgr: None,
@@ -686,6 +689,9 @@ impl PlatformDriver for WorkspaceToolBridge {
         for reply in self.queued.drain(..) {
             bus.push(reply.to_event());
         }
+        for event in self.queued_events.drain(..) {
+            bus.push(event);
+        }
         if let Some(flag) = &self.ready_flag {
             flag.store(false, Ordering::Release);
         }
@@ -925,6 +931,25 @@ impl PlatformDriver for WorkspaceToolBridge {
             .collect();
         self.dispatched.retain(|key| active_call_keys.contains(key));
         for (agent, request, pending) in pending_calls {
+            if pending.tool == "context_edit" {
+                if !self.dispatched.insert((agent.0, request)) {
+                    continue;
+                }
+                match parse_context_edit_ops(&pending.args) {
+                    Ok(ops) => {
+                        self.queued_events
+                            .push(memory_edit_event(&self.vocab, agent, &ops));
+                    }
+                    Err(err) => {
+                        let mut reply = Reply::tool_error(agent, request, err);
+                        if let Some(cid) = pending.call_id {
+                            reply = reply.with_call_id(cid);
+                        }
+                        self.push_reply(reply);
+                    }
+                }
+                continue;
+            }
             if pending.tool == "spawn_agent"
                 || is_async_subagent_tool(&pending.tool)
                 || is_host_timeline_tool(&pending.tool)
@@ -1090,6 +1115,54 @@ impl PlatformDriver for WorkspaceToolBridge {
             }
         }
     }
+}
+
+/// Parses `context_edit` tool args (`{ "ops": [ { "op": "drop"|"replace", "seq": N, "text": "..." } ] }`)
+/// into ordered [`MemoryOp`]s.
+pub fn parse_context_edit_ops(args_json: &str) -> Result<Vec<MemoryOp>, String> {
+    let raw = if args_json.trim().is_empty() {
+        "{}"
+    } else {
+        args_json
+    };
+    let parsed: JsonValue =
+        serde_json::from_str(raw).map_err(|e| format!("invalid context_edit args: {e}"))?;
+    let ops = parsed
+        .get("ops")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "context_edit args missing `ops` array".to_string())?;
+    let mut out = Vec::with_capacity(ops.len());
+    for item in ops {
+        let op = item
+            .get("op")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "context_edit op missing string field `op`".to_string())?;
+        let seq = item
+            .get("seq")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| format!("context_edit `{op}` op missing integer field `seq`"))?;
+        match op {
+            "drop" => out.push(MemoryOp::Drop { seq }),
+            "replace" => {
+                let text = item.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
+                    format!("context_edit `replace` op (seq {seq}) missing string field `text`")
+                })?;
+                out.push(MemoryOp::Replace {
+                    seq,
+                    text: text.to_string(),
+                });
+            }
+            other => {
+                return Err(format!(
+                    "unknown context_edit op `{other}` (expected `drop` or `replace`)"
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("context_edit requires at least one op".to_string());
+    }
+    Ok(out)
 }
 
 /// Primera ruta de un `fs_batch_edit` que cae en `Deny` por reglas de permisos

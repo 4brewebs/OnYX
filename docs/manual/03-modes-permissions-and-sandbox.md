@@ -10,7 +10,7 @@
 
 The active mode (`ws.mode`) lives inside the EAV graph and is recorded in `ONYXTR2` transcripts so `rewind` and `replay` reproduce it faithfully.
 
-| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `shell_exec`, `service_start/stop/exec`) | Best For |
+| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Best For |
 | --- | --- | --- | --- |
 | **`BUILD`** *(default)* | Allowed | Allowed with approval (or per `.onyx/config.toml` rules). `fs_edit` requires prior `fs_read`. | Implementation, refactoring, running tests. |
 | **`PLAN`** | Allowed | **Unconditionally blocked** (even with `allow` rules or `--auto-approve`). | Architecture analysis, design planning, PR reviews. |
@@ -89,7 +89,7 @@ ask_heat_bp = 2500    # threshold for public scope:src symbols (basis points 0..
 hard_ask_bp = 8000    # hard threshold for any high-fanout symbol
 
 [verify]
-# Verify-on-Edit: after each successful fs_edit/fs_write, run the rules whose glob
+# Verify-on-Edit: after each successful fs_edit/fs_write/fs_batch_edit, run the rules whose glob
 # matches the edited file (section 2.9). Off by default.
 on_edit = true
 max_secs = 20         # default per-rule timeout (clamped 1..=120)
@@ -130,11 +130,13 @@ api_base = "http://localhost:11434/v1"
 # api_key_env = "OLLAMA_API_KEY"
 ```
 
-- **Fields:** `id` (unique), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), optional `api_base`, and optional `api_key_env`. Unknown or duplicate keys are an actionable parse error.
+- **Fields:** `id` (unique), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), optional `api_base`, optional `api_key_env`, and optional `harness` (`classic` default, or `free`). Unknown or duplicate keys are an actionable parse error.
+- **Free harness (`harness = "free"`)**: opt-in minimal profile with a short descriptive prompt and only `shell_exec`, whose optional `timeout_s` is clamped to `[1, max_command_timeout]` (default 600 s; `command_timeout`, default 30 s, applies when absent). It is refused at startup with an error naming `harness = "free"` and `off` when the effective sandbox mode is `off`, and `command_timeout > max_command_timeout` is rejected by policy validation.
 - **Never literal keys:** a literal `api_key` in the block is **rejected** by the parser with an error pointing to `api_key_env` (and the message never echoes the key value). Credentials are always resolved from environment variables (`api_key_env` → the provider's standard variable → `ONYX_API_KEY`).
 - **`api_base` validated at registration:** same policy as `--api-base` (`http://` only on loopback; remote hosts require `https://`; non-official hosts require `--allow-custom-auth-host`).
 - **Trust gate:** an **untrusted** workspace ignores its `[[llm_profiles]]` blocks and shows the warning `ignored N [[llm_profiles]] block(s); run openonyx trust or /trust to approve`. With a trusted workspace, precedence is global (`~/.onyx/config.toml`) < project (merge *replace-by-id*).
 - **Availability:** a profile with no resolved key or a rejected `api_base` is listed as `unavailable` with the actionable reason (`/profile`, `Ctrl+K` palette, and the Web selector). The TUI and Web only expose metadata (`public_snapshot`): provider, model, effort, reason — **never** keys.
+- **CLI flags with an auto-detected profile:** when `chat`/`serve` start without an explicit `--provider` and an available `[[llm_profiles]]` profile is auto-selected, CLI `--thinking-budget` / `ANTHROPIC_THINKING_BUDGET` or `--api-base` still take precedence (the `api_base` is re-validated with `validate_api_base`).
 
 ---
 
@@ -197,7 +199,7 @@ url = "https://mcp.example.com/sse"
 
 ## 2.9. Verify-on-Edit (`[verify]` / `[[verify.rules]]`)
 
-*Verify-on-Edit* closes the edit → verify loop **inside the agent's turn**: after each **successful** `fs_edit`/`fs_write`, `openonyx` runs the commands whose rules match the edited file and appends the outcome to the tool's observation, so the model can fix the error before the turn ends.
+*Verify-on-Edit* closes the edit → verify loop **inside the agent's turn**: after each **successful** `fs_edit`/`fs_write`/`fs_batch_edit` (for a batch, over the union of edited ranges), `openonyx` runs the commands whose rules match the edited file and appends the outcome to the tool's observation, so the model can fix the error before the turn ends.
 
 ```toml
 [verify]
@@ -234,7 +236,7 @@ Even in `BUILD` mode with `--auto-approve`, `onyx-workspace` protects sensitive 
 - `.git/hooks/**` and `.git/config` (prevents arbitrary code injection via Git hooks).
 - `.env` and `.env.*` (prevents secret exfiltration or corruption).
 
-This check applies across `fs_write`, `fs_edit`, and write inspection on `shell_exec`.
+This check applies across `fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, and write inspection on `shell_exec`.
 
 ### Governance of the `subagent_merge` Delta (3-way merge)
 

@@ -3983,6 +3983,7 @@ fn dispatch_http_request<W: Write>(
                                         effort: effort_opt.clone(),
                                         api_base: api_base.clone(),
                                         api_key_env: api_key_env.clone(),
+                                        harness: "classic".to_string(),
                                     };
                                     match user_global_config_path() {
                                         None => Err(
@@ -5490,6 +5491,7 @@ mod tests {
         let host = AgentHost::builder(1).build().unwrap();
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: crate::llm_profile::LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -5551,6 +5553,7 @@ mod tests {
         let host = AgentHost::builder(1).build().unwrap();
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: crate::llm_profile::LlmHarness::Classic,
             api_key: "startup-key-secret-do-not-leak".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -5567,6 +5570,7 @@ mod tests {
             effort: None,
             api_base: None,
             api_key_env: Some("ONYX_TEST_LLM_OPENAI_SECRET".to_string()),
+            harness: "classic".to_string(),
         }];
         // Determinismo: aislar los envs de credenciales/base del CI para que
         // `available_providers` salga solo del registro.

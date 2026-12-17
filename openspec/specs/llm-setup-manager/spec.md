@@ -19,6 +19,11 @@ Interactive sessions (`openonyx chat` and `openonyx serve`) SHALL start cleanly 
 - **WHEN** the user submits a chat prompt
 - **THEN** the runtime reports an actionable message directing the user to configure an LLM target and makes zero outbound API calls
 
+#### Scenario: Subagent spawn while unconfigured
+- **GIVEN** a running session with `configured === false`
+- **WHEN** the user runs `/spawn <task>`
+- **THEN** no outbound LLM request is attempted and the subagent receives the actionable "No LLM provider is configured yet" response
+
 ### Requirement: Zero secret persistence and zero timeline leakage
 An API key entered through the interactive setup form (Web PWA or TUI) SHALL live exclusively in session RAM (`LlmKeySource::SessionMemory`), MUST NEVER be written to any file on disk, MUST NEVER be returned by `/api/v1/state` or any HTTP endpoint, and MUST NEVER pass through `/api/v1/command`, ticks, `WorldGraph`, `ONYXTR2` transcripts, or snapshots.
 
@@ -41,6 +46,14 @@ Configuring a custom `api_base` through the setup manager SHALL apply `validate_
 - **GIVEN** a user enters `https://evil.example/v1` with a non-empty `api_key` and `allow_custom_auth_host: false`
 - **WHEN** `POST /api/v1/llm/config` is called
 - **THEN** the server rejects the request with HTTP 400 and keeps the previous target intact
+
+### Requirement: Auto-detected profile honors CLI overrides
+When `chat` or `serve` start without an explicit `--provider` and auto-select an available `[[llm_profiles]]` profile, explicit CLI `--thinking-budget` / `ANTHROPIC_THINKING_BUDGET` and `--api-base` SHALL still apply to the resolved session target, with `api_base` re-validated by `validate_api_base`.
+
+#### Scenario: Auto-detected profile honors CLI overrides
+- **GIVEN** an available `[[llm_profiles]]` profile and no explicit `--provider`
+- **WHEN** `openonyx chat --thinking-budget 4096 --api-base http://127.0.0.1:12345/v1` starts
+- **THEN** the resolved session target uses the CLI thinking budget and the CLI `api_base` (re-validated with `validate_api_base`) over the profile values
 
 ### Requirement: Centralized Web PWA and TUI LLM setup UI
 The Web PWA (`#llm-modal`) and the TUI (`/llm` overlay and `Ctrl+K`) SHALL provide a unified form to select existing profiles or configure provider, model, optional endpoint (`api_base`), RAM-only API key (`type="password"` / masked), optional env-var name (`api_key_env`), and effort, opening automatically once when starting `unconfigured`, while preserving existing CLI/env and `config.toml` configuration paths.

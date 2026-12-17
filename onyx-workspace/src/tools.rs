@@ -394,6 +394,7 @@ impl WorkspaceTools {
                 "service_logs",
                 "service_exec",
                 "fs_batch_edit",
+                "context_edit",
                 "scent_outline",
                 "scent_impact",
                 "scent_references",
@@ -420,6 +421,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "context_edit",
             ]
         }
     }
@@ -446,6 +448,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "context_edit",
                 "scent_outline",
                 "scent_impact",
                 "scent_references",
@@ -478,6 +481,7 @@ impl WorkspaceTools {
                 "service_logs",
                 "service_exec",
                 "fs_batch_edit",
+                "context_edit",
                 "spawn_agent",
                 "spawn_subagent",
                 "subagent_status",
@@ -509,6 +513,52 @@ impl WorkspaceTools {
             "service_exec",
             "subagent_merge",
         ]
+    }
+
+    /// Schema exposed by the opt-in free harness: the shell tool with an
+    /// optional per-call `timeout_s` (clamped by policy).
+    pub fn shell_exec_free_schema() -> ToolSchema {
+        ToolSchema {
+            name: "shell_exec".into(),
+            description: "Execute a shell command in the workspace root directory; `timeout_s` is optional and clamped to [1, policy.max_command_timeout].".into(),
+            parameters: json!({
+                "type": "OBJECT",
+                "properties": {
+                    "command": { "type": "STRING", "description": "Shell command to execute." },
+                    "timeout_s": { "type": "INTEGER", "description": "Optional timeout in seconds (clamped to [1, max_command_timeout])." }
+                },
+                "required": ["command"]
+            }),
+            requires_approval: true,
+        }
+    }
+
+    pub fn context_edit_schema() -> ToolSchema {
+        ToolSchema {
+            name: "context_edit".into(),
+            description: "Propose atomic edits to your own memory by sequence number: `drop` hides an entry and `replace` puts new text in its place; tool calls and their results must be edited together. The goal and the latest user message cannot be edited."
+                .into(),
+            parameters: json!({
+                "type": "OBJECT",
+                "properties": {
+                    "ops": {
+                        "type": "ARRAY",
+                        "description": "Memory edits applied atomically; any invalid op rejects the whole edit.",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "op": { "type": "STRING", "description": "`drop` or `replace`." },
+                                "seq": { "type": "INTEGER", "description": "1-based memory entry sequence number." },
+                                "text": { "type": "STRING", "description": "Replacement text (required for `replace`)." }
+                            },
+                            "required": ["op", "seq"]
+                        }
+                    }
+                },
+                "required": ["ops"]
+            }),
+            requires_approval: false,
+        }
     }
 
     pub fn timeline_info_schema() -> ToolSchema {
@@ -625,6 +675,7 @@ impl WorkspaceTools {
         driver_ids: &[String],
     ) -> Vec<ToolSchema> {
         let mut out = Self::schemas();
+        out.push(Self::context_edit_schema());
         if include_subagents {
             out.push(Self::subagent_schema());
             out.extend(Self::async_subagent_schemas_with_drivers(driver_ids));
@@ -2194,6 +2245,19 @@ impl WorkspaceTools {
         if args.command.trim().is_empty() {
             return Err("command cannot be empty".to_string());
         }
+        let max_secs = self.policy.max_command_timeout.as_secs().max(1);
+        let (timeout, clamp_note) = match args.timeout_s {
+            None => (self.policy.command_timeout, None),
+            Some(raw) => {
+                let effective = raw.clamp(1, max_secs);
+                let note = (effective != raw).then(|| {
+                    format!(
+                        "timeout_s {raw} clamped to {effective}s (max_command_timeout {max_secs}s)"
+                    )
+                });
+                (Duration::from_secs(effective), note)
+            }
+        };
         let sandbox_tmp = ensure_sandbox_tmp_dir(&self.policy.root)?;
         let (cmd, job_cgroup) = prepare_sandboxed_shell_command_with_cgroup(
             &self.policy.sandbox,
@@ -2202,14 +2266,17 @@ impl WorkspaceTools {
             &args.command,
         )?;
         let (code, stdout, stderr) =
-            self.exec_bounded_raw_with_cgroup(cmd, "shell command", job_cgroup)?;
+            self.exec_bounded_raw_with_cgroup(cmd, "shell command", job_cgroup, timeout)?;
         self.clear_seen_reads();
-        let combined = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        let mut combined = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        if let Some(note) = clamp_note {
+            combined.push_str(&format!("\n[timeout] {note}"));
+        }
         Ok(truncate_utf8(&combined, self.policy.max_output_bytes))
     }
 
     fn exec_bounded_raw(&self, cmd: Command, label: &str) -> Result<(i32, String, String), String> {
-        self.exec_bounded_raw_with_cgroup(cmd, label, None)
+        self.exec_bounded_raw_with_cgroup(cmd, label, None, self.policy.command_timeout)
     }
 
     fn exec_bounded_raw_with_cgroup(
@@ -2217,6 +2284,7 @@ impl WorkspaceTools {
         mut cmd: Command,
         label: &str,
         job_cgroup: Option<JobCgroup>,
+        timeout: Duration,
     ) -> Result<(i32, String, String), String> {
         cmd.current_dir(clean_process_path(&self.policy.root))
             .stdout(Stdio::piped())
@@ -2230,7 +2298,7 @@ impl WorkspaceTools {
             ProcessJob::assign_with_cgroup(&child, self.policy.sandbox.limits(), job_cgroup);
         let out_handle = read_pipe_capped(child.stdout.take(), self.policy.max_output_bytes);
         let err_handle = read_pipe_capped(child.stderr.take(), self.policy.max_output_bytes);
-        let deadline = Instant::now() + self.policy.command_timeout;
+        let deadline = Instant::now() + timeout;
 
         let status = loop {
             match child.try_wait() {
@@ -2258,10 +2326,7 @@ impl WorkspaceTools {
                         if cancelled {
                             return Err(format!("{label} cancelled"));
                         }
-                        return Err(format!(
-                            "{label} timed out after {:?}",
-                            self.policy.command_timeout
-                        ));
+                        return Err(format!("{label} timed out after {timeout:?}"));
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -2696,6 +2761,8 @@ struct GlobFilesArgs {
 #[derive(Deserialize)]
 struct ShellExecArgs {
     command: String,
+    #[serde(default)]
+    timeout_s: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]

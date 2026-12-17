@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use onyx_core::{EventBus, GraphView, IngressEvent, OnyxEvent, PlatformDriver, SurfaceBinding};
 
+use crate::meter::METER_SOURCE;
 use crate::policy::{AgentView, PendingApproval, agent_view};
 use crate::reply::{REPLY_SOURCE, Reply};
 use crate::util::{int, text};
@@ -89,6 +90,13 @@ pub fn pending_tool_calls(
 /// Devolver `None` deja la petición sin respuesta (el agente acabará en timeout).
 pub trait Responder {
     fn respond(&mut self, request: &AgentView) -> Option<Reply>;
+
+    /// Raw ingress events produced by the responder (e.g. the per-turn meter
+    /// report). `RecordingBridge` pushes them to the bus and records them in
+    /// the transcript (`ONYXTR2` tag 2) so replay applies the same state.
+    fn take_ingress_events(&mut self) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
 }
 
 impl<F: FnMut(&AgentView) -> Option<Reply>> Responder for F {
@@ -100,6 +108,10 @@ impl<F: FnMut(&AgentView) -> Option<Reply>> Responder for F {
 impl Responder for Box<dyn Responder> {
     fn respond(&mut self, request: &AgentView) -> Option<Reply> {
         (**self).respond(request)
+    }
+
+    fn take_ingress_events(&mut self) -> Vec<(String, Vec<u8>)> {
+        (**self).take_ingress_events()
     }
 }
 
@@ -117,6 +129,14 @@ pub struct LoggedCommand {
     pub command: String,
 }
 
+/// Meter ingress (`IngressEvent::Raw` with source [`crate::METER_SOURCE`])
+/// recorded with its `poll` so replay produces the same meter lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggedMeter {
+    pub poll: u64,
+    pub bytes: Vec<u8>,
+}
+
 /// Transcripción de una ejecución: lo único que hace falta para reproducirla
 /// además del estado inicial y la semilla.
 ///
@@ -125,6 +145,7 @@ pub struct LoggedCommand {
 pub struct Transcript {
     pub entries: Vec<Logged>,
     pub commands: Vec<LoggedCommand>,
+    pub meters: Vec<LoggedMeter>,
 }
 
 const MAGIC_V1: &[u8] = b"ONYXTR1\n";
@@ -132,7 +153,7 @@ const MAGIC_V2: &[u8] = b"ONYXTR2\n";
 
 impl Transcript {
     pub fn to_bytes(&self) -> Vec<u8> {
-        if self.commands.is_empty() {
+        if self.commands.is_empty() && self.meters.is_empty() {
             let mut out = MAGIC_V1.to_vec();
             for e in &self.entries {
                 let body = e.reply.to_bytes();
@@ -147,13 +168,18 @@ impl Transcript {
         let mut out = MAGIC_V2.to_vec();
         let mut ei = 0usize;
         let mut ci = 0usize;
-        while ei < self.entries.len() || ci < self.commands.len() {
-            let take_cmd = match (self.entries.get(ei), self.commands.get(ci)) {
-                (Some(e), Some(c)) => c.poll <= e.poll,
-                (None, Some(_)) => true,
-                _ => false,
-            };
-            if take_cmd {
+        let mut mi = 0usize;
+        while ei < self.entries.len() || ci < self.commands.len() || mi < self.meters.len() {
+            let next_poll = [
+                self.entries.get(ei).map(|e| e.poll),
+                self.commands.get(ci).map(|c| c.poll),
+                self.meters.get(mi).map(|m| m.poll),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("at least one record remains");
+            if self.commands.get(ci).is_some_and(|c| c.poll == next_poll) {
                 let c = &self.commands[ci];
                 let body = c.command.as_bytes();
                 let len = u32::try_from(body.len()).expect("command exceeds 4 GiB");
@@ -162,7 +188,7 @@ impl Transcript {
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(body);
                 ci += 1;
-            } else {
+            } else if self.entries.get(ei).is_some_and(|e| e.poll == next_poll) {
                 let e = &self.entries[ei];
                 let body = e.reply.to_bytes();
                 let len = u32::try_from(body.len()).expect("reply exceeds 4 GiB");
@@ -171,6 +197,14 @@ impl Transcript {
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(&body);
                 ei += 1;
+            } else {
+                let m = &self.meters[mi];
+                let len = u32::try_from(m.bytes.len()).expect("meter exceeds 4 GiB");
+                out.push(2);
+                out.extend_from_slice(&m.poll.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&m.bytes);
+                mi += 1;
             }
         }
         out
@@ -180,6 +214,7 @@ impl Transcript {
         if let Some(mut rest) = bytes.strip_prefix(MAGIC_V2) {
             let mut entries = Vec::new();
             let mut commands = Vec::new();
+            let mut meters = Vec::new();
             let mut last_poll = 0u64;
             while !rest.is_empty() {
                 if rest.len() < 13 {
@@ -210,11 +245,19 @@ impl Transcript {
                             command: cmd.to_string(),
                         });
                     }
+                    2 => meters.push(LoggedMeter {
+                        poll,
+                        bytes: rest[..len].to_vec(),
+                    }),
                     _ => return Err("unknown transcript record tag".into()),
                 }
                 rest = &rest[len..];
             }
-            return Ok(Self { entries, commands });
+            return Ok(Self {
+                entries,
+                commands,
+                meters,
+            });
         }
 
         let mut rest = bytes.strip_prefix(MAGIC_V1).ok_or("not a transcript")?;
@@ -244,6 +287,7 @@ impl Transcript {
         Ok(Self {
             entries,
             commands: Vec::new(),
+            meters: Vec::new(),
         })
     }
 }
@@ -312,6 +356,7 @@ struct RecordingBus<'a> {
     poll: u64,
     entries: &'a mut Vec<Logged>,
     commands: &'a mut Vec<LoggedCommand>,
+    meters: &'a mut Vec<LoggedMeter>,
 }
 
 impl EventBus for RecordingBus<'_> {
@@ -327,6 +372,12 @@ impl EventBus for RecordingBus<'_> {
                         reply,
                     });
                 }
+            }
+            OnyxEvent::Ingress(IngressEvent::Raw { source, bytes }) if source == METER_SOURCE => {
+                self.meters.push(LoggedMeter {
+                    poll: self.poll,
+                    bytes: bytes.clone(),
+                });
             }
             OnyxEvent::Ingress(IngressEvent::Command(cmd)) => {
                 self.commands.push(LoggedCommand {
@@ -356,8 +407,18 @@ impl<R: Responder> PlatformDriver for RecordingBridge<R> {
                 poll: self.polls,
                 entries: &mut self.transcript.entries,
                 commands: &mut self.transcript.commands,
+                meters: &mut self.transcript.meters,
             };
             inner.poll(&mut rec);
+        }
+        for (source, bytes) in self.responder.take_ingress_events() {
+            if source == METER_SOURCE {
+                self.transcript.meters.push(LoggedMeter {
+                    poll: self.polls,
+                    bytes: bytes.clone(),
+                });
+            }
+            bus.push(OnyxEvent::Ingress(IngressEvent::Raw { source, bytes }));
         }
         for reply in self.queued.drain(..) {
             bus.push(reply.to_event());
@@ -416,9 +477,11 @@ impl<R: Responder> PlatformDriver for RecordingBridge<R> {
 pub struct ReplayBridge {
     transcript: Vec<Logged>,
     commands: Vec<LoggedCommand>,
+    meters: Vec<LoggedMeter>,
     inner: Option<Box<dyn PlatformDriver>>,
     cursor: usize,
     cmd_cursor: usize,
+    meter_cursor: usize,
     polls: u64,
 }
 
@@ -427,9 +490,11 @@ impl ReplayBridge {
         Self {
             transcript: transcript.entries,
             commands: transcript.commands,
+            meters: transcript.meters,
             inner: None,
             cursor: 0,
             cmd_cursor: 0,
+            meter_cursor: 0,
             polls: 0,
         }
     }
@@ -447,12 +512,15 @@ impl ReplayBridge {
         self.polls = poll;
         self.cursor = self.transcript.partition_point(|entry| entry.poll < poll);
         self.cmd_cursor = self.commands.partition_point(|cmd| cmd.poll < poll);
+        self.meter_cursor = self.meters.partition_point(|m| m.poll < poll);
         self
     }
 
     /// Cuántas entradas grabadas (respuestas y comandos) quedan sin reinyectar.
     pub fn remaining(&self) -> usize {
-        (self.transcript.len() - self.cursor) + (self.commands.len() - self.cmd_cursor)
+        (self.transcript.len() - self.cursor)
+            + (self.commands.len() - self.cmd_cursor)
+            + (self.meters.len() - self.meter_cursor)
     }
 }
 
@@ -460,6 +528,16 @@ impl PlatformDriver for ReplayBridge {
     fn poll(&mut self, bus: &mut dyn EventBus) {
         if let Some(inner) = self.inner.as_mut() {
             inner.poll(bus);
+        }
+        while let Some(meter) = self.meters.get(self.meter_cursor) {
+            if meter.poll != self.polls {
+                break;
+            }
+            bus.push(OnyxEvent::Ingress(IngressEvent::Raw {
+                source: METER_SOURCE.to_string(),
+                bytes: meter.bytes.clone(),
+            }));
+            self.meter_cursor += 1;
         }
         while let Some(cmd) = self.commands.get(self.cmd_cursor) {
             if cmd.poll != self.polls {

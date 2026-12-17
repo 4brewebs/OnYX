@@ -40,7 +40,8 @@ use gemini::{
 };
 use llm_driver::DynamicLlmDriver;
 use llm_profile::{
-    LlmConfig, LlmProfileHandle, LlmProvider, LlmTimeouts, ResolvedLlmTarget, validate_api_base,
+    LlmConfig, LlmHarness, LlmProfileHandle, LlmProvider, LlmTimeouts, ResolvedLlmTarget,
+    validate_api_base,
 };
 use onyx_soul_agents::{
     AgentConfig, AgentView, HeadlessDriver, RecordingBridge, ReplayBridge, Reply, Responder,
@@ -677,7 +678,7 @@ fn help_text() -> String {
 
 OPTIONS:
   -w, --workspace <dir>    Target workspace directory (default: current working directory)
-      --provider <name>    LLM backend: `gemini` (default), `openai` (OpenAI-compatible / Ollama / vLLM / LM Studio) or `anthropic` (native Messages API)
+      --provider <name>    LLM backend: `gemini` (headless default), `openai` (OpenAI-compatible / Ollama / vLLM / LM Studio) or `anthropic` (native Messages API). Interactive `chat`/`serve` with no provider flag, no available `[[llm_profiles]]` profile and no credentials start `unconfigured` (0 network calls) and configure via `/llm` or `POST /api/v1/llm/config`
       --model <name>       Model name (defaults: Gemini `__GEMINI_MODEL__`, OpenAI `__OPENAI_MODEL__`, Anthropic `__ANTHROPIC_MODEL__`)
       --effort <level>     Reasoning/thinking effort: `low`, `medium`, or `high` (or `ONYX_EFFORT`); for `anthropic` it maps to a thinking budget (low 2048 / medium 8192 / high 16384) when no explicit budget is set
       --thinking-budget <n>
@@ -692,7 +693,7 @@ OPTIONS:
       --behind-tls         A TLS-terminating reverse proxy sits in front: enables exposed/secure mode (HSTS, `__Host-`/`Secure` cookies, `https` links) without trusting `X-Forwarded-Proto`
       --allowed-hosts <a,b>
                            Strict allowlist (opt-in) of accepted `Host` header values; a missing or foreign `Host` is rejected with `421 Misdirected Request`
-      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `shell_exec`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
+      --auto-approve       Skip interactive approval prompts for mutating tools (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_*`; `deny` rules in `.onyx/config.toml` still apply and sandbox elevates to `workspace-write` + `offline` unless `--sandbox off`). Refused at startup when the active sandbox does not isolate FS/network (Windows `win32-job` driver), unless `--allow-unconfined-auto-approve`
       --allow-unconfined-auto-approve
                            Explicit opt-out (issue-43): allow `--auto-approve` even when the effective sandbox does not provide kernel FS/network isolation (e.g. Windows `workspace-write` with `win32-job`, badge `env+job (no-FS)`). Without it, startup is refused on that combination
       --ignore-deny        Explicitly bypass `[permissions].deny` rules loaded from `.onyx/config.toml`
@@ -770,6 +771,7 @@ TUI CONTROLS & SLASH COMMANDS (chat):
   /trust [status|revoke]   Approve, inspect, or revoke Workspace Trust for the current workspace
   /mode [plan|build|explore]
                            Switch or toggle workspace mode
+  /llm (alias /setup)      Open the local LLM setup overlay (provider, model, api_base, effort, RAM-only API key); opens automatically while `unconfigured`
   /profile [id]             List LLM profiles or switch to a registered one (`[[llm_profiles]]`)
   /provider <gemini|openai|anthropic>
                           Hot-swap the LLM provider without restarting the session
@@ -938,6 +940,7 @@ fn resolve_llm_config(
             };
             Ok(LlmConfig {
                 provider,
+                harness: LlmHarness::Classic,
                 api_key,
                 model,
                 effort,
@@ -980,6 +983,7 @@ fn resolve_llm_config(
                 .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string());
             Ok(LlmConfig {
                 provider,
+                harness: LlmHarness::Classic,
                 api_key,
                 model,
                 effort,
@@ -1019,6 +1023,7 @@ fn resolve_llm_config(
                 .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.to_string());
             Ok(LlmConfig {
                 provider,
+                harness: LlmHarness::Classic,
                 api_key,
                 model,
                 effort,
@@ -1238,13 +1243,14 @@ fn resolve_replay_llm_config(cli: &CliArgs) -> Result<LlmConfig, Box<dyn std::er
     };
     Ok(LlmConfig {
         provider,
+        harness: LlmHarness::Classic,
         api_key: String::new(),
         model,
         effort,
         thinking_budget: None,
         api_base,
         project_instructions: String::new(),
-        // Replay: 0 llamadas HTTP — los timeouts no aplican.
+        // Replay: 0 llamadas HTTP - los timeouts no aplican.
         timeouts: LlmTimeouts::default(),
     })
 }
@@ -1262,6 +1268,7 @@ fn build_sync_responder(
                 .with_api_base(llm.api_base.clone())
                 .with_project_instructions(llm.project_instructions.clone())
                 .with_context_config(ctx_cfg)
+                .with_harness(llm.harness)
                 .with_effort(llm.effort)
                 .with_llm_timeouts(llm.timeouts)
                 .with_external_driver_ids(driver_ids.to_vec())
@@ -1276,6 +1283,7 @@ fn build_sync_responder(
                 .with_api_base(llm.api_base.clone())
                 .with_project_instructions(llm.project_instructions.clone())
                 .with_context_config(ctx_cfg)
+                .with_harness(llm.harness)
                 .with_effort(llm.effort)
                 .with_llm_timeouts(llm.timeouts)
                 .with_external_driver_ids(driver_ids.to_vec())
@@ -1290,6 +1298,7 @@ fn build_sync_responder(
                 .with_api_base(llm.api_base.clone())
                 .with_project_instructions(llm.project_instructions.clone())
                 .with_context_config(ctx_cfg)
+                .with_harness(llm.harness)
                 .with_effort(llm.effort)
                 .with_thinking_budget(llm.thinking_budget)
                 .with_llm_timeouts(llm.timeouts)
@@ -1308,6 +1317,7 @@ fn build_sync_responder(
 fn llm_config_from_target(target: &ResolvedLlmTarget) -> LlmConfig {
     LlmConfig {
         provider: target.provider,
+        harness: target.harness,
         api_key: target.api_key.clone(),
         model: target.model.clone(),
         effort: target.effort,
@@ -2346,6 +2356,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .sandbox
             .elevate_for_auto_approve(cli.sandbox_mode.is_some());
     }
+    // proposal1 D-6: validate once after applying profile + CLI flags, before
+    // any agent starts (command timeout bound and free harness sandbox rule).
+    if let Err(err) = policy.validate() {
+        return Err(err.to_string().into());
+    }
     // `issue-43`: en Windows el driver `Win32Job` degrada `workspace-write`
     // (el modo por defecto) a `env_clear` + Job Objects **sin** aislamiento de
     // filesystem/red a nivel kernel (badge `env+job (no-FS)`). Con esa
@@ -2940,6 +2955,7 @@ mod tests {
             effort: Some("low".to_string()),
             api_base: Some("http://localhost:11434/v1".to_string()),
             api_key_env: None,
+            harness: "classic".to_string(),
         }];
         let (cfg, _timeouts, _instr) =
             resolve_llm_config_interactive(&cli, &cli.workspace, &profiles).unwrap();
@@ -3393,6 +3409,7 @@ mod tests {
 
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -3409,6 +3426,7 @@ mod tests {
                 effort: None,
                 api_base: None,
                 api_key_env: Some(fast_key_env.to_string()),
+                harness: "classic".to_string(),
             },
             onyx_workspace::LlmProfileConfig {
                 id: "oai".to_string(),
@@ -3417,6 +3435,7 @@ mod tests {
                 effort: None,
                 api_base: None,
                 api_key_env: Some(oai_key_env.to_string()),
+                harness: "classic".to_string(),
             },
         ];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
@@ -3556,6 +3575,7 @@ mod tests {
         let cfg = AgentConfig::default();
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -3571,6 +3591,7 @@ mod tests {
             effort: None,
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
+            harness: "classic".to_string(),
         }];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
         let telemetry = SessionTelemetryHandle::new("gemini-4-hydrogen", false);
@@ -3680,6 +3701,7 @@ mod tests {
         }
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "live-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -3695,6 +3717,7 @@ mod tests {
             effort: None,
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
+            harness: "classic".to_string(),
         }];
 
         // Sesión en vivo: `/effort high` → `/profile fast` → `/effort` (vuelve a auto).
@@ -3736,6 +3759,7 @@ mod tests {
         // el mismo `ws.llm.*` y la asignación EAV sea idéntica.
         let replay_startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: LlmHarness::Classic,
             api_key: "replay-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
@@ -4202,6 +4226,8 @@ mod tests {
             "/compact",
             "/mode",
             "/new",
+            "/llm",
+            "/setup",
             "Tab",
             "PgUp",
             "PROJECT INSTRUCTIONS, SKILLS & SIDE PANELS:",

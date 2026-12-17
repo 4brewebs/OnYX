@@ -15,12 +15,11 @@ use onyx_workspace::{ToolSchema, WorkspaceTools};
 use serde_json::{Value as JsonValue, json};
 
 use crate::context::{
-    ProjectedTurn, ReasoningEffort, SessionTelemetryHandle, TieredContextConfig,
-    extract_openai_usage, project_memory,
+    MeterSink, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle, TieredContextConfig,
+    append_meter_line, build_meter_report, extract_openai_usage, meter_line_for, project_memory,
 };
 use crate::gemini::{
     PendingCallQueue, QueuedToolCall, StreamPreviewHandle, next_queued_call, push_queued_calls,
-    system_instruction_text,
 };
 
 use crate::llm_profile::{LlmTimeouts, api_base_host, is_loopback_host};
@@ -46,6 +45,23 @@ pub(crate) struct OpenAiSharedState {
     pub(crate) mcp_schemas: Arc<Vec<ToolSchema>>,
     /// `FIX-02`: timeouts HTTP de las llamadas al proveedor (connect/read).
     pub(crate) timeouts: LlmTimeouts,
+    /// proposal1 D-4: deterministic per-turn meter sink.
+    pub(crate) meter_sink: Option<MeterSink>,
+    /// proposal1 D-4: sync responder meter outbox.
+    pub(crate) meter_outbox: Arc<std::sync::Mutex<Vec<onyx_soul_agents::MeterReport>>>,
+    /// proposal1 D-6: selected harness variant.
+    pub(crate) harness: crate::llm_profile::LlmHarness,
+}
+
+impl OpenAiSharedState {
+    pub(crate) fn enable_meter_outbox(&mut self) {
+        let outbox = Arc::clone(&self.meter_outbox);
+        self.meter_sink = Some(Arc::new(move |report| {
+            if let Ok(mut guard) = outbox.lock() {
+                guard.push(report);
+            }
+        }));
+    }
 }
 
 fn tool_call_args_as_string(raw: &JsonValue) -> String {
@@ -62,6 +78,7 @@ fn tool_call_args_as_string(raw: &JsonValue) -> String {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_openai_request_body(
     req: &AgentView,
@@ -73,11 +90,38 @@ pub(crate) fn build_openai_request_body(
     driver_ids: &[String],
     mcp_schemas: &[ToolSchema],
 ) -> JsonValue {
-    let projected = project_memory(&req.goal, &req.memory, &budget);
+    build_openai_request_body_with_harness(
+        req,
+        model,
+        budget,
+        project_instructions,
+        effort,
+        stream,
+        driver_ids,
+        mcp_schemas,
+        crate::llm_profile::LlmHarness::Classic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_openai_request_body_with_harness(
+    req: &AgentView,
+    model: &str,
+    budget: TieredContextConfig,
+    project_instructions: &str,
+    effort: Option<ReasoningEffort>,
+    stream: bool,
+    driver_ids: &[String],
+    mcp_schemas: &[ToolSchema],
+    harness: crate::llm_profile::LlmHarness,
+) -> JsonValue {
+    let mut projected = project_memory(&req.goal, &req.memory, &budget);
+    let meter = meter_line_for(req, &projected, model);
+    append_meter_line(&mut projected.turns, &meter);
     let mut messages = Vec::with_capacity(projected.turns.len() + 1);
     messages.push(json!({
         "role": "system",
-        "content": system_instruction_text(project_instructions)
+        "content": crate::gemini::system_instruction_text_for(harness, project_instructions)
     }));
 
     for turn in projected.turns {
@@ -152,7 +196,7 @@ pub(crate) fn build_openai_request_body(
                 name,
                 reason,
             } => {
-                let msg_text = format!("Tool call denied: {reason}. Adjust your plan.");
+                let msg_text = crate::context::format_tool_denied(&reason);
                 if let Some(cid) = call_id {
                     messages.push(json!({
                         "role": "tool",
@@ -170,39 +214,46 @@ pub(crate) fn build_openai_request_body(
         }
     }
 
-    let mut tools: Vec<JsonValue> =
+    let free = harness == crate::llm_profile::LlmHarness::Free;
+    let schemas = if free {
+        vec![WorkspaceTools::shell_exec_free_schema()]
+    } else {
         WorkspaceTools::schemas_with_subagents_and_drivers(true, driver_ids)
-            .into_iter()
-            .filter(|s| req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
-            .map(|s| {
-                let mut params = s.parameters;
-                lowercase_json_schema_types(&mut params);
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": s.name,
-                        "description": s.description,
-                        "parameters": params
-                    }
-                })
+    };
+    let mut tools: Vec<JsonValue> = schemas
+        .into_iter()
+        .filter(|s| free || req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
+        .map(|s| {
+            let mut params = s.parameters;
+            lowercase_json_schema_types(&mut params);
+            json!({
+                "type": "function",
+                "function": {
+                    "name": s.name,
+                    "description": s.description,
+                    "parameters": params
+                }
             })
-            .collect();
+        })
+        .collect();
     // `SDD-04 REQ-04.3`: tools MCP `mcp__*` (schemas del registro, filtradas por
     // los tools del spec; `type` normalizadas a minúsculas, que exige la API).
-    for s in mcp_schemas
-        .iter()
-        .filter(|s| req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
-    {
-        let mut params = s.parameters.clone();
-        lowercase_json_schema_types(&mut params);
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": s.name,
-                "description": s.description,
-                "parameters": params
-            }
-        }));
+    if !free {
+        for s in mcp_schemas
+            .iter()
+            .filter(|s| req.tools.iter().any(|t| t.as_str() == s.name.as_ref()))
+        {
+            let mut params = s.parameters.clone();
+            lowercase_json_schema_types(&mut params);
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": s.name,
+                    "description": s.description,
+                    "parameters": params
+                }
+            }));
+        }
     }
 
     let mut body = json!({
@@ -247,6 +298,7 @@ pub(crate) fn lowercase_json_schema_types(val: &mut JsonValue) {
 /// telemetría por la **llamada real** (`SDD-03` Fase 2: `record_turn_for` con el
 /// modelo/endpoint despachados, no los del handle, que pueden haber cambiado
 /// en caliente entre el despacho y la respuesta).
+#[cfg(test)]
 pub(crate) fn parse_openai_response(
     json: &JsonValue,
     agent: ConceptId,
@@ -256,9 +308,44 @@ pub(crate) fn parse_openai_response(
     model: &str,
     is_local_endpoint: bool,
 ) -> Reply {
+    parse_openai_response_with_meter(
+        json,
+        agent,
+        request,
+        pending_calls,
+        telemetry,
+        model,
+        is_local_endpoint,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_openai_response_with_meter(
+    json: &JsonValue,
+    agent: ConceptId,
+    request: u64,
+    pending_calls: &PendingCallQueue,
+    telemetry: Option<&SessionTelemetryHandle>,
+    model: &str,
+    is_local_endpoint: bool,
+    meter_sink: Option<&MeterSink>,
+    meter_elapsed_ms: Option<u64>,
+) -> Reply {
     if let Some(usage) = extract_openai_usage(json) {
         if let Some(tel) = telemetry {
             tel.record_turn_for(model, is_local_endpoint, usage);
+        }
+        if let (Some(sink), Some(elapsed_ms)) = (meter_sink, meter_elapsed_ms) {
+            sink(build_meter_report(
+                agent,
+                request,
+                model,
+                is_local_endpoint,
+                usage,
+                elapsed_ms,
+            ));
         }
     }
     let message = &json["choices"][0]["message"];
@@ -591,6 +678,7 @@ pub(crate) fn execute_openai_http(
     is_local_endpoint: bool,
 ) -> Reply {
     let timeouts = shared.timeouts;
+    let started = std::time::Instant::now();
     for attempt in 0..=MAX_TRANSIENT_RETRIES {
         let resp = match post_openai_json(url, api_key, &body, agent, request, timeouts) {
             Ok(r) => r,
@@ -617,7 +705,7 @@ pub(crate) fn execute_openai_http(
                 return Reply::fail(agent, request, format!("openai json error: {msg}"));
             }
         };
-        return parse_openai_response(
+        return parse_openai_response_with_meter(
             &json,
             agent,
             request,
@@ -625,6 +713,8 @@ pub(crate) fn execute_openai_http(
             shared.telemetry.as_ref(),
             model,
             is_local_endpoint,
+            shared.meter_sink.as_ref(),
+            Some(started.elapsed().as_millis() as u64),
         );
     }
     Reply::fail(agent, request, "openai request exhausted retries")
@@ -646,6 +736,7 @@ pub(crate) struct OpenAiStreamTarget<'a> {
 
 pub(crate) fn execute_openai_stream_http(target: OpenAiStreamTarget<'_>, body: JsonValue) -> Reply {
     let timeouts = target.shared.timeouts;
+    let started = std::time::Instant::now();
     for attempt in 0..=MAX_TRANSIENT_RETRIES {
         let resp = match post_openai_json(
             target.url,
@@ -697,7 +788,7 @@ pub(crate) fn execute_openai_stream_http(target: OpenAiStreamTarget<'_>, body: J
         if let Some(prev) = target.preview {
             prev.clear_for(target.agent.0, target.request);
         }
-        return parse_openai_response(
+        return parse_openai_response_with_meter(
             &json,
             target.agent,
             target.request,
@@ -705,6 +796,8 @@ pub(crate) fn execute_openai_stream_http(target: OpenAiStreamTarget<'_>, body: J
             target.shared.telemetry.as_ref(),
             target.model,
             target.is_local_endpoint,
+            target.shared.meter_sink.as_ref(),
+            Some(started.elapsed().as_millis() as u64),
         );
     }
     Reply::fail(
@@ -724,11 +817,13 @@ pub struct OpenAiResponder {
 
 impl OpenAiResponder {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        let mut shared = OpenAiSharedState::default();
+        shared.enable_meter_outbox();
         Self {
             api_key: api_key.into(),
             model: model.into(),
             api_base: DEFAULT_OPENAI_API_BASE.to_string(),
-            shared: OpenAiSharedState::default(),
+            shared,
         }
     }
 
@@ -762,6 +857,11 @@ impl OpenAiResponder {
         self
     }
 
+    pub fn with_harness(mut self, harness: crate::llm_profile::LlmHarness) -> Self {
+        self.shared.harness = harness;
+        self
+    }
+
     pub fn with_external_driver_ids(mut self, driver_ids: Vec<String>) -> Self {
         self.shared.driver_ids = driver_ids;
         self
@@ -781,13 +881,26 @@ impl OpenAiResponder {
 }
 
 impl Responder for OpenAiResponder {
+    fn take_ingress_events(&mut self) -> Vec<(String, Vec<u8>)> {
+        let reports = self
+            .shared
+            .meter_outbox
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        reports
+            .into_iter()
+            .map(|r| (onyx_soul_agents::METER_SOURCE.to_string(), r.encode()))
+            .collect()
+    }
+
     fn respond(&mut self, req: &AgentView) -> Option<Reply> {
         if let Some(queued_reply) = next_queued_call(&self.shared.pending_calls, req) {
             return Some(queued_reply);
         }
         let is_local = is_loopback_host(api_base_host(&self.api_base));
         let url = format!("{}/chat/completions", self.api_base);
-        let body = build_openai_request_body(
+        let body = build_openai_request_body_with_harness(
             req,
             &self.model,
             self.shared.context_config,
@@ -796,6 +909,7 @@ impl Responder for OpenAiResponder {
             false,
             &self.shared.driver_ids,
             &self.shared.mcp_schemas,
+            self.shared.harness,
         );
         Some(execute_openai_http(
             &url,
