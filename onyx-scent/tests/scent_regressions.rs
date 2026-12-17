@@ -65,6 +65,7 @@ fn set_mtime_old(path: &Path) {
 // ───────────── FIX-68: anidamiento profundo (proceso hijo) ─────────────
 
 const CHILD_ENV: &str = "FORJA_SCENT_DEPTH";
+const CHILD_LANG_ENV: &str = "FORJA_SCENT_LANG";
 
 /// Cuerpo que solo trabaja dentro del proceso hijo (con `FORJA_SCENT_DEPTH`); en una
 /// ejecución normal no hace nada.
@@ -74,22 +75,37 @@ fn deep_nesting_child_entrypoint() {
         return;
     };
     let depth: usize = depth.parse().unwrap();
+    let lang = std::env::var(CHILD_LANG_ENV).unwrap_or_else(|_| "rs".to_string());
     let dir = TempDir::new("deep");
-    let src = format!(
-        "fn f() {{ let x = {}1{}; }}\npub fn ok() {{}}\n",
-        "(".repeat(depth),
-        ")".repeat(depth)
-    );
-    fs::write(dir.path().join("a.rs"), src).unwrap();
+    let (file_name, src) = match lang.as_str() {
+        "js" => (
+            "a.js",
+            format!(
+                "const x = {}1{};\nfunction ok() {{}}\n",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            ),
+        ),
+        _ => (
+            "a.rs",
+            format!(
+                "fn f() {{ let x = {}1{}; }}\npub fn ok() {{}}\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            ),
+        ),
+    };
+    fs::write(dir.path().join(file_name), src).unwrap();
     let mut idx = WorkspaceIndex::new();
     // `Ok` o `Err` acotado: ambos valen; lo único prohibido es abortar.
     let r = idx.index_workspace(dir.path());
-    println!("FORJA depth={depth} result_ok={}", r.is_ok());
+    println!("FORJA depth={depth} lang={lang} result_ok={}", r.is_ok());
 }
 
-/// Relanza este binario con solo `deep_nesting_child_entrypoint` y pila de 8 MiB (la de
-/// los criterios de aceptación). Devuelve (éxito, stderr).
-fn run_deep_child(depth: usize) -> (bool, String) {
+/// Relanza este binario con solo `deep_nesting_child_entrypoint` y la pila real del hilo
+/// principal de Windows (`1 MiB` vía `RUST_MIN_STACK`; el hilo de test por defecto tiene
+/// más y ocultaba el stack overflow de `visit_ts_js`). Devuelve (éxito, stderr).
+fn run_deep_child_lang(depth: usize, lang: &str) -> (bool, String) {
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
             "deep_nesting_child_entrypoint",
@@ -98,7 +114,8 @@ fn run_deep_child(depth: usize) -> (bool, String) {
             "--test-threads=1",
         ])
         .env(CHILD_ENV, depth.to_string())
-        .env("RUST_MIN_STACK", "8388608")
+        .env(CHILD_LANG_ENV, lang)
+        .env("RUST_MIN_STACK", "1048576")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -108,15 +125,31 @@ fn run_deep_child(depth: usize) -> (bool, String) {
         "child printed a result but failed: {stderr}"
     );
     (
-        out.status.success() && stdout.contains(&format!("FORJA depth={depth}")),
+        out.status.success() && stdout.contains(&format!("FORJA depth={depth} lang={lang}")),
         stderr,
     )
+}
+
+fn run_deep_child(depth: usize) -> (bool, String) {
+    run_deep_child_lang(depth, "rs")
 }
 
 #[test]
 fn moderate_nesting_indexes_without_abort_in_child_process() {
     let (ok, stderr) = run_deep_child(200);
-    assert!(ok, "depth 200 must not abort: {stderr}");
+    assert!(ok, "depth 200 must not abort with 1 MiB stack: {stderr}");
+}
+
+#[test]
+fn deep_js_nesting_does_not_overflow_1mib_stack() {
+    for depth in [200, 2_000] {
+        let (ok, stderr) = run_deep_child_lang(depth, "js");
+        assert!(
+            ok,
+            "JS depth {depth} aborted with 1 MiB stack: {}",
+            stderr.lines().rev().take(3).collect::<Vec<_>>().join(" / ")
+        );
+    }
 }
 
 #[test]
@@ -485,6 +518,25 @@ fn nested_dirs_named_target_or_node_modules_are_indexed() {
     let mut idx = WorkspaceIndex::new();
     let stats = idx.index_workspace(dir.path()).unwrap();
     assert_eq!(stats.total_files, 2, "{}", outline(&idx));
+}
+
+#[test]
+fn generated_mdbook_book_dir_is_not_indexed() {
+    let dir = TempDir::new("ignored_docs_book");
+    fs::create_dir_all(dir.path().join("docs/book")).unwrap();
+    fs::write(
+        dir.path().join("docs/book/searchindex.js"),
+        "function generated() {}\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("docs/manual.md"), "# manual\n").unwrap();
+    fs::write(dir.path().join("lib.rs"), "pub fn real() {}\n").unwrap();
+    let mut idx = WorkspaceIndex::new();
+    let stats = idx.index_workspace(dir.path()).unwrap();
+    assert_eq!(stats.total_files, 1, "{}", outline(&idx));
+    let out = outline(&idx);
+    assert!(out.contains("real"), "{out}");
+    assert!(!out.contains("generated"), "{out}");
 }
 
 // ───────────── FIX-80: caché falsificada con checksum válido ─────────────

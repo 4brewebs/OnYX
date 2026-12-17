@@ -93,7 +93,12 @@ fn path_looks_like_test(path: &str) -> bool {
 
 /// Tope de profundidad del recorrido AST: evita desbordar la pila con anidamientos
 /// patológicos (~20 000 paréntesis) sin afectar código normal.
-const MAX_VISIT_DEPTH: usize = 256;
+///
+/// En builds debug `visit_ts_js` reserva ~6 KiB por nivel; el hilo principal de
+/// Windows tiene 1 MiB (y `serve` ya consume ~250 KiB antes de llegar al parser),
+/// así que 256 niveles desbordaban antes de alcanzar el tope. 64 deja margen
+/// holgado en debug y solo trunca anidamientos patológicos.
+const MAX_VISIT_DEPTH: usize = 64;
 
 /// Parses `source` for `lang`, extracting symbols, compact signatures, line ranges,
 /// call edges, and type/trait references.

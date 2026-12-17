@@ -21,6 +21,9 @@ const IGNORED_DIRS: &[&str] = &[
     "__pycache__",
     ".next",
 ];
+/// Generated output directories that may contain huge single-file JS bundles
+/// (e.g. mdBook's `searchindex.js`). Skipped at any depth relative to root.
+const IGNORED_GENERATED_DIR: [&str; 2] = ["docs", "book"];
 const MAX_MULTI_TARGET_MATCHES: usize = 6;
 /// Fast-path anti-racy: solo se puede saltar `fs::read` + `blake3` (stat-only hit) cuando el
 /// `mtime` es idéntico al validado Y el archivo tiene ≥ 2 s de antigüedad (las ediciones
@@ -850,6 +853,9 @@ fn collect_files_sorted(
                     continue;
                 }
             }
+            if is_ignored_generated_dir(root, &path) {
+                continue;
+            }
             collect_files_sorted(root, &path, out)?;
         } else if meta.is_file() {
             if let Some(item) = supported_rel_file(root, &path)? {
@@ -858,6 +864,25 @@ fn collect_files_sorted(
         }
     }
     Ok(())
+}
+
+fn is_ignored_generated_dir(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = rel.components();
+    matches!(
+        (
+            components.next(),
+            components.next(),
+            components.next()
+        ),
+        (
+            Some(Component::Normal(first)),
+            Some(Component::Normal(second)),
+            None
+        ) if first == IGNORED_GENERATED_DIR[0] && second == IGNORED_GENERATED_DIR[1]
+    )
 }
 
 fn supported_rel_file(
