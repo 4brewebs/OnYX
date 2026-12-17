@@ -82,6 +82,12 @@ pub struct Vocab {
     pub timeout: Attr,
     pub born: Attr,
     pub result: Attr,
+    /// proposal2 D-7: active harness mode (`guided` | `classic` | `free`).
+    pub harness: Attr,
+    /// proposal2 D-6: guided phase (`localise` | `repair` | `validate`).
+    pub phase: Attr,
+    /// Event payload key for `AgentHarnessSet.mode`.
+    pub mode: Attr,
     pub mem_count: Attr,
     /// Solo viaja en el evento de spawn: nombres de herramienta separados por coma.
     pub tools_csv: Attr,
@@ -145,6 +151,8 @@ pub struct Vocab {
     pub ev_memory_edit: Attr,
     /// proposal1 D-3: `AgentMemoryRevert { agent, to_rev }` domain event.
     pub ev_memory_revert: Attr,
+    /// proposal2 D-7: `AgentHarnessSet { agent, mode }` domain event.
+    pub ev_harness_set: Attr,
 
     // Claves de `DomainEvent::data`.
     pub request: Attr,
@@ -185,6 +193,9 @@ impl Vocab {
             timeout: a("timeout"),
             born: a("born"),
             result: a("result"),
+            harness: a("harness"),
+            phase: a("phase"),
+            mode: a("mode"),
             mem_count: a("mem_count"),
             tools_csv: a("tools_csv"),
             approval_tools_csv: a("approval_tools_csv"),
@@ -230,6 +241,7 @@ impl Vocab {
             ev_begin_rejected: a("ev.execution_rejected"),
             ev_memory_edit: a("ev.memory_edit"),
             ev_memory_revert: a("ev.memory_revert"),
+            ev_harness_set: a("ev.harness_set"),
 
             request: a("request"),
             call_id: a("call_id"),

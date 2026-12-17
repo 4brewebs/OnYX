@@ -82,7 +82,7 @@ pub use trust::{
 };
 pub use verify::{
     IMPACTED_TEST_MAX_HOPS, VERIFY_DIAGNOSTIC_CAP_BYTES, VERIFY_MAX_SECS_DEFAULT, VerifyConfig,
-    VerifyPatch, VerifyRule, run_verify_on_edit,
+    VerifyPatch, VerifyRule, run_verify_all_rules, run_verify_on_edit,
 };
 pub use worktree::{
     ExternalDriverConfig, GitVersion, MIN_GIT_VERSION, ONYX_WT_DIR_ENV, PromptTransport,

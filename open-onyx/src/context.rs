@@ -893,12 +893,35 @@ pub fn project_memory(
     memory: &[(String, String)],
     cfg: &TieredContextConfig,
 ) -> ProjectedMemory {
-    project_memory_with_offset(goal, memory, cfg, 0, true, None)
+    project_memory_with_offset(goal, memory, cfg, 0, true, None, None)
 }
 
 /// Proyecta la memoria de un `AgentView` usando los tokens reportados por el
 /// proveedor en el último turno para decidir la auto-compactación (proposal2 D-2).
+#[allow(dead_code)]
 pub fn project_memory_for_view(req: &AgentView, cfg: &TieredContextConfig) -> ProjectedMemory {
+    let harness = view_harness(req, crate::llm_profile::LlmHarness::Classic);
+    project_memory_for_view_with_harness(req, cfg, harness)
+}
+
+/// Proyecta la memoria para la variante de harness efectiva: en `free` solo se
+/// ofrece `shell_exec`; en `classic`/`guided`, las herramientas declaradas por el
+/// agente. Las llamadas antiguas a herramientas no ofrecidas se renderizan como
+/// texto plano sin tocar la memoria del grafo (proposal2 D-7).
+pub fn project_memory_for_view_with_harness(
+    req: &AgentView,
+    cfg: &TieredContextConfig,
+    harness: crate::llm_profile::LlmHarness,
+) -> ProjectedMemory {
+    let offered: Option<Vec<String>> = if harness == crate::llm_profile::LlmHarness::Free {
+        Some(vec!["shell_exec".to_string()])
+    } else if req.tools.is_empty() {
+        // Legacy/synthetic views without an explicit tool list keep their
+        // historical projection (no filtering).
+        None
+    } else {
+        Some(req.tools.clone())
+    };
     project_memory_with_offset(
         &req.goal,
         &req.memory,
@@ -906,6 +929,7 @@ pub fn project_memory_for_view(req: &AgentView, cfg: &TieredContextConfig) -> Pr
         0,
         true,
         view_reported_context_tokens(req),
+        offered.as_deref(),
     )
 }
 
@@ -916,6 +940,7 @@ fn project_memory_with_offset(
     base_call_offset: usize,
     include_goal: bool,
     reported_tokens: Option<u64>,
+    offered_tools: Option<&[String]>,
 ) -> ProjectedMemory {
     let compact_pos = memory
         .iter()
@@ -948,6 +973,7 @@ fn project_memory_with_offset(
     let superseded = find_superseded_reads(active_slice);
     let mut observe_meta: Vec<(usize, String, String, String)> = Vec::new();
     let mut last_tool: Option<(String, String, String)> = None;
+    let mut unoffered_tool: Option<String> = None;
 
     for (mem_idx, (kind, text)) in active_slice.iter().enumerate() {
         match kind.as_str() {
@@ -971,6 +997,23 @@ fn project_memory_with_offset(
                     None => (text.as_str(), "{}"),
                 };
                 let args_norm = if args.trim().is_empty() { "{}" } else { args };
+                let is_offered = offered_tools
+                    .map(|tools| tools.iter().any(|t| t == tool))
+                    .unwrap_or(true);
+                if !is_offered {
+                    last_tool = None;
+                    unoffered_tool = Some(tool.to_string());
+                    let line = if args_norm == "{}" {
+                        tool.to_string()
+                    } else {
+                        format!("{tool} {args_norm}")
+                    };
+                    turns.push(ProjectedTurn::AssistantText(format!(
+                        "[past tool call] {line}"
+                    )));
+                    call_index += 1;
+                    continue;
+                }
                 let call_id = format!("call_{call_index}");
                 last_tool = Some((tool.to_string(), call_id.clone(), args_norm.to_string()));
                 turns.push(ProjectedTurn::ToolCall {
@@ -982,7 +1025,11 @@ fn project_memory_with_offset(
                 call_index += 1;
             }
             "observe" => {
-                if let Some((name, call_id, call_args)) = last_tool.take() {
+                if let Some(tool) = unoffered_tool.take() {
+                    turns.push(ProjectedTurn::User(format!(
+                        "[past tool result: {tool}]\n{text}"
+                    )));
+                } else if let Some((name, call_id, call_args)) = last_tool.take() {
                     if let Some(sup_path) = superseded.get(&mem_idx) {
                         let marker = format!(
                             "[superseded: prior fs_read of `{sup_path}` was invalidated by a subsequent edit]"
@@ -1013,7 +1060,11 @@ fn project_memory_with_offset(
                 }
             }
             "tool_error" => {
-                if let Some((name, call_id, _)) = last_tool.take() {
+                if let Some(tool) = unoffered_tool.take() {
+                    turns.push(ProjectedTurn::User(format!(
+                        "[past tool error: {tool}]\n{text}"
+                    )));
+                } else if let Some((name, call_id, _)) = last_tool.take() {
                     turns.push(ProjectedTurn::ToolError {
                         call_id: Some(call_id),
                         name,
@@ -1028,7 +1079,11 @@ fn project_memory_with_offset(
                 }
             }
             "denied" => {
-                if let Some((name, call_id, _)) = last_tool.take() {
+                if let Some(tool) = unoffered_tool.take() {
+                    turns.push(ProjectedTurn::User(format!(
+                        "[past tool denied: {tool}]\n{text}"
+                    )));
+                } else if let Some((name, call_id, _)) = last_tool.take() {
                     turns.push(ProjectedTurn::ToolDenied {
                         call_id: Some(call_id),
                         name,
@@ -1130,6 +1185,7 @@ fn project_memory_with_offset(
             },
             tail_call_offset,
             false,
+            None,
             None,
         )
         .turns;
@@ -1603,6 +1659,32 @@ fn prop_i64(req: &AgentView, suffix: &str) -> Option<i64> {
             onyx_soul_agents::Value::Int(n) => Some(*n),
             _ => None,
         })
+}
+
+fn prop_text<'a>(req: &'a AgentView, suffix: &str) -> Option<&'a str> {
+    req.props
+        .iter()
+        .find(|(name, _)| name.ends_with(suffix))
+        .and_then(|(_, val)| match val {
+            onyx_soul_agents::Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+}
+
+/// Effective harness for a request: the agent's graph attribute wins over the
+/// profile fallback passed by the adapter (proposal2 D-7).
+pub(crate) fn view_harness(
+    req: &AgentView,
+    fallback: crate::llm_profile::LlmHarness,
+) -> crate::llm_profile::LlmHarness {
+    prop_text(req, ".harness")
+        .and_then(crate::llm_profile::LlmHarness::parse)
+        .unwrap_or(fallback)
+}
+
+/// Guided phase exposed as an agent graph attribute (`localise`/`repair`/`validate`).
+pub(crate) fn view_phase(req: &AgentView) -> Option<String> {
+    prop_text(req, ".phase").map(str::to_string)
 }
 
 fn prop_bool(req: &AgentView, suffix: &str) -> Option<bool> {
@@ -2859,5 +2941,131 @@ mod tests {
         let projected = project_memory_for_view(&req, &cfg);
         let line = meter_line_for(&req, &projected, "acme-new-model-9", &cfg);
         assert!(line.contains("cost unknown"), "{line}");
+    }
+
+    #[test]
+    fn guided_prompt_changes_by_phase_with_byte_identical_tools() {
+        use crate::gemini::GUIDED_HARNESS_INSTRUCTION;
+        use crate::llm_profile::LlmHarness;
+        use crate::openai::build_openai_request_body_with_harness;
+
+        let base = meter_agent_view(1, Vec::new());
+        let mut localise = base.clone();
+        localise.props = vec![
+            (
+                "agent.harness".to_string(),
+                onyx_soul_agents::Value::Text("guided".into()),
+            ),
+            (
+                "agent.phase".to_string(),
+                onyx_soul_agents::Value::Text("localise".into()),
+            ),
+        ];
+        let mut repair = localise.clone();
+        repair.props = vec![
+            (
+                "agent.harness".to_string(),
+                onyx_soul_agents::Value::Text("guided".into()),
+            ),
+            (
+                "agent.phase".to_string(),
+                onyx_soul_agents::Value::Text("repair".into()),
+            ),
+        ];
+        let cfg = TieredContextConfig::for_model("gpt-4o");
+        let body_l = build_openai_request_body_with_harness(
+            &localise,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Classic,
+        );
+        let body_r = build_openai_request_body_with_harness(
+            &repair,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Classic,
+        );
+        assert_eq!(
+            serde_json::to_string(&body_l["tools"]).unwrap(),
+            serde_json::to_string(&body_r["tools"]).unwrap(),
+            "tool definitions must be byte-identical across guided phases"
+        );
+        let prompt_l = body_l["messages"][0]["content"].as_str().unwrap();
+        let prompt_r = body_r["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt_l.contains(GUIDED_HARNESS_INSTRUCTION), "{prompt_l}");
+        assert!(prompt_l.contains("Current phase: localise"), "{prompt_l}");
+        assert!(prompt_r.contains("Current phase: repair"), "{prompt_r}");
+        assert_ne!(prompt_l, prompt_r);
+        // Guided keeps the classic tool set (not only shell_exec).
+        let names: Vec<&str> = body_l["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"fs_read") && names.contains(&"shell_exec"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn free_mode_renders_unoffered_tool_calls_as_plain_text_without_mutating_memory() {
+        use crate::llm_profile::LlmHarness;
+        use crate::openai::build_openai_request_body_with_harness;
+
+        let mut req = meter_agent_view(
+            2,
+            vec![(
+                "agent.harness".to_string(),
+                onyx_soul_agents::Value::Text("free".into()),
+            )],
+        );
+        req.memory = vec![
+            ("user".to_string(), "fix it".to_string()),
+            ("call".to_string(), r#"fs_read {"path":"a.rs"}"#.to_string()),
+            ("observe".to_string(), "file contents here".to_string()),
+        ];
+        let before = req.memory.clone();
+        let cfg = TieredContextConfig::for_model("gpt-4o");
+        let body = build_openai_request_body_with_harness(
+            &req,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Classic,
+        );
+        // Only the shell tool is offered in free mode.
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{tools:?}");
+        let tool_text = serde_json::to_string(tools).unwrap();
+        assert!(tool_text.contains("shell_exec"), "{tool_text}");
+        assert!(!tool_text.contains("fs_read"), "{tool_text}");
+        // Past fs_read call/result appears as plain text, not a structured tool call.
+        let messages = serde_json::to_string(&body["messages"]).unwrap();
+        assert!(messages.contains("[past tool call] fs_read"), "{messages}");
+        assert!(
+            messages.contains("[past tool result: fs_read]"),
+            "{messages}"
+        );
+        assert!(messages.contains("file contents here"), "{messages}");
+        assert!(!messages.contains("tool_calls"), "{messages}");
+        assert!(!messages.contains("{\"role\":\"tool\"}"), "{messages}");
+        // Projection never touches graph memory.
+        assert_eq!(req.memory, before);
     }
 }

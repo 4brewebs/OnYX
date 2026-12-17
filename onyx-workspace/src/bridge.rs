@@ -931,6 +931,20 @@ impl PlatformDriver for WorkspaceToolBridge {
             .collect();
         self.dispatched.retain(|key| active_call_keys.contains(key));
         for (agent, request, pending) in pending_calls {
+            if pending.tool == onyx_soul_agents::GUIDED_VERIFY_TOOL {
+                if !self.dispatched.insert((agent.0, request)) {
+                    continue;
+                }
+                let mut reply = match self.tools.run_guided_verify() {
+                    Ok(out) => Reply::observe(agent, request, out),
+                    Err(err) => Reply::tool_error(agent, request, err),
+                };
+                if let Some(cid) = pending.call_id {
+                    reply = reply.with_call_id(cid);
+                }
+                self.push_reply(reply);
+                continue;
+            }
             if pending.tool == "context_edit" {
                 if !self.dispatched.insert((agent.0, request)) {
                     continue;

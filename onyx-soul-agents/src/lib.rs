@@ -26,6 +26,7 @@ pub mod bus;
 pub mod config;
 pub mod driver;
 pub mod graph;
+pub mod harness;
 pub mod headless;
 pub mod host;
 pub mod loader;
@@ -55,6 +56,11 @@ pub use bus::AgentBus;
 pub use config::{AgentConfig, DEFAULT_PREFIX};
 pub use driver::{AgentDriver, AgentRequest};
 pub use graph::{AgentGraph, append_agent_memory, continue_agent};
+pub use harness::{
+    GUIDED_VERIFY_TOOL, GuidedPhase, HarnessMode, LOCALISE_ALLOWED_TOOLS, allowed_tools_in_phase,
+    apply_harness_set, harness_event_mode, harness_mode_of, harness_set_event, off_phase_error,
+    phase_of, tool_allowed_in_phase,
+};
 pub use headless::{HeadlessDriver, HeadlessHandle};
 pub use host::{AgentHost, Fingerprint, HostBuilder, MemStore};
 pub use loader::RustLoader;

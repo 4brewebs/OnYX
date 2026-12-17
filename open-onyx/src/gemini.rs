@@ -24,7 +24,7 @@ use std::thread;
 use crate::context::{
     ContextBudget, MeterSink, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle,
     TieredContextConfig, append_meter_line, build_meter_report, extract_gemini_usage,
-    meter_line_for, project_memory_for_view,
+    meter_line_for, project_memory_for_view_with_harness,
 };
 use crate::llm_profile::{LlmTimeouts, api_base_host, is_loopback_host};
 use crate::openai::{
@@ -330,6 +330,30 @@ Each turn, the loop sends `shell_exec` a command and an optional `timeout_s` (se
 
 A `[meter]` line at the end of the last message reports the turn number, context size, cumulative tokens (with cached share), cost estimate, and elapsed time.";
 
+/// Guided harness base prompt (proposal2 D-6). Tool definitions stay identical
+/// to the classic loop; only the system prompt and enforced phase change.
+pub(crate) const GUIDED_HARNESS_INSTRUCTION: &str = "\
+You are an agent running in guided harness with fixed phases: localise, repair, validate.
+- localise: inspect the workspace with read-only tools. Finish the phase with an assistant message and no tool call, summarizing what you found and which files to change.
+- repair: make the required edits and run commands as needed. Finish the phase with an assistant message and no tool call, requesting validation.
+- validate: the configured [verify] command runs automatically; a failure returns you to repair with the failure output in memory.
+Calls to tools not allowed in the current phase are rejected with a one-line error and do not run.";
+
+pub(crate) fn guided_phase_instruction(phase: Option<&str>) -> String {
+    let phase = phase.unwrap_or("localise");
+    let detail = match phase {
+        "localise" => {
+            "Inspect only; do not modify files or run shell commands. Reply with your localisation summary when done."
+        }
+        "repair" => {
+            "Apply the fix. Reply with an assistant message and no tool call when ready for validation."
+        }
+        "validate" => "Validation runs automatically; no tool call is needed.",
+        _ => "Follow the current phase.",
+    };
+    format!("Current phase: {phase}. {detail}")
+}
+
 #[cfg(test)]
 pub(crate) fn system_instruction_text(project_instructions: &str) -> String {
     system_instruction_text_for(
@@ -338,12 +362,28 @@ pub(crate) fn system_instruction_text(project_instructions: &str) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn system_instruction_text_for(
     harness: crate::llm_profile::LlmHarness,
     project_instructions: &str,
 ) -> String {
-    if harness == crate::llm_profile::LlmHarness::Free {
-        return FREE_HARNESS_INSTRUCTION.to_string();
+    system_instruction_text_for_phase(harness, None, project_instructions)
+}
+
+pub(crate) fn system_instruction_text_for_phase(
+    harness: crate::llm_profile::LlmHarness,
+    phase: Option<&str>,
+    project_instructions: &str,
+) -> String {
+    match harness {
+        crate::llm_profile::LlmHarness::Free => return FREE_HARNESS_INSTRUCTION.to_string(),
+        crate::llm_profile::LlmHarness::Guided => {
+            return format!(
+                "{GUIDED_HARNESS_INSTRUCTION}\n\n{}",
+                guided_phase_instruction(phase)
+            );
+        }
+        crate::llm_profile::LlmHarness::Classic => {}
     }
     let os_hint = host_os_instruction_hint();
     if project_instructions.trim().is_empty() {
@@ -446,7 +486,9 @@ pub(crate) fn build_request_body_with_harness(
     model: &str,
     harness: crate::llm_profile::LlmHarness,
 ) -> JsonValue {
-    let mut projected = project_memory_for_view(req, &budget);
+    let harness = crate::context::view_harness(req, harness);
+    let guided_phase = crate::context::view_phase(req);
+    let mut projected = project_memory_for_view_with_harness(req, &budget, harness);
     let meter = meter_line_for(req, &projected, model, &budget);
     append_meter_line(&mut projected.turns, &meter);
     let mut contents: Vec<JsonValue> = Vec::with_capacity(projected.turns.len());
@@ -552,7 +594,8 @@ pub(crate) fn build_request_body_with_harness(
         }
     }
 
-    let system_text = system_instruction_text_for(harness, project_instructions);
+    let system_text =
+        system_instruction_text_for_phase(harness, guided_phase.as_deref(), project_instructions);
 
     let mut body = json!({
         "systemInstruction": {

@@ -55,6 +55,10 @@ use onyx_core::{
 };
 
 use crate::config::AgentConfig;
+use crate::harness::{
+    GUIDED_VERIFY_TOOL, GuidedPhase, HarnessMode, apply_harness_set, harness_event_mode,
+    harness_mode_of, off_phase_error, phase_of, tool_allowed_in_phase,
+};
 use crate::policy::{
     ApprovalPolicy, Decision, DefaultMemory, MemoryEntry, MemoryPolicy, NeverApprove,
     ScriptedPolicy, UniformTool, agent_view,
@@ -182,6 +186,13 @@ impl OnyxSystem for AgentRuntime {
                         Err(e) => ctx.outbox.push(fault(format!("agent reply rejected: {e}"))),
                     }
                 }
+                OnyxEvent::Domain(d) if d.kind == v.ev_harness_set => {
+                    if let Some(agent) = d.subject {
+                        if let Some(mode) = harness_event_mode(&v, &d.data) {
+                            apply_harness_set(&mut *ctx.graph, &v, agent, mode);
+                        }
+                    }
+                }
                 OnyxEvent::Domain(d) if d.kind == v.ev_tool_result => {
                     let request = match data(d, v.request) {
                         Some(Value::Int(r)) => match u64::try_from(*r) {
@@ -270,6 +281,70 @@ impl Step<'_> {
     fn set_state(&self, ctx: &mut Ctx, id: ConceptId, state: AgentState) {
         ctx.graph
             .set(id, self.v.state, Value::Text(state.as_str().into()));
+    }
+
+    fn harness_mode(&self, ctx: &Ctx, id: ConceptId) -> HarnessMode {
+        harness_mode_of(&*ctx.graph, &self.v, id)
+    }
+
+    /// Reads the guided phase, initializing `localise` on first entry.
+    fn ensure_guided_phase(&self, ctx: &mut Ctx, id: ConceptId) -> GuidedPhase {
+        if let Some(phase) = phase_of(&*ctx.graph, &self.v, id) {
+            return phase;
+        }
+        let phase = GuidedPhase::Localise;
+        ctx.graph
+            .set(id, self.v.phase, Value::Text(phase.as_str().into()));
+        phase
+    }
+
+    /// Assistant turn with no tool call while in guided mode:
+    /// localise -> repair (summary kept in memory), repair -> validate
+    /// (validation request). Returns `true` when the turn was intercepted.
+    fn guided_assistant_turn(
+        &self,
+        ctx: &mut Ctx,
+        id: ConceptId,
+        text: &str,
+        already_remembered: bool,
+    ) -> bool {
+        if self.harness_mode(ctx, id) != HarnessMode::Guided {
+            return false;
+        }
+        let phase = self.ensure_guided_phase(ctx, id);
+        match phase {
+            GuidedPhase::Localise => {
+                if !already_remembered && !text.trim().is_empty() {
+                    self.remember(ctx, id, "say", text);
+                }
+                ctx.graph.set(
+                    id,
+                    self.v.phase,
+                    Value::Text(GuidedPhase::Repair.as_str().into()),
+                );
+                ctx.graph.set(id, self.v.pending, Value::Int(0));
+                self.set_state(ctx, id, AgentState::Idle);
+                true
+            }
+            GuidedPhase::Repair => {
+                if !already_remembered && !text.trim().is_empty() {
+                    self.remember(ctx, id, "say", text);
+                }
+                ctx.graph.set(
+                    id,
+                    self.v.phase,
+                    Value::Text(GuidedPhase::Validate.as_str().into()),
+                );
+                // Preserve the repair summary; validate runs automatically and
+                // uses it as the final result on PASS.
+                ctx.graph
+                    .set(id, self.v.pending_args, Value::Text(text.to_string()));
+                ctx.graph.set(id, self.v.pending, Value::Int(0));
+                self.set_state(ctx, id, AgentState::Idle);
+                true
+            }
+            GuidedPhase::Validate => false,
+        }
     }
 
     fn remember(&self, ctx: &mut Ctx, id: ConceptId, kind: &str, body: &str) {
@@ -407,11 +482,23 @@ impl Step<'_> {
         match decision {
             Decision::Say(t) => {
                 self.remember(ctx, id, "say", &t);
+                if self.guided_assistant_turn(ctx, id, &t, true) {
+                    return;
+                }
                 ctx.graph.set(id, v.pending, Value::Int(0));
                 self.set_state(ctx, id, AgentState::Idle);
             }
             Decision::Call { tool, args } => {
                 if self.has_tool(ctx, id, &tool) {
+                    if self.harness_mode(ctx, id) == HarnessMode::Guided {
+                        let phase = self.ensure_guided_phase(ctx, id);
+                        if !tool_allowed_in_phase(phase, &tool) {
+                            self.remember(ctx, id, "tool_error", &off_phase_error(phase, &tool));
+                            ctx.graph.set(id, v.pending, Value::Int(0));
+                            self.set_state(ctx, id, AgentState::Idle);
+                            return;
+                        }
+                    }
                     let needs_approval = self.tool_requires_approval(ctx, id, &tool)
                         || self.approval.requires_approval(
                             &agent_view(&*ctx.graph, v, id),
@@ -463,7 +550,12 @@ impl Step<'_> {
                     self.set_state(ctx, id, AgentState::Idle);
                 }
             }
-            Decision::Done(r) => self.finish(ctx, id, AgentState::Done, &r),
+            Decision::Done(r) => {
+                if self.guided_assistant_turn(ctx, id, &r, false) {
+                    return;
+                }
+                self.finish(ctx, id, AgentState::Done, &r)
+            }
             Decision::Fail(r) => self.finish(ctx, id, AgentState::Failed, &r),
         }
     }
@@ -556,6 +648,32 @@ impl Step<'_> {
                 self.set_state(ctx, id, AgentState::Idle);
             }
             (_, Verb::Fail) => self.act(ctx, id, pending, r.call_id, Decision::Fail(r.payload)),
+            (AgentState::Acting, Verb::Observe)
+                if text(&*ctx.graph, id, v.pending_tool).as_deref() == Some(GUIDED_VERIFY_TOOL) =>
+            {
+                let summary = text(&*ctx.graph, id, v.pending_args).unwrap_or_default();
+                self.clear_pending_approval(ctx, id);
+                self.remember(ctx, id, "observe", &r.payload);
+                let result = if summary.trim().is_empty() {
+                    r.payload
+                } else {
+                    summary
+                };
+                self.finish(ctx, id, AgentState::Done, &result);
+            }
+            (AgentState::Acting, Verb::ToolError)
+                if text(&*ctx.graph, id, v.pending_tool).as_deref() == Some(GUIDED_VERIFY_TOOL) =>
+            {
+                self.clear_pending_approval(ctx, id);
+                self.remember(ctx, id, "tool_error", &r.payload);
+                ctx.graph.set(
+                    id,
+                    v.phase,
+                    Value::Text(GuidedPhase::Repair.as_str().into()),
+                );
+                ctx.graph.set(id, v.pending, Value::Int(0));
+                self.set_state(ctx, id, AgentState::Idle);
+            }
             (AgentState::Acting | AgentState::WaitingChildren, Verb::Observe) => {
                 back_to_idle(self, ctx, "observe", &r.payload)
             }
@@ -593,6 +711,24 @@ impl Step<'_> {
                     return self.finish(ctx, id, AgentState::Failed, "max_steps");
                 }
                 let request = steps.saturating_add(1);
+                if self.harness_mode(ctx, id) == HarnessMode::Guided {
+                    let phase = self.ensure_guided_phase(ctx, id);
+                    if phase == GuidedPhase::Validate {
+                        // Validate runs `[verify]` through the external bridge; no
+                        // model request is opened in this phase.
+                        ctx.graph.set(id, v.steps, Value::Int(request));
+                        ctx.graph.set(id, v.pending, Value::Int(request));
+                        ctx.graph.set(
+                            id,
+                            v.pending_tool,
+                            Value::Text(GUIDED_VERIFY_TOOL.to_string()),
+                        );
+                        ctx.graph
+                            .set(id, v.pending_call_id, Value::Text(String::new()));
+                        self.enter_wait(ctx, id, AgentState::Acting);
+                        return;
+                    }
+                }
                 match text(&*ctx.graph, id, v.policy).and_then(|p| Policy::parse(&p)) {
                     Some(Policy::External) => {
                         ctx.graph.set(id, v.steps, Value::Int(request));

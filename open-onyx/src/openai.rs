@@ -17,7 +17,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::context::{
     MeterSink, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle, TieredContextConfig,
     append_meter_line, build_meter_report, extract_openai_usage, meter_line_for,
-    project_memory_for_view,
+    project_memory_for_view_with_harness,
 };
 use crate::gemini::{
     PendingCallQueue, QueuedToolCall, StreamPreviewHandle, next_queued_call, push_queued_calls,
@@ -116,13 +116,19 @@ pub(crate) fn build_openai_request_body_with_harness(
     mcp_schemas: &[ToolSchema],
     harness: crate::llm_profile::LlmHarness,
 ) -> JsonValue {
-    let mut projected = project_memory_for_view(req, &budget);
+    let harness = crate::context::view_harness(req, harness);
+    let guided_phase = crate::context::view_phase(req);
+    let mut projected = project_memory_for_view_with_harness(req, &budget, harness);
     let meter = meter_line_for(req, &projected, model, &budget);
     append_meter_line(&mut projected.turns, &meter);
     let mut messages = Vec::with_capacity(projected.turns.len() + 1);
     messages.push(json!({
         "role": "system",
-        "content": crate::gemini::system_instruction_text_for(harness, project_instructions)
+        "content": crate::gemini::system_instruction_text_for_phase(
+            harness,
+            guided_phase.as_deref(),
+            project_instructions
+        )
     }));
 
     for turn in projected.turns {

@@ -120,9 +120,10 @@ impl Default for LlmTimeouts {
 
 /// Configuración LLM efectiva de una sesión (arranque CLI o objetivo activo).
 /// Harness variant selected by an LLM profile (`harness = "classic"` default,
-/// or `"free"` for proposal1 D-6).
+/// `"guided"` for proposal2 D-6/D-7, or `"free"` for proposal1 D-6).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LlmHarness {
+    Guided,
     #[default]
     Classic,
     Free,
@@ -130,10 +131,27 @@ pub(crate) enum LlmHarness {
 
 impl LlmHarness {
     pub(crate) fn from_config(raw: &str) -> Self {
-        if raw == "free" {
-            Self::Free
-        } else {
-            Self::Classic
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "guided" => Self::Guided,
+            "free" => Self::Free,
+            _ => Self::Classic,
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "guided" => Some(Self::Guided),
+            "classic" => Some(Self::Classic),
+            "free" => Some(Self::Free),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Guided => "guided",
+            Self::Classic => "classic",
+            Self::Free => "free",
         }
     }
 }
@@ -1039,6 +1057,8 @@ impl LlmProfileHandle {
         st.active.model = model.to_string();
         if !matches_preset {
             st.active.profile_id = "custom".to_string();
+            st.active.context_tokens = None;
+            st.active.pricing = None;
         }
         self.mark_dirty();
         Ok(self.target_from(&st))

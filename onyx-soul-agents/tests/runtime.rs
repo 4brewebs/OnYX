@@ -7,8 +7,9 @@ use std::rc::Rc;
 use onyx_soul_agents::{
     AgentConfig, AgentGraph, AgentRuntime, AgentSpawner, AgentSpec, AgentState, AgentView, Attr,
     AttrOnly, AttrRegistry, ConceptId, Ctx, Decision, DetRng, DomainEvent, Graph, GraphView,
-    IngressEvent, MemoryEntry, MemoryPolicy, OnyxEvent, OnyxSystem, Policy, REPLY_SOURCE, Reply,
-    ScriptedPolicy, SystemEvent, UniformTool, Value, Vocab, continue_agent, spawn_event,
+    HarnessMode, IngressEvent, MemoryEntry, MemoryPolicy, OnyxEvent, OnyxSystem, Policy,
+    REPLY_SOURCE, Reply, ScriptedPolicy, SystemEvent, UniformTool, Value, Vocab, continue_agent,
+    harness_set_event, spawn_event,
 };
 
 struct World {
@@ -788,7 +789,7 @@ fn a_memory_policy_can_filter_and_rewrite() {
     impl MemoryPolicy for Redact {
         fn filter(&self, e: MemoryEntry) -> Option<MemoryEntry> {
             match e.kind.as_str() {
-                "denied" => None,
+                "denied" | "tool_error" => None,
                 "say" => Some(MemoryEntry {
                     text: e.text.replace("secret", "***"),
                     ..e
@@ -939,5 +940,112 @@ fn continue_agent_moves_result_to_say_and_keeps_steps_monotonic() {
             ("system".into(), "[/undo] ok".into()),
             ("user".into(), "turn 3".into()),
         ]
+    );
+}
+
+#[test]
+fn guided_off_phase_call_is_rejected_and_does_not_dispatch() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read", "fs_write", "shell_exec"])
+            .with_extra(harness, Value::Text("guided".into())),
+    );
+    assert_eq!(w.text(id, w.v.phase), "localise");
+    let request = w.int(id, w.v.pending) as u64;
+    let out = w.run(vec![Reply::call(id, request, "fs_write {}").to_event()]);
+    assert!(
+        tool_calls(&w.v, &out).is_empty(),
+        "off-phase tool ran: {out:?}"
+    );
+    let mem = w.memory(id);
+    let (kind, text) = mem
+        .iter()
+        .find(|(k, _)| k == "tool_error")
+        .expect("off-phase rejection remembered");
+    assert_eq!(kind, "tool_error");
+    assert!(text.contains("localise"), "{text}");
+    assert!(text.contains("fs_write"), "{text}");
+    assert!(text.contains("allowed:"), "{text}");
+    assert!(text.contains("fs_read"), "{text}");
+    assert_eq!(w.text(id, w.v.phase), "localise");
+}
+
+#[test]
+fn guided_localise_ends_on_text_then_repair_tool_calls_are_accepted() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read", "fs_write"])
+            .with_extra(harness, Value::Text("guided".into())),
+    );
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::done(id, request, "found it in f.rs").to_event(),
+    ]);
+    assert_eq!(w.text(id, w.v.phase), "repair");
+    assert!(
+        w.memory(id)
+            .iter()
+            .any(|(k, t)| k == "say" && t == "found it in f.rs")
+    );
+    // Next request is opened in repair; write calls are accepted.
+    assert_eq!(w.state(id), AgentState::Thinking);
+    let request = w.int(id, w.v.pending) as u64;
+    let out = w.run(vec![
+        Reply::call(id, request, r#"fs_write {"path":"f.rs"}"#).to_event(),
+    ]);
+    assert_eq!(tool_calls(&w.v, &out).len(), 1);
+}
+
+#[test]
+fn harness_set_event_switches_modes_and_preserves_phase() {
+    let mut w = World::new(cfg());
+    let id = w.spawn(&AgentSpec::new("alice", "g").with_tools(["fs_read"]));
+    let guided = harness_set_event(&w.v, id, HarnessMode::Guided);
+    w.run(vec![guided]);
+    assert_eq!(w.text(id, w.v.harness), "guided");
+    assert_eq!(w.text(id, w.v.phase), "localise");
+
+    // Store repair, switch to classic and back: phase survives outside guided.
+    w.g.set(id, w.v.phase, Value::Text("repair".into()));
+    let classic = harness_set_event(&w.v, id, HarnessMode::Classic);
+    w.run(vec![classic]);
+    assert_eq!(w.text(id, w.v.harness), "classic");
+    assert_eq!(w.text(id, w.v.phase), "repair");
+    let guided = harness_set_event(&w.v, id, HarnessMode::Guided);
+    w.run(vec![guided]);
+    assert_eq!(w.text(id, w.v.harness), "guided");
+    assert_eq!(w.text(id, w.v.phase), "repair");
+}
+
+#[test]
+fn guided_validate_failure_returns_to_repair_with_output_in_memory() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let phase = w.v.phase;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read"])
+            .with_extra(harness, Value::Text("guided".into()))
+            .with_extra(phase, Value::Text("validate".into())),
+    );
+    assert_eq!(w.state(id), AgentState::Acting);
+    assert_eq!(
+        w.text(id, w.v.pending_tool),
+        onyx_soul_agents::GUIDED_VERIFY_TOOL
+    );
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::tool_error(id, request, "[verify: FAIL] test failed").to_event(),
+    ]);
+    assert_eq!(w.text(id, w.v.phase), "repair");
+    let mem = w.memory(id);
+    assert!(
+        mem.iter()
+            .any(|(k, t)| k == "tool_error" && t.contains("[verify: FAIL]")),
+        "{mem:?}"
     );
 }

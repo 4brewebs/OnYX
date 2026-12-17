@@ -20,8 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use onyx_soul_agents::{
-    AgentConfig, AgentHost, AgentSpec, EventBus, GraphView, HeadlessDriver, PlatformDriver, Reply,
-    SurfaceBinding, Transcript, Verb, Vocab,
+    AgentConfig, AgentHost, AgentSpec, AttrRegistry, Ctx, EventBus, GraphView, HarnessMode,
+    HeadlessDriver, OnyxError, OnyxSystem, PlatformDriver, Reply, SurfaceBinding, Transcript, Verb,
+    Vocab,
 };
 use onyx_workspace::{
     PendingCheckpoints, PermissionDecision, ProcessJob, SubagentNetworkPolicy, WorkspaceMode,
@@ -32,7 +33,7 @@ use onyx_workspace::{
 use serde::{Deserialize, Serialize};
 
 use crate::context::SessionTelemetryHandle;
-use crate::llm_profile::LlmProvider;
+use crate::llm_profile::{LlmHarness, LlmProvider};
 use crate::pack::PackSnapshotStore;
 use crate::session::{SessionOptions, build_host_with_options};
 
@@ -47,6 +48,78 @@ const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 30;
 // Candidatos (`--models`)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Harness selection for a bench live candidate (`<provider>:<model>@<harness>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchHarness {
+    Classic,
+    Guided,
+    Free,
+    /// Guided localise phase, then classic for repair/validate (recipe row).
+    GuidedUntilRepair,
+}
+
+impl BenchHarness {
+    fn parse_suffix(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Self::Classic),
+            "guided" => Some(Self::Guided),
+            "free" => Some(Self::Free),
+            "guided-until-repair" | "guided-then-classic" => Some(Self::GuidedUntilRepair),
+            _ => None,
+        }
+    }
+
+    fn initial(self) -> LlmHarness {
+        match self {
+            Self::Guided | Self::GuidedUntilRepair => LlmHarness::Guided,
+            Self::Classic => LlmHarness::Classic,
+            Self::Free => LlmHarness::Free,
+        }
+    }
+}
+
+/// Bench-only system: once a guided agent finishes localise and enters
+/// `repair`, switch its harness to classic before the next request.
+struct GuidedUntilRepairSystem {
+    vocab: Option<Vocab>,
+}
+
+impl GuidedUntilRepairSystem {
+    fn new() -> Self {
+        Self { vocab: None }
+    }
+}
+
+impl OnyxSystem for GuidedUntilRepairSystem {
+    fn name(&self) -> &str {
+        "bench_guided_until_repair"
+    }
+
+    fn init(&mut self, attrs: &mut dyn AttrRegistry) -> Result<(), OnyxError> {
+        self.vocab = Some(Vocab::resolve_with(attrs, "agent"));
+        Ok(())
+    }
+
+    fn run(&mut self, ctx: &mut Ctx) {
+        let Some(v) = self.vocab else { return };
+        let ids: Vec<onyx_soul_agents::ConceptId> =
+            ctx.graph.query(&[v.harness, v.phase]).into_iter().collect();
+        for id in ids {
+            let guided = matches!(
+                ctx.graph.get(id, v.harness),
+                Some(onyx_soul_agents::Value::Text(ref s)) if s == "guided"
+            );
+            let repair = matches!(
+                ctx.graph.get(id, v.phase),
+                Some(onyx_soul_agents::Value::Text(ref s)) if s == "repair"
+            );
+            if guided && repair {
+                onyx_soul_agents::apply_harness_set(ctx.graph, &v, id, HarnessMode::Classic);
+            }
+        }
+    }
+}
+
 /// Un candidato del benchmark: un modelo LLM en vivo o un replay offline `ONYXTR2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BenchCandidateSpec {
@@ -55,6 +128,8 @@ pub enum BenchCandidateSpec {
         provider: String,
         model: String,
         label: String,
+        /// Optional `<provider>:<model>@<harness>` override.
+        harness: Option<BenchHarness>,
     },
     /// Replay offline `replay:<label>=<path.tr>` (o `replay:<path.tr>` → label = file stem).
     /// Sin red ni llamadas HTTP: las decisiones del agente salen de la transcripción y
@@ -69,9 +144,7 @@ impl BenchCandidateSpec {
     /// Nombre corto para la tabla/reportes (`gemini:gemini-2.5-pro` / `<label>`).
     pub fn display(&self) -> String {
         match self {
-            Self::Live {
-                provider, model, ..
-            } => format!("{provider}:{model}"),
+            Self::Live { label, .. } => label.clone(),
             Self::Replay { label, .. } => label.clone(),
         }
     }
@@ -137,6 +210,15 @@ pub fn parse_candidate_spec(raw: &str) -> Result<BenchCandidateSpec, String> {
         };
         let provider = provider.trim();
         let model = model.trim();
+        let (model, harness) = match model.rsplit_once('@') {
+            Some((base, suffix)) if !base.trim().is_empty() => {
+                match BenchHarness::parse_suffix(suffix) {
+                    Some(h) => (base.trim(), Some(h)),
+                    None => (model, None),
+                }
+            }
+            _ => (model, None),
+        };
         if provider.is_empty() || model.is_empty() {
             return Err(format!(
                 "malformed live candidate `{entry}`: need `<provider>:<model>`"
@@ -146,6 +228,7 @@ pub fn parse_candidate_spec(raw: &str) -> Result<BenchCandidateSpec, String> {
             provider: provider.to_string(),
             model: model.to_string(),
             label: entry.to_string(),
+            harness,
         })
     }
 }
@@ -346,8 +429,13 @@ pub fn render_markdown(results: &[BenchResult]) -> String {
 fn format_cost(v: Option<f64>) -> String {
     match v {
         None => "unknown".to_string(),
-        Some(v) if v == 0.0 => "0".to_string(),
-        Some(v) => format!("{v:.4}"),
+        Some(v) => {
+            if v == 0.0 {
+                "0".to_string()
+            } else {
+                format!("{v:.4}")
+            }
+        }
     }
 }
 
@@ -824,6 +912,16 @@ fn run_candidate(
         crate::ops::reconcile_rewind_effects_report(&wt_path, snapshot_dir, tick, &config, false)
             .map_err(|e| format!("bench: rewind to tick {tick}: {e}"))?;
 
+    let candidate_harness = match candidate {
+        BenchCandidateSpec::Live { harness, .. } => *harness,
+        BenchCandidateSpec::Replay { .. } => None,
+    };
+    let extra_system: Option<Box<dyn OnyxSystem>> =
+        if candidate_harness == Some(BenchHarness::GuidedUntilRepair) {
+            Some(Box::new(GuidedUntilRepairSystem::new()))
+        } else {
+            None
+        };
     // Host fresco sobre el store (solo lectura: sin milestones ni snapshot de salida).
     let opts = SessionOptions {
         snapshot_dir: Some(snapshot_dir.to_path_buf()),
@@ -832,14 +930,19 @@ fn run_candidate(
         snapshot_every: None,
         max_snapshots: None,
     };
-    let (mut host, ws_vocab) =
-        build_host_with_options(1, config, &opts, None, Some(PendingCheckpoints::default()))
-            .map_err(|e| {
-                format!(
-                    "bench: cannot build host over `{}`: {e}",
-                    snapshot_dir.display()
-                )
-            })?;
+    let (mut host, ws_vocab) = build_host_with_options(
+        1,
+        config,
+        &opts,
+        extra_system,
+        Some(PendingCheckpoints::default()),
+    )
+    .map_err(|e| {
+        format!(
+            "bench: cannot build host over `{}`: {e}",
+            snapshot_dir.display()
+        )
+    })?;
     host.request_restore(&tick.to_string());
     host.step(&mut HeadlessDriver::new());
     host.set_tick(tick.saturating_add(1));
@@ -877,7 +980,25 @@ fn run_candidate(
         if let Some(ms) = args.max_steps {
             spec = spec.with_max_steps(ms);
         }
+        if let Some(harness) = candidate_harness {
+            let attr = host.vocab().harness;
+            spec = spec.with_extra(
+                attr,
+                onyx_soul_agents::Value::Text(harness.initial().as_str().to_string()),
+            );
+        }
         host.spawn(&spec);
+    } else if let Some(harness) = candidate_harness {
+        // Re-anchor an already-active restored root to the candidate harness.
+        if let Some(root) = host.agents().last().copied() {
+            let soul_mode = match harness.initial() {
+                LlmHarness::Guided => onyx_soul_agents::HarnessMode::Guided,
+                LlmHarness::Classic => onyx_soul_agents::HarnessMode::Classic,
+                LlmHarness::Free => onyx_soul_agents::HarnessMode::Free,
+            };
+            let ev = onyx_soul_agents::harness_set_event(&host.vocab(), root, soul_mode);
+            host.push(ev);
+        }
     }
 
     let (settled, ticks, tool_calls, input_tokens, cached_tokens, output_tokens, cost, state) =
@@ -889,8 +1010,11 @@ fn run_candidate(
                 let mut cli = args.cli.clone();
                 cli.provider = Some(LlmProvider::parse(provider)?);
                 cli.model = Some(model.clone());
-                let llm =
+                let mut llm =
                     crate::resolve_llm_config(&cli, &args.workspace).map_err(|e| e.to_string())?;
+                if let Some(harness) = candidate_harness {
+                    llm.harness = harness.initial();
+                }
                 let telemetry = SessionTelemetryHandle::new_with_limits(
                     &llm.model,
                     llm.api_base.is_some(),
@@ -1147,10 +1271,32 @@ mod tests {
                 provider: "gemini".to_string(),
                 model: "gemini-2.5-pro".to_string(),
                 label: "gemini:gemini-2.5-pro".to_string(),
+                harness: None,
             }
         );
         assert_eq!(v[1].display(), "openai:gpt-4o");
         assert_eq!(v[2].display(), "anthropic:claude-sonnet-4-5");
+        // Harness comparison recipe variants: `<provider>:<model>@<harness>`.
+        let variants =
+            parse_candidates("openai:gpt-4o@classic,openai:gpt-4o@guided,openai:gpt-4o@free")
+                .unwrap();
+        assert_eq!(variants.len(), 3);
+        assert_eq!(variants[0].display(), "openai:gpt-4o@classic");
+        assert_eq!(variants[1].display(), "openai:gpt-4o@guided");
+        assert_eq!(variants[2].display(), "openai:gpt-4o@free");
+        match &variants[1] {
+            BenchCandidateSpec::Live {
+                provider,
+                model,
+                harness,
+                ..
+            } => {
+                assert_eq!(provider, "openai");
+                assert_eq!(model, "gpt-4o");
+                assert_eq!(*harness, Some(BenchHarness::Guided));
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1380,6 +1526,43 @@ mod tests {
         assert_eq!(o2.max_tokens_solved, None);
         let md = render_markdown(&none);
         assert!(md.contains("| model-a | 3 | 0 | 0/3 | N/A |"), "{md}");
+    }
+
+    #[test]
+    fn harness_comparison_recipe_has_one_outcome_row_per_variant() {
+        // Scripted-provider equivalent for the documented recipe: four variants
+        // (classic, guided, free, guided-until-repair-then-classic) over N runs.
+        let mut results = Vec::new();
+        for (variant, solved_runs) in [
+            ("openai:m@classic", 3usize),
+            ("openai:m@guided", 4usize),
+            ("openai:m@free", 2usize),
+            ("openai:m@guided-then-classic", 3usize),
+        ] {
+            for run in 1..=5u32 {
+                results.push(bench_run_result(
+                    variant,
+                    run,
+                    (run as usize) <= solved_runs,
+                    10_000,
+                    4,
+                ));
+            }
+        }
+        let md = render_markdown(&results);
+        for (variant, solved) in [
+            ("openai:m@classic", 3),
+            ("openai:m@guided", 4),
+            ("openai:m@free", 2),
+            ("openai:m@guided-then-classic", 3),
+        ] {
+            assert!(
+                md.contains(&format!("| {variant} | 5 | {solved} | {solved}/5 |")),
+                "missing outcome row for {variant}:\n{md}"
+            );
+        }
+        assert!(md.contains("tokens_per_solved_task"));
+        assert!(md.contains("mean_turns_solved"));
     }
 
     #[test]

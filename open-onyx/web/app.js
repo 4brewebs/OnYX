@@ -17,6 +17,8 @@
     { key: '/provider openai', desc: 'Hot-swap LLM provider (`gemini|openai|anthropic`)' },
     { key: '/model <name>', desc: 'Change the LLM model of the active target' },
     { key: '/effort high', desc: 'Set LLM reasoning effort (`auto|low|medium|high`)' },
+    { key: '/harness', desc: 'Show current harness mode and guided phase' },
+    { key: '/harness guided', desc: 'Switch harness mode (`guided|classic|free`) at next turn boundary' },
     { key: '/undo', desc: 'Revert latest reversible Git checkpoint' },
     { key: '/compact', desc: 'Compact older turns into verified summary' },
     { key: '/fork', desc: 'Branch snapshots into sibling folder' },

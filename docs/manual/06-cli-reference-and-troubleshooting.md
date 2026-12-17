@@ -14,7 +14,7 @@ openonyx run <goal> [OPTIONS]
 openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]
 openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]
 openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--dry-run] [OPTIONS]
-openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [OPTIONS]
+openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--runs <n>] [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [OPTIONS]
 openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]
 openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]
 openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [OPTIONS]
@@ -64,7 +64,8 @@ openonyx [--help | -h | --version | -V]
 | `--json` | `inspect` | Emit machine-readable JSON output. |
 | `--transcript <file>` | `rewind`, `doctor` | Replay transcript from rewind tick (`rewind`) or validate transcript (`doctor`). |
 | `--dry-run` | `rewind` | Preview orphaned effects and Git rollback plan without modifying disk. |
-| `--models <list>` | `bench` | Comma-separated candidate list: `<provider>:<model>` (live LLM, e.g. `gemini:gemini-2.5-pro,openai:gpt-4o`) and/or `replay:<label>=<file.tr>` / `replay:<file.tr>` (offline `ONYXTR2` transcript, deterministic). |
+| `--models <list>` | `bench` | Comma-separated candidate list: `<provider>:<model>` (live LLM, e.g. `gemini:gemini-2.5-pro,openai:gpt-4o`), optionally suffixed with `@classic`, `@guided`, `@free` or `@guided-until-repair` for harness comparison, and/or `replay:<label>=<file.tr>` / `replay:<file.tr>` (offline `ONYXTR2` transcript, deterministic). |
+| `--runs <n>` | `bench` | Repeat each **live** candidate `n` times per task sequentially (default `1`); `replay:` candidates always run once. |
 | `--verify <cmd>` | `bench` | Verification command executed **sandboxed inside the candidate's worktree** after it settles (same pipeline as `shell_exec`); its `exit 0` decides `passed_verify`. Without `--verify`, `passed_verify` = agent finished `Done` and the session settled. |
 | `--out <file.json>` | `bench` | Write the full pretty-printed JSON report (metadata + results). |
 | `--goal <text>` | `bench` | Root agent goal when no agent is active at `--tick` (required in that case). |
@@ -91,9 +92,38 @@ openonyx bench \
 - **Candidates (`--models`):** `<provider>:<model>` with `provider ∈ gemini|openai|anthropic` (credentials via the usual `GEMINI_API_KEY`/`OPENAI_API_KEY`/`ANTHROPIC_API_KEY` variables or `--api-base`); `replay:<label>=<path.tr>` sets the label explicitly; `replay:<path.tr>` uses the file stem as the label. Parsing splits on `:` first, then `=`, so Windows drive-letter paths (`replay:C:\runs\a.tr`) survive intact.
 - **Per candidate (sequential):** rewind the worktree to the tick → fresh restored host → if no agent is active at the tick, spawn a root agent from `--goal` → run until settled (internal 256-tick cap) with real telemetry (tokens/cost) for live candidates (replay: tokens/cost `0`).
 - **`--auto-approve`:** for **unattended** runs on disposable worktrees: each candidate runs only inside its own worktree and the root is never touched; `[permissions].deny` still applies.
-- **Output:** a 9-column Markdown table on `stdout` — `| model | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |` — plus, with `--out`, the JSON report (`metadata` with snapshot/tick/models/verify + per-candidate `results` with every column).
+- **Output:** a Markdown table with one row per run — `| model | run | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |` — followed by one outcome row per candidate — `| model | runs | solved | solve_rate | tokens_per_solved_task | mean_turns_solved | min_tokens_solved | max_tokens_solved |` (`N/A` when nothing solved). `tokens_per_solved_task` charges every run, including failed ones (`total tokens of all N runs / solved runs`). With `--out`, the JSON report has `metadata` (snapshot/tick/verify/runs), one `results` entry per run and `outcomes` per candidate.
+- **Cost:** `estimated_cost_usd` is `unknown` (never `0`) when no price is known for the model; local models report `0` only with explicit `price_in = 0` / `price_out = 0` in the profile.
 - **Reused flags:** `--workspace <dir>`, `--sandbox <off|workspace-write|strict-container>`, `--sandbox-net <offline|localhost|unrestricted>`, `--shell-timeout <secs>`, `--llm-timeout-connect <secs>`, `--llm-timeout-read <secs>`, `--trust-workspace`, `--api-base <url>`, `--allow-custom-auth-host`, `--effort <low|medium|high>`, `--thinking-budget <n>` (a live candidate determines its own `provider:model`).
-- **Actionable validation:** missing `--snapshot-dir`/`--tick`/`--models` produces an error naming the missing flag; unknown provider → `unsupported provider ... (expected `gemini`, `openai` or `anthropic`)`; a missing snapshot store → floor warning, not an error.
+- **Actionable validation:** missing `--snapshot-dir`/`--tick`/`--models` produces an error naming the missing flag; unknown provider → `unsupported provider ... (expected `gemini`, `openai` or `anthropic`)`; `--runs 0` is rejected; a missing snapshot store → floor warning, not an error.
+
+### LLM profiles: limits, cost and harness modes
+
+Optional keys in a `[[llm_profiles]]` block (chapter 03, section 2.6):
+
+| Key | Meaning |
+| --- | --- |
+| `context_tokens` | Model context window in tokens (positive integer). Resolution order: profile `context_tokens` → built-in prefix table → `200000` with a one-time `window assumed` warning in `openonyx doctor` and the status bar. |
+| `price_in` | USD per million input tokens (non-negative). Required with `price_out` for explicit pricing; decimals allowed. |
+| `price_cached_in` | USD per million cached input tokens; defaults to `price_in` when omitted. |
+| `price_out` | USD per million output tokens (non-negative). Required with `price_in`. |
+| `harness` | `classic` (default), `guided`, or `free`. |
+
+- **Unknown cost:** when neither the profile (`price_*`) nor the built-in model table has a price, cost is reported as `unknown` in the status bar, `[meter]` line and bench report, never as `0`. Local endpoints report `0` only when the profile explicitly sets `price_in = 0` and `price_out = 0`.
+- **Guided harness (`harness = "guided"`):** fixed `localise → repair → validate` phases enforced by the soul-agents policy. Tool definitions are identical to the classic loop; an off-phase call is rejected with a one-line error naming the phase and allowed tools. A text-only turn ends `localise`; a text-only repair turn triggers validation, which runs the configured `[verify]` rules and either completes `Done` or returns to `repair` with the failure output in memory.
+- **Runtime switch (`/harness`):** `/harness` shows the current mode (and guided phase); `/harness guided|classic|free` emits an `AgentHarnessSet` event and applies at the next turn boundary without losing memory or the stored phase. Switching to `free` is rejected when the effective sandbox is `off`. Past calls to tools the current mode does not offer are projected as plain text without touching graph memory.
+- **Harness comparison recipe:** run the same tasks for every variant with `--runs 5` (or your chosen `N`) and compare the outcome table:
+
+```sh
+openonyx bench \
+  --snapshot-dir .onyx/vault/<session> --tick <n> \
+  --models "openai:<model>@classic,openai:<model>@guided,openai:<model>@free,openai:<model>@guided-until-repair" \
+  --goal "fix the failing test in src/app.rs" \
+  --verify "cargo test --workspace" \
+  --runs 5 --out harness_compare.json --auto-approve
+```
+
+The report has one row per variant with `solve_rate` (`solved/runs`), `tokens_per_solved_task`, `mean_turns_solved`, `min_tokens_solved` and `max_tokens_solved`; `@guided-until-repair` starts in guided `localise` and switches to `classic` when the agent enters `repair`.
 
 ---
 

@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use onyx_soul_agents::{
-    AgentSpec, AgentState, Attr, AttrRegistry, ConceptId, Ctx, GraphView, IngressEvent, OnyxError,
-    OnyxEvent, OnyxSystem, SystemEvent, Value, Vocab, append_agent_memory, continue_agent,
-    spawn_event,
+    AgentSpec, AgentState, Attr, AttrRegistry, ConceptId, Ctx, GraphView, HarnessMode,
+    IngressEvent, OnyxError, OnyxEvent, OnyxSystem, SystemEvent, Value, Vocab, append_agent_memory,
+    apply_harness_set, continue_agent, harness_set_event, spawn_event,
 };
 use onyx_workspace::{
     RecordedLlmProfile, SproutSupervisor, WorkspaceMode, WorkspaceModeHandle, WorkspaceTools,
@@ -121,6 +121,8 @@ pub(crate) fn is_immediate_session_command(cmd: &str) -> bool {
         || lower.starts_with("/model ")
         || lower == "/effort"
         || lower.starts_with("/effort ")
+        || lower == "/harness"
+        || lower.starts_with("/harness ")
         || lower == "/services"
         || lower.starts_with("/services ")
         || lower == "/service"
@@ -248,6 +250,8 @@ pub enum SlashCommand {
     Model(Option<String>),
     /// `/effort [auto|low|medium|high]` (`SDD-03` Fase 2): cambia el esfuerzo de razonamiento.
     Effort(Option<String>),
+    /// `/harness [guided|classic|free]` (proposal2 D-7): muestra o cambia el modo.
+    Harness(Option<String>),
     Cancel {
         all: bool,
     },
@@ -363,6 +367,17 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
     if lower.starts_with("/effort ") {
         let trimmed = cmd["/effort ".len()..].trim();
         return Some(SlashCommand::Effort(if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }));
+    }
+    if lower == "/harness" {
+        return Some(SlashCommand::Harness(None));
+    }
+    if lower.starts_with("/harness ") {
+        let trimmed = cmd["/harness ".len()..].trim();
+        return Some(SlashCommand::Harness(if trimmed.is_empty() {
             None
         } else {
             Some(trimmed.to_string())
@@ -852,6 +867,14 @@ impl CommandSpawnerSystem {
         tool_names.extend(self.mcp_tool_names.iter().map(|t| t.as_str()));
         let mut spec =
             AgentSpec::new(format!("openonyx-{}", self.counter), goal).with_tools(tool_names);
+        // proposal2 D-7: initialize the agent harness attribute from the active
+        // LLM profile key (`classic` when no profile handle is attached).
+        let initial_harness = self
+            .llm_handle
+            .as_ref()
+            .map(|h| h.active_target().harness.as_str())
+            .unwrap_or("classic");
+        spec = spec.with_extra(v.harness, Value::Text(initial_harness.to_string()));
         if !self.auto_approve {
             // `SDD-04 REQ-04.4`: los tools MCP `mcp__*` requieren aprobación cuando no
             // hay auto-approve (misma regla que los built-in mutantes).
@@ -944,6 +967,18 @@ impl CommandSpawnerSystem {
             );
         }
         if let Some(root_id) = find_latest_root_agent(&*ctx.graph, v) {
+            // proposal2 D-7: profile switches that change `harness` emit the same
+            // AgentHarnessSet event as `/harness` (phase preserved).
+            let want_soul = match target.harness {
+                crate::llm_profile::LlmHarness::Guided => HarnessMode::Guided,
+                crate::llm_profile::LlmHarness::Classic => HarnessMode::Classic,
+                crate::llm_profile::LlmHarness::Free => HarnessMode::Free,
+            };
+            let current = graph_text(&*ctx.graph, root_id, v.harness);
+            if current.as_deref() != Some(want_soul.as_str()) {
+                ctx.outbox.push(harness_set_event(v, root_id, want_soul));
+                apply_harness_set(ctx.graph, v, root_id, want_soul);
+            }
             append_agent_memory(ctx.graph, v, root_id, "system", note, now);
         }
     }
@@ -1545,6 +1580,86 @@ impl OnyxSystem for CommandSpawnerSystem {
                                 effort_label(effort)
                             ),
                         );
+                    }
+                    SlashCommand::Harness(arg_opt) => {
+                        let Some(root_id) = find_latest_root_agent(&*ctx.graph, &v) else {
+                            self.llm_note(
+                                ctx,
+                                &v,
+                                now,
+                                "[/harness] No active agent to switch harness mode.",
+                            );
+                            continue;
+                        };
+                        match arg_opt {
+                            None => {
+                                let mode = graph_text(&*ctx.graph, root_id, v.harness)
+                                    .or_else(|| {
+                                        self.llm_handle
+                                            .as_ref()
+                                            .map(|h| h.active_target().harness.as_str().to_string())
+                                    })
+                                    .unwrap_or_else(|| "classic".to_string());
+                                let note = if mode == "guided" {
+                                    let phase = graph_text(&*ctx.graph, root_id, v.phase)
+                                        .unwrap_or_else(|| "localise".to_string());
+                                    format!(
+                                        "[/harness] Current harness: {mode} (phase: {phase}). Use `/harness guided|classic|free` to switch."
+                                    )
+                                } else {
+                                    format!(
+                                        "[/harness] Current harness: {mode}. Use `/harness guided|classic|free` to switch."
+                                    )
+                                };
+                                self.llm_note(ctx, &v, now, &note);
+                            }
+                            Some(arg) => {
+                                let Some(mode) = HarnessMode::parse(&arg) else {
+                                    self.llm_note(
+                                        ctx,
+                                        &v,
+                                        now,
+                                        &format!(
+                                            "[/harness] Unknown mode `{arg}`. Available modes: guided, classic, free."
+                                        ),
+                                    );
+                                    continue;
+                                };
+                                if mode == HarnessMode::Free {
+                                    if let Some(tools) = &self.tools {
+                                        if let Err(err) = tools.policy().validate_harness("free") {
+                                            self.llm_note(
+                                                ctx,
+                                                &v,
+                                                now,
+                                                &format!(
+                                                    "[/harness] Rejected: {err}. Mode unchanged."
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                                ctx.outbox.push(harness_set_event(&v, root_id, mode));
+                                apply_harness_set(ctx.graph, &v, root_id, mode);
+                                let phase_note = if mode == HarnessMode::Guided {
+                                    let phase = graph_text(&*ctx.graph, root_id, v.phase)
+                                        .unwrap_or_else(|| "localise".to_string());
+                                    format!(" (phase: {phase})")
+                                } else {
+                                    String::new()
+                                };
+                                self.llm_note(
+                                    ctx,
+                                    &v,
+                                    now,
+                                    &format!(
+                                        "[/harness] Harness set to `{}`{phase_note}. Applies at the next turn boundary.",
+                                        mode.as_str()
+                                    ),
+                                );
+                            }
+                        }
                     }
                     SlashCommand::Undo => {
                         let Some(wv) = self.ws_vocab else { continue };
@@ -2419,6 +2534,18 @@ mod tests {
         assert_eq!(
             parse_slash_command("/effort"),
             Some(SlashCommand::Effort(None))
+        );
+        assert_eq!(
+            parse_slash_command("/harness"),
+            Some(SlashCommand::Harness(None))
+        );
+        assert_eq!(
+            parse_slash_command("/harness guided"),
+            Some(SlashCommand::Harness(Some("guided".to_string())))
+        );
+        assert_eq!(
+            parse_slash_command("/HARNESS free"),
+            Some(SlashCommand::Harness(Some("free".to_string())))
         );
         // Con argumento → se conserva la case del usuario.
         assert_eq!(

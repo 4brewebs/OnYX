@@ -793,6 +793,8 @@ TUI CONTROLS & SLASH COMMANDS (chat):
   /model <name>             Change the LLM model of the active target (custom model)
   /effort [auto|low|medium|high]
                           Change the reasoning/thinking effort of the active target
+  /harness [guided|classic|free]
+                          Show or switch the agent harness mode at the next turn boundary
   /new [goal]              Start a fresh agent conversation (optionally passing an immediate <goal>)
   Esc                      Close popup/palette; while TIME FROZEN return to present (without quitting); from F2..F5 back to F1 Chat; in F1 Chat quit cleanly
   Ctrl+C                   Quit cleanly (flushing exit snapshot & transcript if configured)
@@ -2565,7 +2567,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (mut host, ws_vocab) =
                 build_host_with_options(1, config, &run_opts, None, Some(checkpoints.clone()))?;
 
-            host.spawn(&make_spec(goal, cli.auto_approve, &mcp_tool_names));
+            let mut run_spec = make_spec(goal, cli.auto_approve, &mcp_tool_names);
+            run_spec = run_spec.with_extra(
+                host.vocab().harness,
+                onyx_soul_agents::Value::Text(llm.harness.as_str().to_string()),
+            );
+            host.spawn(&run_spec);
 
             let sub_llm = llm.clone();
             // Los workers de subagente no llaman a `spawn_subagent` (sin recursión): sin driver ids
@@ -2897,7 +2904,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let resolved_tr = transcript
                 .as_ref()
                 .map(|t| resolve_read_transcript(&cli.workspace, t));
-            let report = run_doctor(&cli.workspace, resolved_dir.as_ref(), resolved_tr.as_ref());
+            let mut report =
+                run_doctor(&cli.workspace, resolved_dir.as_ref(), resolved_tr.as_ref());
+            // proposal2 D-1: warn when the window is assumed (unknown model and no
+            // profile `context_tokens`). Check the resolved config when available and
+            // declared profiles so `doctor` warns without issuing network calls.
+            let mut reported_unknown_models: Vec<String> = Vec::new();
+            if let Ok((Some(cfg), _, _)) =
+                resolve_llm_config_interactive(&cli, &cli.workspace, policy.llm_profiles())
+            {
+                if cfg.context_tokens.is_none()
+                    && !context::model_context_window_is_known(&cfg.model)
+                {
+                    reported_unknown_models.push(cfg.model.clone());
+                }
+            }
+            for profile in policy.llm_profiles() {
+                if profile.context_tokens.is_none()
+                    && !context::model_context_window_is_known(&profile.model)
+                    && !reported_unknown_models.contains(&profile.model)
+                {
+                    reported_unknown_models.push(profile.model.clone());
+                }
+            }
+            for model in reported_unknown_models {
+                report.warnings.push(format!(
+                    "model `{model}` has no built-in context window and no `context_tokens` in its profile; assuming 200000 tokens (window assumed)"
+                ));
+            }
             report.print();
             if !report.errors.is_empty() {
                 return Err(format!("doctor detected {} error(s)", report.errors.len()).into());
@@ -7045,6 +7079,159 @@ ready_log = "READY_BUS"
             "nota accionable con la causa: {notes:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harness_slash_command_switches_modes_validates_and_shows_phase() {
+        use onyx_soul_agents::GraphView;
+
+        let dir = env::temp_dir().join(format!(
+            "openonyx_harness_cmd_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut policy = WorkspacePolicy::new(&dir).unwrap();
+        policy.sandbox.mode = SandboxMode::Off;
+        let tools = WorkspaceTools::new(policy);
+        let spawner = CommandSpawnerSystem::new(true).with_tools(tools);
+        let (mut host, _ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, Some(Box::new(spawner))).unwrap();
+        let harness_attr = host.vocab().harness;
+        let phase_attr = host.vocab().phase;
+        let spec = make_spec("fix it", true, &[]).with_extra(
+            harness_attr,
+            onyx_soul_agents::Value::Text("classic".into()),
+        );
+        host.spawn(&spec);
+        let mut driver = HeadlessDriver::new();
+        host.step(&mut driver);
+        let id = host.agents()[0];
+
+        let send = |host: &mut AgentHost, driver: &mut HeadlessDriver, cmd: &str| {
+            host.push(OnyxEvent::Ingress(IngressEvent::Command(cmd.into())));
+            host.step(driver);
+        };
+        let last_system_note = |host: &AgentHost, id: onyx_soul_agents::ConceptId| -> String {
+            host.view(id)
+                .memory
+                .into_iter()
+                .rev()
+                .find(|(k, _)| k == "system")
+                .map(|(_, t)| t)
+                .unwrap_or_default()
+        };
+
+        send(&mut host, &mut driver, "/harness");
+        assert!(
+            last_system_note(&host, id).contains("Current harness: classic"),
+            "{}",
+            last_system_note(&host, id)
+        );
+
+        send(&mut host, &mut driver, "/harness turbo");
+        let note = last_system_note(&host, id);
+        assert!(note.contains("turbo"), "{note}");
+        assert!(
+            note.contains("guided") && note.contains("classic") && note.contains("free"),
+            "{note}"
+        );
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+
+        // Free with sandbox off is rejected and mode stays classic.
+        send(&mut host, &mut driver, "/harness free");
+        let note = last_system_note(&host, id);
+        assert!(note.contains("free") && note.contains("off"), "{note}");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+
+        send(&mut host, &mut driver, "/harness guided");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("guided".into()))
+        );
+        assert_eq!(
+            host.graph().get(id, phase_attr),
+            Some(onyx_soul_agents::Value::Text("localise".into()))
+        );
+        // Simulate an agent that had already reached repair.
+        // (Write the graph attribute directly in the test; /harness guided
+        // below can be re-sent after switching away.)
+        send(&mut host, &mut driver, "/harness");
+        let note = last_system_note(&host, id);
+        assert!(
+            note.contains("guided") && note.contains("localise"),
+            "{note}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guided_validate_runs_verify_and_failure_returns_to_repair() {
+        use onyx_soul_agents::GraphView;
+
+        let dir = env::temp_dir().join(format!(
+            "openonyx_guided_verify_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut policy = WorkspacePolicy::new(&dir).unwrap();
+        policy = policy.with_verify(onyx_workspace::VerifyConfig {
+            on_edit: false,
+            max_secs: 10,
+            rules: vec![onyx_workspace::VerifyRule {
+                glob: "**/*".to_string(),
+                command: "exit 1".to_string(),
+                max_secs: Some(5),
+            }],
+        });
+        let tools = WorkspaceTools::new(policy);
+        let (mut host, ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, None).unwrap();
+        let harness_attr = host.vocab().harness;
+        let phase_attr = host.vocab().phase;
+        let spec = make_spec("fix it", true, &[])
+            .with_extra(harness_attr, onyx_soul_agents::Value::Text("guided".into()))
+            .with_extra(phase_attr, onyx_soul_agents::Value::Text("validate".into()));
+        host.spawn(&spec);
+        let mut driver = WorkspaceToolBridge::new(host.vocab(), tools)
+            .with_mode(WorkspaceMode::Build)
+            .with_workspace_vocab(ws_vocab);
+        let mut returned_to_repair = false;
+        for _ in 0..12 {
+            host.step(&mut driver);
+            let Some(id) = host.agents().first().copied() else {
+                continue;
+            };
+            if host.graph().get(id, phase_attr)
+                == Some(onyx_soul_agents::Value::Text("repair".into()))
+            {
+                returned_to_repair = true;
+                break;
+            }
+        }
+        assert!(returned_to_repair, "validate failure must return to repair");
+        let id = host.agents()[0];
+        let mem = host.view(id).memory;
+        assert!(
+            mem.iter()
+                .any(|(k, t)| k == "tool_error" && t.contains("[verify: FAIL]")),
+            "failure output must be in memory: {mem:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
