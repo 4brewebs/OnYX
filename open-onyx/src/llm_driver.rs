@@ -328,7 +328,11 @@ impl PlatformDriver for DynamicLlmDriver {
             // Congela el objetivo activo: un cambio en caliente no muta esta
             // petición (body y URL se construyen síncrono, antes de `thread::spawn`).
             let target = self.profile_handle.active_target();
-            let ctx_cfg = TieredContextConfig::for_model(&target.model);
+            let ctx_cfg = TieredContextConfig::for_model_with_limits(
+                &target.model,
+                target.context_tokens,
+                target.pricing,
+            );
             let is_local = target.is_local_endpoint;
             let model = target.model.clone();
             let api_key = target.api_key.clone();
@@ -685,6 +689,8 @@ mod tests {
             api_key: "test-key".to_string(),
             model: "gpt-4o".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: Some(format!("http://{addr}/v1")),
             project_instructions: String::new(),

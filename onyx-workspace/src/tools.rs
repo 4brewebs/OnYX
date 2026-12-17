@@ -39,6 +39,49 @@ pub struct ToolSchema {
     pub requires_approval: bool,
 }
 
+fn json_value_kind(v: &JsonValue) -> &'static str {
+    match v {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
+
+fn json_value_matches_type(v: &JsonValue, expected: &str) -> bool {
+    match expected {
+        "string" => v.is_string(),
+        "integer" => {
+            v.as_i64().is_some()
+                || v.as_u64().is_some()
+                || v.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+/// Una línea y menos de 200 caracteres para el formato D-5.
+fn clip_tool_error(msg: &str) -> String {
+    let single: String = msg
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if single.chars().count() <= 199 {
+        single
+    } else {
+        let mut out: String = single.chars().take(196).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 /// `SDD-04` 4C-audit: metadatos de una lectura registrada en `seen_reads`.
 /// `exec_seq` es la secuencia de ejecución de tools en el momento de la
 /// lectura (ancora la ventana de deduplicación); `stubbed` indica que la
@@ -1025,6 +1068,96 @@ impl WorkspaceTools {
         self.execute_with_tick(tool, args_json, None)
     }
 
+    /// Nombres de herramientas ofrecidas por el workspace (para errores D-5).
+    fn available_tool_names() -> Vec<String> {
+        let mut names: Vec<String> = Self::schemas_with_subagents_and_drivers(true, &[])
+            .into_iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn tool_is_known(tool: &str) -> bool {
+        #[cfg(feature = "mcp")]
+        if tool.starts_with("mcp__") {
+            return true;
+        }
+        Self::schemas_with_subagents_and_drivers(true, &[])
+            .iter()
+            .any(|s| s.name.as_ref() == tool)
+    }
+
+    /// Valida los argumentos contra el schema JSON de la herramienta y responde
+    /// con el error correctivo de una línea de proposal2 D-5:
+    /// `error: <tool>: <field>: expected <type>, got <value-kind>`.
+    fn validate_tool_args(tool: &str, raw: &str) -> Result<(), String> {
+        let schema = Self::schemas_with_subagents_and_drivers(true, &[])
+            .into_iter()
+            .find(|s| s.name.as_ref() == tool)
+            .map(|s| s.parameters);
+        let Some(schema) = schema else {
+            return Ok(());
+        };
+        let value: JsonValue = serde_json::from_str(raw).map_err(|e| {
+            let first = e
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("invalid json")
+                .to_string();
+            let msg =
+                format!("error: {tool}: arguments: expected object, got invalid json ({first})");
+            clip_tool_error(&msg)
+        })?;
+        let Some(obj) = value.as_object() else {
+            return Err(clip_tool_error(&format!(
+                "error: {tool}: arguments: expected object, got {}",
+                json_value_kind(&value)
+            )));
+        };
+        for req in schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
+            if !obj.contains_key(req) {
+                let expected = schema
+                    .get("properties")
+                    .and_then(|p| p.get(req))
+                    .and_then(|p| p.get("type"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "value".to_string());
+                return Err(clip_tool_error(&format!(
+                    "error: {tool}: {req}: expected {expected}, got missing"
+                )));
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+            for (field, prop_schema) in props {
+                let Some(v) = obj.get(field) else {
+                    continue;
+                };
+                let expected = prop_schema
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "value".to_string());
+                if !json_value_matches_type(v, &expected) {
+                    return Err(clip_tool_error(&format!(
+                        "error: {tool}: {field}: expected {expected}, got {}",
+                        json_value_kind(v)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn execute_with_tick(
         &self,
         tool: &str,
@@ -1039,6 +1172,14 @@ impl WorkspaceTools {
         } else {
             args_json
         };
+        // proposal2 D-5: errores correctivos de una línea antes de ejecutar nada.
+        if !Self::tool_is_known(tool) {
+            return Err(format!(
+                "error: unknown tool {tool}; available: {}",
+                Self::available_tool_names().join(", ")
+            ));
+        }
+        Self::validate_tool_args(tool, raw)?;
         // `FIX-26`: `execute()` no puede saltarse `WorkspaceMode` aunque se invoque
         // directamente fuera del `WorkspaceToolBridge` (p. ej. en Plan/Explore).
         let mode = self.current_workspace_mode();
@@ -1171,7 +1312,10 @@ impl WorkspaceTools {
                     .map_err(|e| format!("invalid MCP tool args for `{tool}`: {e}"))?;
                 registry.call(tool, &args).map_err(|e| e.to_string())
             }
-            _ => Err(format!("unknown workspace tool `{tool}`")),
+            _ => Err(format!(
+                "error: unknown tool {tool}; available: {}",
+                Self::available_tool_names().join(", ")
+            )),
         }
     }
 
@@ -3501,5 +3645,40 @@ mod isolated_tests {
         assert!(!spawn_agent_is_isolated(r#"{"goal":"x","isolated":1}"#));
         assert!(!spawn_agent_is_isolated("not json"));
         assert!(!spawn_agent_is_isolated(r#"{"goal":"#));
+    }
+
+    #[test]
+    fn tool_validation_errors_are_one_line_corrective() {
+        let dir = std::env::temp_dir().join(format!(
+            "openonyx_tool_validation_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let tools = WorkspaceTools::new(policy);
+
+        // Wrong argument type: one line naming tool, field, expected type and got kind.
+        let err = tools.execute("fs_read", r#"{"path":123}"#).unwrap_err();
+        assert_eq!(err, "error: fs_read: path: expected string, got number");
+        assert!(err.len() < 200 && !err.contains('\n'), "{err}");
+
+        // Missing required field uses the same one-line format.
+        let err = tools.execute("fs_read", "{}").unwrap_err();
+        assert_eq!(err, "error: fs_read: path: expected string, got missing");
+
+        // Unknown tool lists available tools without executing anything.
+        let err = tools.execute("not_a_tool", "{}").unwrap_err();
+        assert!(
+            err.starts_with("error: unknown tool not_a_tool; available: "),
+            "{err}"
+        );
+        assert!(err.contains("fs_read"), "{err}");
+        assert!(!err.contains('\n'));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

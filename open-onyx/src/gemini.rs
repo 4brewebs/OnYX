@@ -24,7 +24,7 @@ use std::thread;
 use crate::context::{
     ContextBudget, MeterSink, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle,
     TieredContextConfig, append_meter_line, build_meter_report, extract_gemini_usage,
-    meter_line_for, project_memory,
+    meter_line_for, project_memory_for_view,
 };
 use crate::llm_profile::{LlmTimeouts, api_base_host, is_loopback_host};
 use crate::openai::{
@@ -446,8 +446,8 @@ pub(crate) fn build_request_body_with_harness(
     model: &str,
     harness: crate::llm_profile::LlmHarness,
 ) -> JsonValue {
-    let mut projected = project_memory(&req.goal, &req.memory, &budget);
-    let meter = meter_line_for(req, &projected, model);
+    let mut projected = project_memory_for_view(req, &budget);
+    let meter = meter_line_for(req, &projected, model, &budget);
     append_meter_line(&mut projected.turns, &meter);
     let mut contents: Vec<JsonValue> = Vec::with_capacity(projected.turns.len());
     for turn in projected.turns {
@@ -745,8 +745,9 @@ fn parse_gemini_response_with_meter(
     meter_elapsed_ms: Option<u64>,
 ) -> Reply {
     if let Some(usage) = extract_gemini_usage(json) {
+        let pricing = shared.context_config.pricing;
         if let Some(telemetry) = &shared.telemetry {
-            telemetry.record_turn_for(model, is_local_endpoint, usage);
+            telemetry.record_turn_for_with_pricing(model, is_local_endpoint, usage, pricing);
         }
         if let (Some(sink), Some(elapsed_ms)) = (&shared.meter_sink, meter_elapsed_ms) {
             sink(build_meter_report(
@@ -756,6 +757,7 @@ fn parse_gemini_response_with_meter(
                 is_local_endpoint,
                 usage,
                 elapsed_ms,
+                pricing,
             ));
         }
     }

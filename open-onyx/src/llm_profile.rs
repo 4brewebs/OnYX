@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::anthropic::DEFAULT_ANTHROPIC_MODEL;
-use crate::context::ReasoningEffort;
+use crate::context::{ModelPricing, ReasoningEffort};
 use crate::gemini::DEFAULT_GEMINI_MODEL;
 use crate::openai::DEFAULT_OPENAI_MODEL;
 use onyx_workspace::{LlmProfileConfig, RecordedLlmProfile};
@@ -145,6 +145,10 @@ pub(crate) struct LlmConfig {
     pub(crate) api_key: String,
     pub(crate) model: String,
     pub(crate) effort: Option<ReasoningEffort>,
+    /// proposal2 D-1: optional model window from the profile.
+    pub(crate) context_tokens: Option<usize>,
+    /// proposal2 D-1: optional explicit prices from the profile.
+    pub(crate) pricing: Option<ModelPricing>,
     /// Presupuesto explícito de extended thinking Anthropic (`REQ-04.2`):
     /// `--thinking-budget` / `ANTHROPIC_THINKING_BUDGET` (`Some(0)` = off
     /// explícito; `None` = se deriva de `--effort`). Solo aplica a Anthropic.
@@ -264,6 +268,8 @@ pub(crate) struct ResolvedLlmTarget {
     pub(crate) harness: LlmHarness,
     pub(crate) model: String,
     pub(crate) effort: Option<ReasoningEffort>,
+    pub(crate) context_tokens: Option<usize>,
+    pub(crate) pricing: Option<ModelPricing>,
     /// Presupuesto explícito de extended thinking Anthropic (`REQ-04.2`),
     /// conservado en caliente al cambiar provider/modelo/esfuerzo.
     pub(crate) thinking_budget: Option<u64>,
@@ -349,6 +355,8 @@ struct LlmProfileEntry {
     harness: LlmHarness,
     model: String,
     effort: Option<ReasoningEffort>,
+    context_tokens: Option<usize>,
+    pricing: Option<ModelPricing>,
     /// Base URL ya validada con [`validate_api_base`] en el registro.
     api_base: Option<String>,
     key_source: LlmKeySource,
@@ -364,6 +372,8 @@ struct LlmActiveState {
     harness: LlmHarness,
     model: String,
     effort: Option<ReasoningEffort>,
+    context_tokens: Option<usize>,
+    pricing: Option<ModelPricing>,
     thinking_budget: Option<u64>,
     api_key: String,
     api_base: Option<String>,
@@ -453,6 +463,8 @@ impl LlmProfileHandle {
                 harness: LlmHarness::Classic,
                 model: String::new(),
                 effort: None,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget: None,
                 api_key: String::new(),
                 api_base: None,
@@ -533,6 +545,8 @@ impl LlmProfileHandle {
             harness: LlmHarness::from_config(&p.harness),
             model: p.model.clone(),
             effort,
+            context_tokens: p.context_tokens,
+            pricing: ModelPricing::from_profile(p.price_in, p.price_cached_in, p.price_out),
             api_base,
             key_source,
             available,
@@ -552,6 +566,8 @@ impl LlmProfileHandle {
             harness: cfg.harness,
             model: cfg.model.clone(),
             effort: cfg.effort,
+            context_tokens: cfg.context_tokens,
+            pricing: cfg.pricing,
             api_base: cfg.api_base.clone(),
             key_source: LlmKeySource::Startup,
             available: true,
@@ -590,11 +606,12 @@ impl LlmProfileHandle {
             .map(|e| e.id.clone())
             .unwrap_or_else(|| "default".to_string());
 
-        let active_harness = entries
-            .iter()
-            .find(|e| e.id == active_profile_id)
-            .map(|e| e.harness)
-            .unwrap_or(cfg.harness);
+        let active_entry = entries.iter().find(|e| e.id == active_profile_id);
+        let active_harness = active_entry.map(|e| e.harness).unwrap_or(cfg.harness);
+        let active_context_tokens = active_entry
+            .and_then(|e| e.context_tokens)
+            .or(cfg.context_tokens);
+        let active_pricing = active_entry.and_then(|e| e.pricing).or(cfg.pricing);
         let state = LlmRegistryState {
             configured: true,
             entries,
@@ -604,6 +621,8 @@ impl LlmProfileHandle {
                 harness: active_harness,
                 model: cfg.model.clone(),
                 effort: cfg.effort,
+                context_tokens: active_context_tokens,
+                pricing: active_pricing,
                 thinking_budget: cfg.thinking_budget,
                 api_key: cfg.api_key.clone(),
                 api_base: cfg.api_base.clone(),
@@ -710,6 +729,8 @@ impl LlmProfileHandle {
             harness: st.active.harness,
             model: st.active.model.clone(),
             effort: st.active.effort,
+            context_tokens: st.active.context_tokens,
+            pricing: st.active.pricing,
             thinking_budget: st.active.thinking_budget,
             api_key: st.active.api_key.clone(),
             api_base: st.active.api_base.clone(),
@@ -764,6 +785,8 @@ impl LlmProfileHandle {
             harness: entry.harness,
             model: entry.model.clone(),
             effort: entry.effort,
+            context_tokens: entry.context_tokens,
+            pricing: entry.pricing,
             thinking_budget: st.active.thinking_budget,
             api_key,
             api_base: entry.api_base.clone(),
@@ -854,18 +877,20 @@ impl LlmProfileHandle {
             .unwrap_or_else(|| "custom".to_string());
 
         st.configured = true;
-        let harness = st
-            .entries
-            .iter()
-            .find(|e| e.id == profile_id)
+        let matched_entry = st.entries.iter().find(|e| e.id == profile_id);
+        let harness = matched_entry
             .map(|e| e.harness)
             .unwrap_or(LlmHarness::Classic);
+        let context_tokens = matched_entry.and_then(|e| e.context_tokens);
+        let pricing = matched_entry.and_then(|e| e.pricing);
         st.active = LlmActiveState {
             profile_id,
             provider: req.provider,
             harness,
             model: model.to_string(),
             effort: req.effort,
+            context_tokens,
+            pricing,
             thinking_budget: req.thinking_budget.or(st.active.thinking_budget),
             api_key,
             api_base,
@@ -940,6 +965,8 @@ impl LlmProfileHandle {
                 harness: entry.harness,
                 model: entry.model.clone(),
                 effort: st.active.effort,
+                context_tokens: entry.context_tokens,
+                pricing: entry.pricing,
                 thinking_budget: st.active.thinking_budget,
                 api_key,
                 api_base: entry.api_base.clone(),
@@ -978,6 +1005,8 @@ impl LlmProfileHandle {
                 harness: LlmHarness::Classic,
                 model: provider.default_model().to_string(),
                 effort: st.active.effort,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget: st.active.thinking_budget,
                 api_key,
                 api_base,
@@ -1160,6 +1189,28 @@ fn validate_profile_metadata(profile: &LlmProfileConfig) -> Result<(), String> {
     if let Some(env_name) = &profile.api_key_env {
         validate_env_var_name(env_name)?;
     }
+    if !matches!(profile.harness.as_str(), "classic" | "free" | "guided") {
+        return Err(format!(
+            "profile `harness` must be `classic`, `free` or `guided`, got `{}`",
+            profile.harness
+        ));
+    }
+    if profile.context_tokens == Some(0) {
+        return Err("profile `context_tokens` must be greater than 0".to_string());
+    }
+    for (name, value) in [
+        ("price_in", profile.price_in),
+        ("price_cached_in", profile.price_cached_in),
+        ("price_out", profile.price_out),
+    ] {
+        if let Some(v) = value {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!(
+                    "profile `{name}` must be a finite non-negative number, got `{v}`"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1207,6 +1258,21 @@ fn format_profile_toml_block(p: &LlmProfileConfig) -> String {
         .filter(|s| !s.is_empty())
     {
         block.push_str(&format!("api_key_env = {}\n", toml_escape_str(env_name)));
+    }
+    if !p.harness.is_empty() {
+        block.push_str(&format!("harness = {}\n", toml_escape_str(&p.harness)));
+    }
+    if let Some(tokens) = p.context_tokens {
+        block.push_str(&format!("context_tokens = {tokens}\n"));
+    }
+    if let Some(price) = p.price_in {
+        block.push_str(&format!("price_in = {price}\n"));
+    }
+    if let Some(price) = p.price_cached_in {
+        block.push_str(&format!("price_cached_in = {price}\n"));
+    }
+    if let Some(price) = p.price_out {
+        block.push_str(&format!("price_out = {price}\n"));
     }
     block
 }
@@ -1334,6 +1400,8 @@ mod tests {
             api_key: "startup-key".to_string(),
             model: model.to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: api_base.map(|s| s.to_string()),
             project_instructions: String::new(),
@@ -1356,6 +1424,10 @@ mod tests {
             api_base: api_base.map(|s| s.to_string()),
             api_key_env: api_key_env.map(|s| s.to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }
     }
 
@@ -1661,6 +1733,10 @@ mod tests {
             api_base: None,
             api_key_env: Some(key_env.to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         };
         let handle = LlmProfileHandle::new(
             &startup_cfg(LlmProvider::Gemini, DEFAULT_GEMINI_MODEL, None),
@@ -1824,6 +1900,10 @@ mod tests {
             api_base: Some("http://127.0.0.1:11434/v1".to_string()),
             api_key_env: Some("OLLAMA_KEY".to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         };
         save_profile_metadata_to_path(&cfg_path, &prof).expect("save profile metadata");
         let saved_text = fs::read_to_string(&cfg_path).unwrap();

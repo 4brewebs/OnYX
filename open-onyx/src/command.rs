@@ -936,7 +936,12 @@ impl CommandSpawnerSystem {
             );
         }
         if let Some(tel) = &self.telemetry {
-            tel.set_active_model(&target.model, target.is_local_endpoint);
+            tel.set_active_model_with_limits(
+                &target.model,
+                target.is_local_endpoint,
+                target.context_tokens,
+                target.pricing,
+            );
         }
         if let Some(root_id) = find_latest_root_agent(&*ctx.graph, v) {
             append_agent_memory(ctx.graph, v, root_id, "system", note, now);
@@ -1121,7 +1126,12 @@ impl OnyxSystem for CommandSpawnerSystem {
                 handle.restore_from_graph(&rec);
                 if let Some(tel) = &self.telemetry {
                     let target = handle.active_target();
-                    tel.set_active_model(&target.model, target.is_local_endpoint);
+                    tel.set_active_model_with_limits(
+                        &target.model,
+                        target.is_local_endpoint,
+                        target.context_tokens,
+                        target.pricing,
+                    );
                 }
             }
         }

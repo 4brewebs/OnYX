@@ -616,7 +616,13 @@ fn tool_outside_the_agents_toolset_is_denied() {
     let id = w.spawn(&AgentSpec::new("alice", "g").with_tools(["search"]));
     let out = w.run(vec![Reply::call(id, 1, "shell ls").to_event()]);
     assert!(tool_calls(&w.v, &out).is_empty(), "{out:?}");
-    assert_eq!(w.memory(id), [("denied".into(), "shell".into())]);
+    assert_eq!(
+        w.memory(id),
+        [(
+            "tool_error".into(),
+            "error: unknown tool shell; available: search".into()
+        )]
+    );
     assert_eq!(w.state(id), AgentState::Thinking);
     assert_eq!(w.int(id, w.v.pending), 2);
 }

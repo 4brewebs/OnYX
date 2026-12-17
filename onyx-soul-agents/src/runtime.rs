@@ -441,7 +441,24 @@ impl Step<'_> {
                         self.dispatch_tool_call(ctx, id, request, tool, args, call_id);
                     }
                 } else {
-                    self.remember(ctx, id, "denied", &tool);
+                    // proposal2 D-5: error correctivo de una línea enumerando las
+                    // herramientas ofrecidas al agente; nada se ejecuta.
+                    let mut available: Vec<String> = ctx
+                        .graph
+                        .related(id, v.rel_tool)
+                        .into_iter()
+                        .filter_map(|t| text(&*ctx.graph, t, v.tool_name))
+                        .collect();
+                    available.sort();
+                    self.remember(
+                        ctx,
+                        id,
+                        "tool_error",
+                        &format!(
+                            "error: unknown tool {tool}; available: {}",
+                            available.join(", ")
+                        ),
+                    );
                     ctx.graph.set(id, v.pending, Value::Int(0));
                     self.set_state(ctx, id, AgentState::Idle);
                 }

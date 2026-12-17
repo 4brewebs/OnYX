@@ -478,7 +478,7 @@ pub struct WebTelemetrySnapshot {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub thinking_tokens: u64,
-    pub estimated_cost_usd: f64,
+    pub estimated_cost_usd: Option<f64>,
 }
 
 /// Metadatos públicos de un perfil LLM registrado (**SDD-03** Fase 4).
@@ -3856,7 +3856,12 @@ fn dispatch_http_request<W: Write>(
             let update_telemetry = |target: &crate::llm_profile::ResolvedLlmTarget| {
                 if let Ok(g) = hub.telemetry.lock() {
                     if let Some(tel) = g.as_ref() {
-                        tel.set_active_model(&target.model, target.is_local_endpoint);
+                        tel.set_active_model_with_limits(
+                            &target.model,
+                            target.is_local_endpoint,
+                            target.context_tokens,
+                            target.pricing,
+                        );
                     }
                 }
             };
@@ -3984,6 +3989,10 @@ fn dispatch_http_request<W: Write>(
                                         api_base: api_base.clone(),
                                         api_key_env: api_key_env.clone(),
                                         harness: "classic".to_string(),
+                                        context_tokens: None,
+                                        price_in: None,
+                                        price_cached_in: None,
+                                        price_out: None,
                                     };
                                     match user_global_config_path() {
                                         None => Err(
@@ -5495,6 +5504,8 @@ mod tests {
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -5557,6 +5568,8 @@ mod tests {
             api_key: "startup-key-secret-do-not-leak".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -5571,6 +5584,10 @@ mod tests {
             api_base: None,
             api_key_env: Some("ONYX_TEST_LLM_OPENAI_SECRET".to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }];
         // Determinismo: aislar los envs de credenciales/base del CI para que
         // `available_providers` salga solo del registro.

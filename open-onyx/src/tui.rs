@@ -2569,6 +2569,10 @@ impl TuiInner {
                 api_base: validated_base,
                 api_key_env: api_key_env.clone(),
                 harness: "classic".to_string(),
+                context_tokens: None,
+                price_in: None,
+                price_cached_in: None,
+                price_out: None,
             };
             let Some(path) = user_global_config_path() else {
                 self.llm_setup.error =
@@ -2605,8 +2609,12 @@ impl TuiInner {
             profile_id: profile_id_opt,
         }) {
             Ok(target) => {
-                self.telemetry
-                    .set_active_model(&target.model, target.is_local_endpoint);
+                self.telemetry.set_active_model_with_limits(
+                    &target.model,
+                    target.is_local_endpoint,
+                    target.context_tokens,
+                    target.pricing,
+                );
                 self.llm_setup.api_key.clear();
                 self.llm_setup.error = None;
                 self.llm_setup.open = false;
@@ -3413,6 +3421,8 @@ mod tests {
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),

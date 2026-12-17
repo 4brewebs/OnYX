@@ -16,7 +16,8 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::context::{
     MeterSink, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle, TieredContextConfig,
-    append_meter_line, build_meter_report, extract_openai_usage, meter_line_for, project_memory,
+    append_meter_line, build_meter_report, extract_openai_usage, meter_line_for,
+    project_memory_for_view,
 };
 use crate::gemini::{
     PendingCallQueue, QueuedToolCall, StreamPreviewHandle, next_queued_call, push_queued_calls,
@@ -115,8 +116,8 @@ pub(crate) fn build_openai_request_body_with_harness(
     mcp_schemas: &[ToolSchema],
     harness: crate::llm_profile::LlmHarness,
 ) -> JsonValue {
-    let mut projected = project_memory(&req.goal, &req.memory, &budget);
-    let meter = meter_line_for(req, &projected, model);
+    let mut projected = project_memory_for_view(req, &budget);
+    let meter = meter_line_for(req, &projected, model, &budget);
     append_meter_line(&mut projected.turns, &meter);
     let mut messages = Vec::with_capacity(projected.turns.len() + 1);
     messages.push(json!({
@@ -318,6 +319,7 @@ pub(crate) fn parse_openai_response(
         is_local_endpoint,
         None,
         None,
+        None,
     )
 }
 
@@ -332,10 +334,11 @@ fn parse_openai_response_with_meter(
     is_local_endpoint: bool,
     meter_sink: Option<&MeterSink>,
     meter_elapsed_ms: Option<u64>,
+    pricing: Option<crate::context::ModelPricing>,
 ) -> Reply {
     if let Some(usage) = extract_openai_usage(json) {
         if let Some(tel) = telemetry {
-            tel.record_turn_for(model, is_local_endpoint, usage);
+            tel.record_turn_for_with_pricing(model, is_local_endpoint, usage, pricing);
         }
         if let (Some(sink), Some(elapsed_ms)) = (meter_sink, meter_elapsed_ms) {
             sink(build_meter_report(
@@ -345,6 +348,7 @@ fn parse_openai_response_with_meter(
                 is_local_endpoint,
                 usage,
                 elapsed_ms,
+                pricing,
             ));
         }
     }
@@ -715,6 +719,7 @@ pub(crate) fn execute_openai_http(
             is_local_endpoint,
             shared.meter_sink.as_ref(),
             Some(started.elapsed().as_millis() as u64),
+            shared.context_config.pricing,
         );
     }
     Reply::fail(agent, request, "openai request exhausted retries")
@@ -798,6 +803,7 @@ pub(crate) fn execute_openai_stream_http(target: OpenAiStreamTarget<'_>, body: J
             target.is_local_endpoint,
             target.shared.meter_sink.as_ref(),
             Some(started.elapsed().as_millis() as u64),
+            target.shared.context_config.pricing,
         );
     }
     Reply::fail(

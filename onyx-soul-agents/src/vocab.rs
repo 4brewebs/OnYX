@@ -116,6 +116,8 @@ pub struct Vocab {
     // proposal1 D-4: per-agent meter attributes (not stored in memory).
     pub meter_reported: Attr,
     pub meter_ctx: Attr,
+    /// Input + output tokens reported for the last turn (proposal2 D-2).
+    pub meter_ctx_total: Attr,
     pub meter_input: Attr,
     pub meter_cached: Attr,
     pub meter_output: Attr,
@@ -206,6 +208,7 @@ impl Vocab {
 
             meter_reported: a("meter.reported"),
             meter_ctx: a("meter.ctx"),
+            meter_ctx_total: a("meter.ctx_total"),
             meter_input: a("meter.input"),
             meter_cached: a("meter.cached"),
             meter_output: a("meter.output"),
@@ -278,6 +281,7 @@ impl Vocab {
             self.mem_ops,
             self.meter_reported,
             self.meter_ctx,
+            self.meter_ctx_total,
             self.meter_input,
             self.meter_cached,
             self.meter_output,

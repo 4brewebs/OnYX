@@ -2157,7 +2157,9 @@
       dom.ctxChip.textContent = pct >= 90 ? `▲ ctx ${pct}%` : `◔ ctx ${pct}%`;
     }
 
-    const costText = `$${Number(tel.estimated_cost_usd || 0).toFixed(4)}`;
+    const costText = tel.estimated_cost_usd == null
+      ? 'unknown'
+      : `$${Number(tel.estimated_cost_usd).toFixed(4)}`;
     if (dom.costBadge.textContent !== costText) dom.costBadge.textContent = costText;
     dom.telIn.textContent = formatTokens(tel.input_tokens);
     dom.telCache.textContent = formatTokens(tel.cached_tokens);

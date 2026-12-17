@@ -124,6 +124,8 @@ struct CliArgs {
     bench_out: Option<PathBuf>,
     /// `--goal <text>` (bench: agente raíz si no hay agente activo en el tick).
     bench_goal: Option<String>,
+    /// `--runs <n>` (bench: repeticiones por candidato live; proposal2 D-4).
+    bench_runs: Option<usize>,
 }
 
 impl CliArgs {
@@ -163,6 +165,7 @@ impl CliArgs {
             bench_verify: None,
             bench_out: None,
             bench_goal: None,
+            bench_runs: None,
         }
     }
 }
@@ -256,6 +259,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
     let mut bench_verify: Option<String> = None;
     let mut bench_out: Option<PathBuf> = None;
     let mut bench_goal: Option<String> = None;
+    let mut bench_runs: Option<usize> = None;
     let mut tick_opt: Option<u64> = None;
     let mut transcript_opt: Option<PathBuf> = None;
     let mut list = false;
@@ -505,6 +509,16 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
                 let g = args.next().ok_or("--goal requires text")?;
                 bench_goal = Some(g);
             }
+            "--runs" => {
+                let s = args.next().ok_or("--runs requires a positive integer")?;
+                let parsed = s
+                    .parse::<usize>()
+                    .map_err(|_| "--runs must be a positive integer")?;
+                if parsed == 0 {
+                    return Err("--runs must be > 0".to_string());
+                }
+                bench_runs = Some(parsed);
+            }
             "--transcript" => {
                 let p = args.next().ok_or("--transcript requires a path")?;
                 transcript_opt = Some(PathBuf::from(p));
@@ -655,11 +669,12 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
         bench_verify,
         bench_out,
         bench_goal,
+        bench_runs,
     })
 }
 
 fn usage() -> String {
-    "Usage:\n  openonyx chat [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx run <goal> [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]\n  openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--dry-run]\n  openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [--workspace <dir>] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-approve] [--allow-unconfined-auto-approve] [--trust-workspace] [--api-base <url>] [--allow-custom-auth-host] [--effort <low|medium|high>] [--thinking-budget <tokens>]\n  openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]\n  openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]\n  openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx [--help | -h | --version | -V]".to_string()
+    "Usage:\n  openonyx chat [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx run <goal> [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]\n  openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--dry-run]\n  openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--runs <n>] [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [--workspace <dir>] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-approve] [--allow-unconfined-auto-approve] [--trust-workspace] [--api-base <url>] [--allow-custom-auth-host] [--effort <low|medium|high>] [--thinking-budget <tokens>]\n  openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]\n  openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]\n  openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx [--help | -h | --version | -V]".to_string()
 }
 
 fn help_text() -> String {
@@ -944,6 +959,8 @@ fn resolve_llm_config(
                 api_key,
                 model,
                 effort,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget,
                 api_base,
                 project_instructions,
@@ -987,6 +1004,8 @@ fn resolve_llm_config(
                 api_key,
                 model,
                 effort,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget,
                 api_base,
                 project_instructions,
@@ -1027,6 +1046,8 @@ fn resolve_llm_config(
                 api_key,
                 model,
                 effort,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget,
                 api_base,
                 project_instructions,
@@ -1247,6 +1268,8 @@ fn resolve_replay_llm_config(cli: &CliArgs) -> Result<LlmConfig, Box<dyn std::er
         api_key: String::new(),
         model,
         effort,
+        context_tokens: None,
+        pricing: None,
         thinking_budget: None,
         api_base,
         project_instructions: String::new(),
@@ -1261,7 +1284,8 @@ fn build_sync_responder(
     driver_ids: &[String],
     mcp_schemas: &Arc<Vec<ToolSchema>>,
 ) -> Box<dyn Responder> {
-    let ctx_cfg = TieredContextConfig::for_model(&llm.model);
+    let ctx_cfg =
+        TieredContextConfig::for_model_with_limits(&llm.model, llm.context_tokens, llm.pricing);
     match llm.provider {
         LlmProvider::Gemini => {
             let mut r = GeminiResponder::new(llm.api_key.clone(), llm.model.clone())
@@ -1321,6 +1345,8 @@ fn llm_config_from_target(target: &ResolvedLlmTarget) -> LlmConfig {
         api_key: target.api_key.clone(),
         model: target.model.clone(),
         effort: target.effort,
+        context_tokens: target.context_tokens,
+        pricing: target.pricing,
         thinking_budget: target.thinking_budget,
         api_base: target.api_base.clone(),
         project_instructions: target.project_instructions.to_string(),
@@ -1538,8 +1564,17 @@ fn launch_interactive_chat(
     } else {
         None
     };
-    let ctx_cfg = TieredContextConfig::for_model(&startup_model);
-    let telemetry = SessionTelemetryHandle::new(&startup_model, startup_target.is_local_endpoint);
+    let ctx_cfg = TieredContextConfig::for_model_with_limits(
+        &startup_model,
+        startup_target.context_tokens,
+        startup_target.pricing,
+    );
+    let telemetry = SessionTelemetryHandle::new_with_limits(
+        &startup_model,
+        startup_target.is_local_endpoint,
+        startup_target.context_tokens,
+        startup_target.pricing,
+    );
     let checkpoints = PendingCheckpoints::default();
     let chat_config = AgentConfig {
         default_max_steps: cli.max_steps.unwrap_or(128),
@@ -1847,7 +1882,12 @@ fn launch_web_serve(
     } else {
         None
     };
-    let telemetry = SessionTelemetryHandle::new(&startup_model, startup_target.is_local_endpoint);
+    let telemetry = SessionTelemetryHandle::new_with_limits(
+        &startup_model,
+        startup_target.is_local_endpoint,
+        startup_target.context_tokens,
+        startup_target.pricing,
+    );
     let checkpoints = PendingCheckpoints::default();
     let serve_config = AgentConfig {
         default_max_steps: cli.max_steps.unwrap_or(128),
@@ -2485,6 +2525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_steps: cli.max_steps,
                 auto_approve: cli.auto_approve,
                 shell_timeout_secs: cli.shell_timeout_secs,
+                runs: cli.bench_runs,
                 wt_base: None,
             };
             if let Err(e) = bench::run_bench(&args) {
@@ -2556,7 +2597,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ws_vocab: Some(ws_vocab),
                 })
                 .with_workspace_bridge(ws_bridge);
-            let telemetry = SessionTelemetryHandle::new(&llm.model, llm.api_base.is_some());
+            let telemetry = SessionTelemetryHandle::new_with_limits(
+                &llm.model,
+                llm.api_base.is_some(),
+                llm.context_tokens,
+                llm.pricing,
+            );
             let mut driver = RecordingBridge::new(
                 host.vocab(),
                 build_sync_responder(&llm, Some(telemetry.clone()), &driver_ids, &mcp_schemas),
@@ -2956,6 +3002,10 @@ mod tests {
             api_base: Some("http://localhost:11434/v1".to_string()),
             api_key_env: None,
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }];
         let (cfg, _timeouts, _instr) =
             resolve_llm_config_interactive(&cli, &cli.workspace, &profiles).unwrap();
@@ -3413,6 +3463,8 @@ mod tests {
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -3427,6 +3479,10 @@ mod tests {
                 api_base: None,
                 api_key_env: Some(fast_key_env.to_string()),
                 harness: "classic".to_string(),
+                context_tokens: None,
+                price_in: None,
+                price_cached_in: None,
+                price_out: None,
             },
             onyx_workspace::LlmProfileConfig {
                 id: "oai".to_string(),
@@ -3436,6 +3492,10 @@ mod tests {
                 api_base: None,
                 api_key_env: Some(oai_key_env.to_string()),
                 harness: "classic".to_string(),
+                context_tokens: None,
+                price_in: None,
+                price_cached_in: None,
+                price_out: None,
             },
         ];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
@@ -3579,6 +3639,8 @@ mod tests {
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -3592,6 +3654,10 @@ mod tests {
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
         let telemetry = SessionTelemetryHandle::new("gemini-4-hydrogen", false);
@@ -3705,6 +3771,8 @@ mod tests {
             api_key: "live-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -3718,6 +3786,10 @@ mod tests {
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }];
 
         // Sesión en vivo: `/effort high` → `/profile fast` → `/effort` (vuelve a auto).
@@ -3763,6 +3835,8 @@ mod tests {
             api_key: "replay-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
