@@ -27,6 +27,21 @@ const CHROME_CANDIDATES: &[&str] = &[
 
 const LEVEL_H_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Flags herméticos comunes a todo Chrome headless del arnés: evitan que
+/// actualizaciones, sync, extensiones o `/dev/shm` pequeno bloqueen el arranque
+/// en runners CI con poca CPU/memoria.
+const CHROME_HERMETIC_FLAGS: &[&str] = &[
+    "--disable-gpu",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+];
+
 /// Directorio temporal `--user-data-dir` borrado en `Drop`.
 struct TempProfileDir(PathBuf);
 
@@ -222,20 +237,16 @@ pub fn file_url(path: &Path, query: Option<&str>) -> Result<String, String> {
 pub fn dump_dom(chrome: &Path, url: &str) -> Result<String, String> {
     let profile = TempProfileDir::new("level_h")?;
     let mut cmd = Command::new(chrome);
-    cmd.args([
-        "--headless=new",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--virtual-time-budget=5000",
-    ])
-    .arg(format!("--user-data-dir={}", profile.path().display()))
-    .args(extra_chrome_flags())
-    .arg("--dump-dom")
-    .arg(url)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.arg("--headless=new")
+        .args(CHROME_HERMETIC_FLAGS)
+        .arg("--virtual-time-budget=5000")
+        .arg(format!("--user-data-dir={}", profile.path().display()))
+        .args(extra_chrome_flags())
+        .arg("--dump-dom")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -355,7 +366,8 @@ pub struct Cdp {
 
 #[cfg(unix)]
 impl Cdp {
-    const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+    /// Margen amplio para que Chrome arranque bajo carga en runners CI.
+    const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// Lanza Chrome headless conectado por `--remote-debugging-pipe` (fd 3 ← stdin, fd 4 → stdout;
     /// fd 0 y fd 1 de Chrome van a `/dev/null` tras duplicar los pipes para no contaminar el stream).
@@ -365,13 +377,9 @@ impl Cdp {
         cmd.arg("-c")
             .arg(r#"exec "$0" "$@" 3<&0 4>&1 0</dev/null 1>/dev/null"#)
             .arg(chrome)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--remote-debugging-pipe",
-            ])
+            .arg("--headless=new")
+            .args(CHROME_HERMETIC_FLAGS)
+            .arg("--remote-debugging-pipe")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .args(extra_chrome_flags())
             .arg("about:blank")
@@ -531,16 +539,31 @@ impl Cdp {
             .and_then(|()| stdin.flush())
             .map_err(|e| format!("failed to write CDP call {method}: {e}"))?;
 
-        let deadline = Instant::now() + Self::CALL_TIMEOUT;
+        let timeout = Self::CALL_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(format!("CDP call `{method}` (id={id}) timed out"));
+                return Err(format!(
+                    "CDP call `{method}` (id={id}) timed out after {timeout:?}"
+                ));
             }
-            let frame = self
-                .rx
-                .recv_timeout(remaining)
-                .map_err(|e| format!("CDP call `{method}` (id={id}) recv error: {e}"))??;
+            let frame = match self.rx.recv_timeout(remaining) {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(e)) => {
+                    return Err(format!("CDP call `{method}` (id={id}) recv error: {e}"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "CDP call `{method}` (id={id}) timed out after {timeout:?}"
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "CDP pipe closed while waiting for `{method}` (id={id})"
+                    ));
+                }
+            };
             if frame.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = frame.get("error") {
                     return Err(format!("CDP call `{method}` returned error: {err}"));

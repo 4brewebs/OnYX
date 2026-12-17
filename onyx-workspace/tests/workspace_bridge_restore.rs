@@ -186,3 +186,40 @@ fn restore_with_same_bridge_executes_new_tool_call() {
     );
     assert!(got_result, "the agent must receive the tool result");
 }
+
+/// Paridad con `RecordingBridge` (`FIX-01`): incluso si el caller construye
+/// `WorkspaceToolBridge` sin `with_restore_epoch`, la poda de `dispatched` en
+/// `present()` evita que las claves de la línea anterior bloqueen el turno nuevo.
+#[test]
+fn restore_with_same_bridge_without_epoch_executes_new_tool_call() {
+    let ws = TempDir::new("same_no_epoch");
+    let store = Store::default();
+    let model = HeadlessHandle::new();
+    let mut host = new_host(store.clone());
+    let tools = WorkspaceTools::new(WorkspacePolicy::new(ws.path()).unwrap());
+    let mut drv = WorkspaceToolBridge::new(host.vocab(), tools).wrapping(model.driver());
+
+    host.request_snapshot("cut");
+    host.step(&mut drv);
+    assert!(store.0.borrow().contains_key("cut"));
+    assert!(step_until_thinking(&mut host, &mut drv, 20));
+    let agent = host.agents()[0];
+
+    model.push_event(write_call(agent, 1, "one").to_event());
+    host.step(&mut drv);
+    host.step(&mut drv);
+    assert!(step_until_thinking(&mut host, &mut drv, 20));
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "one");
+
+    model.push_event(Reply::done(agent, 2, "ok").to_event());
+    host.step(&mut drv);
+    assert_eq!(host.agent_state(agent), Some(AgentState::Done));
+
+    let got_result = second_turn(&mut host, &mut drv, &model);
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "two",
+        "the new fs_write after restore must run even without restore_epoch"
+    );
+    assert!(got_result, "the agent must receive the tool result");
+}

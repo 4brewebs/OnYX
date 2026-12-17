@@ -67,7 +67,9 @@ pub fn render_toon(rows: &[ToonRow], opts: ToonPageOptions) -> String {
             break;
         }
         let line = encode_row(row);
-        if emitted > 0 && out.len() + line.len() + 64 > max_bytes {
+        // El límite de bytes se aplica también a la primera fila: una fila colosal
+        // no debe desbordar `max_bytes` ni romper la página.
+        if out.len() + line.len() + 64 > max_bytes {
             break;
         }
         out.push_str(&line);
@@ -106,24 +108,71 @@ pub fn decode_toon(input: &str) -> Result<Vec<ToonRow>, ScentError> {
     for (idx, line) in lines {
         let line_no = idx + 1;
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || is_toon_comment(trimmed) {
             continue;
         }
-        let fields = split_escaped_fields(line);
+        let mut fields = split_escaped_fields(line);
         if fields.len() != 4 {
             return Err(ScentError::InvalidToon {
                 line: line_no,
                 message: format!("expected 4 pipe-delimited fields, found {}", fields.len()),
             });
         }
+        // `encode_row` separa con `" | "`: se retira exactamente un espacio de relleno
+        // por lado, sin recortar espacios propios del campo (round-trip exacto).
+        strip_delimiter_padding(&mut fields);
         rows.push(ToonRow {
-            subject: fields[0].trim().to_string(),
-            predicate: fields[1].trim().to_string(),
-            object: fields[2].trim().to_string(),
-            meta: fields[3].trim().to_string(),
+            subject: fields[0].clone(),
+            predicate: fields[1].clone(),
+            object: fields[2].clone(),
+            meta: fields[3].clone(),
         });
     }
     Ok(rows)
+}
+
+/// Una línea `#` es comentario si es metadato conocido (`# cols:`/`# page:`/`# total:`)
+/// o no contiene ningún `|` sin escapar. Una fila de datos cuyo `subject` empieza por `#`
+/// siempre tiene 4 campos con separadores, así que no se confunde con un comentario.
+fn is_toon_comment(trimmed: &str) -> bool {
+    if !trimmed.starts_with('#') {
+        return false;
+    }
+    if trimmed.starts_with("# cols:")
+        || trimmed.starts_with("# page:")
+        || trimmed.starts_with("# total:")
+    {
+        return true;
+    }
+    !has_unescaped_pipe(trimmed)
+}
+
+fn has_unescaped_pipe(line: &str) -> bool {
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '|' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn strip_delimiter_padding(fields: &mut [String]) {
+    let n = fields.len();
+    for (i, field) in fields.iter_mut().enumerate() {
+        if i > 0 && field.starts_with(' ') {
+            field.remove(0);
+        }
+        if i + 1 < n && field.ends_with(' ') {
+            field.pop();
+        }
+    }
 }
 
 impl WorkspaceIndex {

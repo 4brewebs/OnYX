@@ -73,6 +73,9 @@ With OpenRouter or any compatible gateway:
 ```sh
 openonyx chat --provider openai --api-base https://openrouter.ai/api/v1 --model anthropic/claude-sonnet-4 --auto-save
 ```
+OpenRouter is also a built-in preset in the `/llm` overlay (TUI) and LLM modal (Web PWA): pick **OpenRouter**, use **Fetch models** / `Ctrl+L` to load the catalog, and enter `OPENROUTER_API_KEY` (or a RAM-only session key).
+
+**OpenCode Go subscription / OpenCode Console:** pick the **OpenCode Go** preset and use your OpenCode Console personal API key (`oc_sk_...`, exported as `OPENCODE_API_KEY`). The preset uses the Go gateway (`https://opencode.ai/inference/go/openai/v1`), sends the required `x-opencode-session` header, and lists the Go model catalog (`/inference/go/v1/models`). For pay-as-you-go Console credits choose **OpenCode Console**; the last non-secret selection is remembered in `~/.onyx/llm_state.json` (API keys are never stored).
 
 ### Option C — Local Models (Ollama, vLLM, LM Studio)
 

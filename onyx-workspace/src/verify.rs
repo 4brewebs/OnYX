@@ -460,6 +460,31 @@ pub fn run_verify_on_edit_files(
     if matched.is_empty() {
         return None;
     }
+    run_matched_verify_rules(policy, &matched, impacted_tests, &cancel)
+}
+
+/// Runs every configured `[[verify.rules]]` command (used by the guided
+/// validate phase) regardless of `on_edit` or edited-file globs. Returns the
+/// same `[verify: PASS|FAIL|BLOCKED]` block as Verify-on-Edit, or `None` when
+/// no rules are configured.
+pub fn run_verify_all_rules(policy: &WorkspacePolicy, cancel: impl Fn() -> bool) -> Option<String> {
+    if policy.verify.rules.is_empty() {
+        return None;
+    }
+    let matched: Vec<&VerifyRule> = policy.verify.rules.iter().collect();
+    run_matched_verify_rules(policy, &matched, &[], &cancel)
+}
+
+fn run_matched_verify_rules(
+    policy: &WorkspacePolicy,
+    matched: &[&VerifyRule],
+    impacted_tests: &[String],
+    cancel: &dyn Fn() -> bool,
+) -> Option<String> {
+    if matched.is_empty() {
+        return None;
+    }
+    let cfg = &policy.verify;
 
     // 3) Ejecución fail-fast con gobernanza `[permissions].deny`.
     // Sufijo determinista `impacted_tests` (mismo en PASS y FAIL, si no está vacío).
@@ -474,7 +499,7 @@ pub fn run_verify_on_edit_files(
         format!(" impacted_tests: [{tests}]")
     };
     let mut succeeded: Vec<&str> = Vec::new();
-    for rule in &matched {
+    for rule in matched {
         let args_json = format!(
             r#"{{"command":{}}}"#,
             serde_json::to_string(&rule.command).unwrap_or_else(|_| "\"\"".to_string())
@@ -486,7 +511,7 @@ pub fn run_verify_on_edit_files(
             ));
         }
         let secs = clamp_max_secs(rule.max_secs.unwrap_or(cfg.max_secs));
-        match exec_verify_command(policy, &rule.command, Duration::from_secs(secs), &cancel) {
+        match exec_verify_command(policy, &rule.command, Duration::from_secs(secs), cancel) {
             Ok(()) => succeeded.push(rule.command.as_str()),
             Err(VerifyRunError::Exit(code, diag)) => {
                 return Some(format!(

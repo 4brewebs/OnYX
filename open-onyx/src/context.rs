@@ -85,6 +85,48 @@ pub enum ToolOutputTier {
     Tier2Compacted,
 }
 
+/// Precios por millón de tokens declarados en el perfil LLM activo (proposal2 D-1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_per_million: f64,
+    pub cached_input_per_million: f64,
+    pub output_per_million: f64,
+}
+
+impl ModelPricing {
+    /// Resuelve precios explícitos del perfil; `price_in` y `price_out` son
+    /// obligatorios para considerar el precio conocido, `price_cached_in` cae a
+    /// `price_in` si se omite.
+    pub fn from_profile(
+        price_in: Option<f64>,
+        price_cached_in: Option<f64>,
+        price_out: Option<f64>,
+    ) -> Option<Self> {
+        let input = price_in?;
+        let output = price_out?;
+        if !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0 {
+            return None;
+        }
+        let cached = price_cached_in.unwrap_or(input);
+        if !cached.is_finite() || cached < 0.0 {
+            return None;
+        }
+        Some(Self {
+            input_per_million: input,
+            cached_input_per_million: cached,
+            output_per_million: output,
+        })
+    }
+
+    pub fn cost_usd(self, usage: TokenUsage) -> f64 {
+        let uncached_in = usage.input_tokens.saturating_sub(usage.cached_input_tokens);
+        let billed_out = usage.output_tokens.saturating_add(usage.reasoning_tokens);
+        (uncached_in as f64 / 1_000_000.0) * self.input_per_million
+            + (usage.cached_input_tokens as f64 / 1_000_000.0) * self.cached_input_per_million
+            + (billed_out as f64 / 1_000_000.0) * self.output_per_million
+    }
+}
+
 /// Configuración de presupuesto de contexto por niveles (SDD-01).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TieredContextConfig {
@@ -99,6 +141,8 @@ pub struct TieredContextConfig {
     pub soft_char_budget: usize,
     /// Umbral de llenado (`0.0..=1.0`) para auto-compactación Tier 2.
     pub auto_compact_ratio: f32,
+    /// Precios explícitos del perfil activo (proposal2 D-1/D-3); `None` usa la tabla built-in.
+    pub pricing: Option<ModelPricing>,
 }
 
 impl Default for TieredContextConfig {
@@ -109,14 +153,30 @@ impl Default for TieredContextConfig {
             min_summary_bytes: DEFAULT_MIN_TIER1_SUMMARY_BYTES,
             soft_char_budget: DEFAULT_SOFT_CHAR_BUDGET,
             auto_compact_ratio: DEFAULT_AUTO_COMPACT_RATIO,
+            pricing: None,
         }
     }
 }
 
 impl TieredContextConfig {
+    #[allow(dead_code)]
     pub fn for_model(model: &str) -> Self {
         Self {
             model_context_tokens: model_context_window(model),
+            ..Self::default()
+        }
+    }
+
+    /// Resuelve ventana y precios con la precedencia de proposal2 D-1: perfil >
+    /// tabla built-in > 200 000.
+    pub fn for_model_with_limits(
+        model: &str,
+        context_tokens: Option<usize>,
+        pricing: Option<ModelPricing>,
+    ) -> Self {
+        Self {
+            model_context_tokens: context_tokens.unwrap_or_else(|| model_context_window(model)),
+            pricing,
             ..Self::default()
         }
     }
@@ -833,7 +893,44 @@ pub fn project_memory(
     memory: &[(String, String)],
     cfg: &TieredContextConfig,
 ) -> ProjectedMemory {
-    project_memory_with_offset(goal, memory, cfg, 0, true)
+    project_memory_with_offset(goal, memory, cfg, 0, true, None, None)
+}
+
+/// Proyecta la memoria de un `AgentView` usando los tokens reportados por el
+/// proveedor en el último turno para decidir la auto-compactación (proposal2 D-2).
+#[allow(dead_code)]
+pub fn project_memory_for_view(req: &AgentView, cfg: &TieredContextConfig) -> ProjectedMemory {
+    let harness = view_harness(req, crate::llm_profile::LlmHarness::Classic);
+    project_memory_for_view_with_harness(req, cfg, harness)
+}
+
+/// Proyecta la memoria para la variante de harness efectiva: en `free` solo se
+/// ofrece `shell_exec`; en `classic`/`guided`, las herramientas declaradas por el
+/// agente. Las llamadas antiguas a herramientas no ofrecidas se renderizan como
+/// texto plano sin tocar la memoria del grafo (proposal2 D-7).
+pub fn project_memory_for_view_with_harness(
+    req: &AgentView,
+    cfg: &TieredContextConfig,
+    harness: crate::llm_profile::LlmHarness,
+) -> ProjectedMemory {
+    let offered: Option<Vec<String>> = if harness == crate::llm_profile::LlmHarness::Free {
+        Some(vec!["shell_exec".to_string()])
+    } else if req.tools.is_empty() {
+        // Legacy/synthetic views without an explicit tool list keep their
+        // historical projection (no filtering).
+        None
+    } else {
+        Some(req.tools.clone())
+    };
+    project_memory_with_offset(
+        &req.goal,
+        &req.memory,
+        cfg,
+        0,
+        true,
+        view_reported_context_tokens(req),
+        offered.as_deref(),
+    )
 }
 
 fn project_memory_with_offset(
@@ -842,6 +939,8 @@ fn project_memory_with_offset(
     cfg: &TieredContextConfig,
     base_call_offset: usize,
     include_goal: bool,
+    reported_tokens: Option<u64>,
+    offered_tools: Option<&[String]>,
 ) -> ProjectedMemory {
     let compact_pos = memory
         .iter()
@@ -874,6 +973,7 @@ fn project_memory_with_offset(
     let superseded = find_superseded_reads(active_slice);
     let mut observe_meta: Vec<(usize, String, String, String)> = Vec::new();
     let mut last_tool: Option<(String, String, String)> = None;
+    let mut unoffered_tool: Option<String> = None;
 
     for (mem_idx, (kind, text)) in active_slice.iter().enumerate() {
         match kind.as_str() {
@@ -897,6 +997,23 @@ fn project_memory_with_offset(
                     None => (text.as_str(), "{}"),
                 };
                 let args_norm = if args.trim().is_empty() { "{}" } else { args };
+                let is_offered = offered_tools
+                    .map(|tools| tools.iter().any(|t| t == tool))
+                    .unwrap_or(true);
+                if !is_offered {
+                    last_tool = None;
+                    unoffered_tool = Some(tool.to_string());
+                    let line = if args_norm == "{}" {
+                        tool.to_string()
+                    } else {
+                        format!("{tool} {args_norm}")
+                    };
+                    turns.push(ProjectedTurn::AssistantText(format!(
+                        "[past tool call] {line}"
+                    )));
+                    call_index += 1;
+                    continue;
+                }
                 let call_id = format!("call_{call_index}");
                 last_tool = Some((tool.to_string(), call_id.clone(), args_norm.to_string()));
                 turns.push(ProjectedTurn::ToolCall {
@@ -908,7 +1025,11 @@ fn project_memory_with_offset(
                 call_index += 1;
             }
             "observe" => {
-                if let Some((name, call_id, call_args)) = last_tool.take() {
+                if let Some(tool) = unoffered_tool.take() {
+                    turns.push(ProjectedTurn::User(format!(
+                        "[past tool result: {tool}]\n{text}"
+                    )));
+                } else if let Some((name, call_id, call_args)) = last_tool.take() {
                     if let Some(sup_path) = superseded.get(&mem_idx) {
                         let marker = format!(
                             "[superseded: prior fs_read of `{sup_path}` was invalidated by a subsequent edit]"
@@ -939,7 +1060,11 @@ fn project_memory_with_offset(
                 }
             }
             "tool_error" => {
-                if let Some((name, call_id, _)) = last_tool.take() {
+                if let Some(tool) = unoffered_tool.take() {
+                    turns.push(ProjectedTurn::User(format!(
+                        "[past tool error: {tool}]\n{text}"
+                    )));
+                } else if let Some((name, call_id, _)) = last_tool.take() {
                     turns.push(ProjectedTurn::ToolError {
                         call_id: Some(call_id),
                         name,
@@ -954,7 +1079,11 @@ fn project_memory_with_offset(
                 }
             }
             "denied" => {
-                if let Some((name, call_id, _)) = last_tool.take() {
+                if let Some(tool) = unoffered_tool.take() {
+                    turns.push(ProjectedTurn::User(format!(
+                        "[past tool denied: {tool}]\n{text}"
+                    )));
+                } else if let Some((name, call_id, _)) = last_tool.take() {
                     turns.push(ProjectedTurn::ToolDenied {
                         call_id: Some(call_id),
                         name,
@@ -1027,11 +1156,17 @@ fn project_memory_with_offset(
         }
     }
 
-    // 3. Auto-compactación Tier 2 si se supera `auto_compact_ratio` de la ventana del modelo.
-    let auto_char_limit = ((cfg.model_context_tokens as f64)
-        * (cfg.auto_compact_ratio.clamp(0.1, 1.0) as f64)
-        * 4.0) as usize;
-    if auto_char_limit > 0 && total_bytes > auto_char_limit && active_slice.len() > 6 {
+    // 3. Auto-compactación Tier 2: con uso reportado por el proveedor se compara
+    //    `input_tokens + output_tokens` del último turno contra `ratio × ventana`
+    //    (proposal2 D-2); antes del primer reporte se usa la estimación por caracteres.
+    let auto_limit_tokens =
+        (cfg.model_context_tokens as f64) * (cfg.auto_compact_ratio.clamp(0.1, 1.0) as f64);
+    let auto_char_limit = (auto_limit_tokens * 4.0) as usize;
+    let should_compact = match reported_tokens {
+        Some(tokens) => auto_limit_tokens > 0.0 && (tokens as f64) >= auto_limit_tokens,
+        None => auto_char_limit > 0 && total_bytes > auto_char_limit,
+    };
+    if should_compact && active_slice.len() > 6 {
         let keep_slice = active_slice.len().saturating_sub(4);
         let prefix_summary =
             build_compaction_summary(goal, &active_slice[..keep_slice], None, None);
@@ -1050,6 +1185,8 @@ fn project_memory_with_offset(
             },
             tail_call_offset,
             false,
+            None,
+            None,
         )
         .turns;
         compacted_turns.extend(tail_turns);
@@ -1106,38 +1243,75 @@ impl TokenUsage {
 pub struct SessionTelemetry {
     pub last_turn: TokenUsage,
     pub cumulative: TokenUsage,
-    pub estimated_cost_usd: f64,
+    /// Cumulative cost in USD; `None` when any part is unknown (proposal2 D-3).
+    pub estimated_cost_usd: Option<f64>,
     pub context_fill_pct: u8,
     pub model_context_tokens: usize,
     pub model: String,
     pub is_local_endpoint: bool,
+    /// `true` when the model window was assumed (unknown model and no profile `context_tokens`).
+    pub window_assumed: bool,
+    pub pricing: Option<ModelPricing>,
 }
 
 impl SessionTelemetry {
+    #[allow(dead_code)]
     pub fn new(model: impl Into<String>, is_local_endpoint: bool) -> Self {
+        Self::new_with_limits(model, is_local_endpoint, None, None)
+    }
+
+    pub fn new_with_limits(
+        model: impl Into<String>,
+        is_local_endpoint: bool,
+        context_tokens: Option<usize>,
+        pricing: Option<ModelPricing>,
+    ) -> Self {
         let model = model.into();
-        let model_context_tokens = model_context_window(&model);
+        let model_context_tokens = context_tokens.unwrap_or_else(|| model_context_window(&model));
+        let window_assumed = context_tokens.is_none() && !model_context_window_is_known(&model);
         Self {
             last_turn: TokenUsage::default(),
             cumulative: TokenUsage::default(),
-            estimated_cost_usd: 0.0,
+            estimated_cost_usd: Some(0.0),
             context_fill_pct: 0,
             model_context_tokens,
             model,
             is_local_endpoint,
+            window_assumed,
+            pricing,
         }
     }
 
     /// `SDD-03` Fase 2: conmuta el modelo activo en caliente (cambio de perfil entre
     /// fronteras de tick). Rederiva la ventana de contexto y recalcula
     /// `context_fill_pct` desde el último turno registrado.
+    #[allow(dead_code)]
     pub fn set_active_model(&mut self, model: &str, is_local_endpoint: bool) {
-        if self.model == model && self.is_local_endpoint == is_local_endpoint {
+        self.set_active_model_with_limits(model, is_local_endpoint, None, None);
+    }
+
+    /// Como [`Self::set_active_model`], aplicando límites/precios del perfil (proposal2 D-1).
+    pub fn set_active_model_with_limits(
+        &mut self,
+        model: &str,
+        is_local_endpoint: bool,
+        context_tokens: Option<usize>,
+        pricing: Option<ModelPricing>,
+    ) {
+        let window = context_tokens.unwrap_or_else(|| model_context_window(model));
+        let window_assumed = context_tokens.is_none() && !model_context_window_is_known(model);
+        if self.model == model
+            && self.is_local_endpoint == is_local_endpoint
+            && self.model_context_tokens == window
+            && self.pricing == pricing
+        {
             return;
         }
         self.model = model.to_string();
         self.is_local_endpoint = is_local_endpoint;
-        self.model_context_tokens = model_context_window(model);
+        self.model_context_tokens = window;
+        self.window_assumed = window_assumed;
+        self.pricing = pricing;
         if self.model_context_tokens == 0 || self.last_turn.input_tokens == 0 {
             self.context_fill_pct = 0;
         } else {
@@ -1156,12 +1330,30 @@ impl SessionTelemetry {
     /// `model_context_tokens`) lo gestiona únicamente [`Self::set_active_model`]:
     /// una respuesta tardía de una llamada vieja nunca lo revierte (la barra de
     /// estado refleja el modelo al que se enviará la próxima llamada).
+    #[allow(dead_code)]
     pub fn record_turn_for(&mut self, model: &str, is_local_endpoint: bool, usage: TokenUsage) {
+        let pricing = if model == self.model {
+            self.pricing
+        } else {
+            None
+        };
+        self.record_turn_for_with_pricing(model, is_local_endpoint, usage, pricing);
+    }
+
+    pub fn record_turn_for_with_pricing(
+        &mut self,
+        model: &str,
+        _is_local_endpoint: bool,
+        usage: TokenUsage,
+        pricing: Option<ModelPricing>,
+    ) {
         self.last_turn = usage;
         self.cumulative.add_assign(usage);
-        if !is_local_endpoint {
-            self.estimated_cost_usd += estimate_usage_cost_usd(model, usage);
-        }
+        let turn_cost = estimate_usage_cost_usd_with_pricing(model, usage, pricing);
+        self.estimated_cost_usd = match (self.estimated_cost_usd, turn_cost) {
+            (Some(acc), Some(cost)) => Some(acc + cost),
+            _ => None,
+        };
         if self.model_context_tokens > 0 && usage.input_tokens > 0 {
             let pct = ((usage.input_tokens as f64) / (self.model_context_tokens as f64) * 100.0)
                 .round()
@@ -1218,9 +1410,13 @@ impl SessionTelemetry {
                     format_token_count(self.cumulative.reasoning_tokens)
                 ));
             }
-            if !self.is_local_endpoint {
-                out.push_str(&format!(" · ~${:.3}", self.estimated_cost_usd));
+            match self.estimated_cost_usd {
+                Some(cost) => out.push_str(&format!(" · ~${cost:.3}")),
+                None => out.push_str(" · cost unknown"),
             }
+        }
+        if self.window_assumed {
+            out.push_str(" · window assumed");
         }
         out
     }
@@ -1234,19 +1430,49 @@ pub struct SessionTelemetryHandle {
 }
 
 impl SessionTelemetryHandle {
+    #[allow(dead_code)]
     pub fn new(model: impl Into<String>, is_local_endpoint: bool) -> Self {
+        Self::new_with_limits(model, is_local_endpoint, None, None)
+    }
+
+    pub fn new_with_limits(
+        model: impl Into<String>,
+        is_local_endpoint: bool,
+        context_tokens: Option<usize>,
+        pricing: Option<ModelPricing>,
+    ) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(SessionTelemetry::new(model, is_local_endpoint))),
+            inner: Arc::new(Mutex::new(SessionTelemetry::new_with_limits(
+                model,
+                is_local_endpoint,
+                context_tokens,
+                pricing,
+            ))),
             dirty: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// `SDD-03` Fase 2: conmuta el modelo activo en caliente (hot-swap LLM). Marca
     /// `dirty` solo si realmente cambió (refresco de cabecera TUI/Web sin polling).
+    #[allow(dead_code)]
     pub fn set_active_model(&self, model: &str, is_local_endpoint: bool) {
+        self.set_active_model_with_limits(model, is_local_endpoint, None, None);
+    }
+
+    pub fn set_active_model_with_limits(
+        &self,
+        model: &str,
+        is_local_endpoint: bool,
+        context_tokens: Option<usize>,
+        pricing: Option<ModelPricing>,
+    ) {
         if let Ok(mut guard) = self.inner.lock() {
-            let changed = guard.model != model || guard.is_local_endpoint != is_local_endpoint;
-            guard.set_active_model(model, is_local_endpoint);
+            let changed = guard.model != model
+                || guard.is_local_endpoint != is_local_endpoint
+                || guard.model_context_tokens
+                    != context_tokens.unwrap_or_else(|| model_context_window(model))
+                || guard.pricing != pricing;
+            guard.set_active_model_with_limits(model, is_local_endpoint, context_tokens, pricing);
             if changed {
                 self.dirty.store(true, Ordering::Release);
             }
@@ -1254,9 +1480,23 @@ impl SessionTelemetryHandle {
     }
 
     /// `SDD-03` Fase 2: registra un turno con el modelo/endpoint de esa llamada.
+    #[allow(dead_code)]
     pub fn record_turn_for(&self, model: &str, is_local_endpoint: bool, usage: TokenUsage) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.record_turn_for(model, is_local_endpoint, usage);
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn record_turn_for_with_pricing(
+        &self,
+        model: &str,
+        is_local_endpoint: bool,
+        usage: TokenUsage,
+        pricing: Option<ModelPricing>,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.record_turn_for_with_pricing(model, is_local_endpoint, usage, pricing);
             self.dirty.store(true, Ordering::Release);
         }
     }
@@ -1299,6 +1539,17 @@ pub fn format_token_count(n: u64) -> String {
     }
 }
 
+/// `true` cuando el nombre del modelo está en la tabla built-in de ventanas.
+pub fn model_context_window_is_known(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("gemini-")
+        || lower.starts_with("gpt-4.1")
+        || lower.starts_with("gpt-4o")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("claude-")
+}
+
 pub fn model_context_window(model: &str) -> usize {
     let lower = model.to_ascii_lowercase();
     if lower.starts_with("gemini-") || lower.starts_with("gpt-4.1") {
@@ -1312,36 +1563,60 @@ pub fn model_context_window(model: &str) -> usize {
     }
 }
 
-/// Estima el coste en USD de un turno a partir de tarifas aproximadas por millón de tokens.
-pub fn estimate_usage_cost_usd(model: &str, usage: TokenUsage) -> f64 {
+/// Tarifas built-in por familia de modelo conocida: `(input $/1M,
+/// cached_input $/1M, output $/1M)`. `flash` solo aplica a Gemini: un modelo
+/// de otro proveedor con "flash" en el nombre (p. ej. `deepseek-v4.1-flash`)
+/// debe quedar como coste desconocido, nunca con la tarifa de Gemini Flash.
+fn builtin_model_cost_rates(model: &str) -> Option<(f64, f64, f64)> {
     let lower = model.to_ascii_lowercase();
-    // (input $/1M, cached_input $/1M, output $/1M)
-    let (in_rate, cache_rate, out_rate) = if lower.contains("flash-lite") {
-        (0.075, 0.01875, 0.30)
-    } else if lower.contains("flash") {
-        (0.15, 0.0375, 0.60)
-    } else if lower.starts_with("gemini-") {
-        (1.25, 0.3125, 5.00)
+    if lower.starts_with("gemini-") {
+        if lower.contains("flash-lite") {
+            Some((0.075, 0.01875, 0.30))
+        } else if lower.contains("flash") {
+            Some((0.15, 0.0375, 0.60))
+        } else {
+            Some((1.25, 0.3125, 5.00))
+        }
     } else if lower.contains("gpt-4o-mini") {
-        (0.15, 0.075, 0.60)
+        Some((0.15, 0.075, 0.60))
     } else if lower.starts_with("gpt-4o") || lower.starts_with("gpt-4.1") {
-        (2.50, 1.25, 10.00)
+        Some((2.50, 1.25, 10.00))
     } else if lower.starts_with("o1") || lower.starts_with("o3") {
-        (3.00, 1.50, 12.00)
+        Some((3.00, 1.50, 12.00))
     } else if lower.starts_with("claude-opus") {
-        (15.00, 1.50, 75.00)
+        Some((15.00, 1.50, 75.00))
     } else if lower.starts_with("claude-haiku") {
-        (1.00, 0.10, 5.00)
+        Some((1.00, 0.10, 5.00))
     } else if lower.starts_with("claude-") {
-        (3.00, 0.30, 15.00)
+        Some((3.00, 0.30, 15.00))
     } else {
-        return 0.0;
-    };
+        None
+    }
+}
+
+/// Estima el coste en USD de un turno a partir de tarifas aproximadas por millón de tokens.
+/// Devuelve `None` cuando no hay precio conocido (proposal2 D-3: `unknown`, nunca `0`).
+pub fn estimate_usage_cost_usd(model: &str, usage: TokenUsage) -> Option<f64> {
+    let (in_rate, cache_rate, out_rate) = builtin_model_cost_rates(model)?;
     let uncached_in = usage.input_tokens.saturating_sub(usage.cached_input_tokens);
     let billed_out = usage.output_tokens.saturating_add(usage.reasoning_tokens);
-    (uncached_in as f64 / 1_000_000.0) * in_rate
-        + (usage.cached_input_tokens as f64 / 1_000_000.0) * cache_rate
-        + (billed_out as f64 / 1_000_000.0) * out_rate
+    Some(
+        (uncached_in as f64 / 1_000_000.0) * in_rate
+            + (usage.cached_input_tokens as f64 / 1_000_000.0) * cache_rate
+            + (billed_out as f64 / 1_000_000.0) * out_rate,
+    )
+}
+
+/// Resuelve el coste usando primero los precios del perfil (proposal2 D-1) y si no
+/// la tabla built-in; `None` = desconocido.
+pub fn estimate_usage_cost_usd_with_pricing(
+    model: &str,
+    usage: TokenUsage,
+    pricing: Option<ModelPricing>,
+) -> Option<f64> {
+    pricing
+        .map(|p| p.cost_usd(usage))
+        .or_else(|| estimate_usage_cost_usd(model, usage))
 }
 
 /// Sink installed by adapters to emit a deterministic per-turn meter report.
@@ -1349,15 +1624,7 @@ pub(crate) type MeterSink = Arc<dyn Fn(MeterReport) + Send + Sync>;
 
 /// `true` when the model matches a known price family in [`estimate_usage_cost_usd`].
 pub fn model_price_known(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("flash-lite")
-        || lower.contains("flash")
-        || lower.starts_with("gemini-")
-        || lower.contains("gpt-4o")
-        || lower.starts_with("gpt-4.1")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("claude-")
+    builtin_model_cost_rates(model).is_some()
 }
 
 /// Builds the deterministic meter report for one completed provider turn.
@@ -1365,20 +1632,12 @@ pub(crate) fn build_meter_report(
     agent: ConceptId,
     request: u64,
     model: &str,
-    is_local_endpoint: bool,
+    _is_local_endpoint: bool,
     usage: TokenUsage,
     elapsed_ms: u64,
+    pricing: Option<ModelPricing>,
 ) -> MeterReport {
-    let cost_usd = if is_local_endpoint {
-        0.0
-    } else {
-        estimate_usage_cost_usd(model, usage)
-    };
-    let cost_known = if is_local_endpoint {
-        true
-    } else {
-        model_price_known(model)
-    };
+    let cost_usd = estimate_usage_cost_usd_with_pricing(model, usage, pricing);
     MeterReport {
         agent,
         request,
@@ -1386,8 +1645,10 @@ pub(crate) fn build_meter_report(
         input_tokens: usage.input_tokens,
         cached_input_tokens: usage.cached_input_tokens,
         output_tokens: usage.output_tokens,
-        cost_micros: (cost_usd * 1_000_000.0).round().max(0.0) as u64,
-        cost_known,
+        cost_micros: cost_usd
+            .map(|c| (c * 1_000_000.0).round().max(0.0) as u64)
+            .unwrap_or(0),
+        cost_known: cost_usd.is_some(),
     }
 }
 
@@ -1399,6 +1660,32 @@ fn prop_i64(req: &AgentView, suffix: &str) -> Option<i64> {
             onyx_soul_agents::Value::Int(n) => Some(*n),
             _ => None,
         })
+}
+
+fn prop_text<'a>(req: &'a AgentView, suffix: &str) -> Option<&'a str> {
+    req.props
+        .iter()
+        .find(|(name, _)| name.ends_with(suffix))
+        .and_then(|(_, val)| match val {
+            onyx_soul_agents::Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+}
+
+/// Effective harness for a request: the agent's graph attribute wins over the
+/// profile fallback passed by the adapter (proposal2 D-7).
+pub(crate) fn view_harness(
+    req: &AgentView,
+    fallback: crate::llm_profile::LlmHarness,
+) -> crate::llm_profile::LlmHarness {
+    prop_text(req, ".harness")
+        .and_then(crate::llm_profile::LlmHarness::parse)
+        .unwrap_or(fallback)
+}
+
+/// Guided phase exposed as an agent graph attribute (`localise`/`repair`/`validate`).
+pub(crate) fn view_phase(req: &AgentView) -> Option<String> {
+    prop_text(req, ".phase").map(str::to_string)
 }
 
 fn prop_bool(req: &AgentView, suffix: &str) -> Option<bool> {
@@ -1414,6 +1701,20 @@ fn prop_bool(req: &AgentView, suffix: &str) -> Option<bool> {
 /// Per-agent memory revision exposed to adapters (proposal1 D-3).
 pub(crate) fn view_memory_rev(req: &AgentView) -> i64 {
     prop_i64(req, ".mem.rev").unwrap_or(0)
+}
+
+/// Tokens reported by the provider for the last turn (`input + output`),
+/// used by the compaction trigger (proposal2 D-2).
+pub(crate) fn view_reported_context_tokens(req: &AgentView) -> Option<u64> {
+    if !prop_bool(req, ".meter.reported").unwrap_or(false) {
+        return None;
+    }
+    if let Some(total) = prop_i64(req, ".meter.ctx_total").filter(|n| *n >= 0) {
+        return Some(total as u64);
+    }
+    prop_i64(req, ".meter.ctx")
+        .filter(|n| *n >= 0)
+        .map(|n| n as u64)
 }
 
 fn meter_pct(tokens: u64, window: usize) -> u64 {
@@ -1438,8 +1739,13 @@ fn format_meter_cost(micros: u64, known: bool) -> String {
 }
 
 /// Builds the single meter line for a projected request (proposal1 D-4).
-pub(crate) fn meter_line_for(req: &AgentView, projected: &ProjectedMemory, model: &str) -> String {
-    let window = model_context_window(model);
+pub(crate) fn meter_line_for(
+    req: &AgentView,
+    projected: &ProjectedMemory,
+    model: &str,
+    cfg: &TieredContextConfig,
+) -> String {
+    let window = cfg.model_context_tokens;
     let reported = prop_bool(req, ".meter.reported").unwrap_or(false);
     let (ctx_text, pct) = if reported {
         let ctx_tokens = prop_i64(req, ".meter.ctx").unwrap_or(0).max(0) as u64;
@@ -1458,7 +1764,10 @@ pub(crate) fn meter_line_for(req: &AgentView, projected: &ProjectedMemory, model
             known,
         )
     } else {
-        format_meter_cost(0, model_price_known(model))
+        let known = cfg.pricing.is_some()
+            || (model_price_known(model)
+                && estimate_usage_cost_usd(model, TokenUsage::default()).is_some());
+        format_meter_cost(0, known)
     };
     let elapsed_ms = prop_i64(req, ".meter.elapsed_ms").unwrap_or(0).max(0) as u64;
     let elapsed = format!("{:.2}s", elapsed_ms as f64 / 1000.0);
@@ -1738,7 +2047,7 @@ mod tests {
         assert_eq!(snap.cumulative.input_tokens, 18_400);
         assert_eq!(snap.cumulative.cached_input_tokens, 12_100);
         assert_eq!(snap.cumulative.output_tokens, 1_900);
-        assert!(snap.estimated_cost_usd > 0.0);
+        assert!(snap.estimated_cost_usd.unwrap() > 0.0);
         let bar = snap.format_status_bar();
         assert!(
             bar.contains("in: 18.4k (cache 12.1k)")
@@ -1783,11 +2092,8 @@ mod tests {
         let snap = handle.snapshot();
         assert_eq!(snap.model, "gpt-4o");
         // 128k in → $0.32; 100k out → $1.00.
-        assert!(
-            (snap.estimated_cost_usd - 1.32).abs() < 1e-9,
-            "{}",
-            snap.estimated_cost_usd
-        );
+        let cost = snap.estimated_cost_usd.expect("known price");
+        assert!((cost - 1.32).abs() < 1e-9, "{cost}");
 
         // Hot-swap entre frontera de tick: el activo pasa a Gemini (ventana 1M).
         handle.set_active_model("gemini-2.5-pro", false);
@@ -1813,15 +2119,12 @@ mod tests {
         assert_eq!(snap.model, "gemini-2.5-pro");
         assert_eq!(snap.model_context_tokens, 1_000_000);
         assert_eq!(snap.cumulative.input_tokens, 256_000);
-        assert!(
-            (snap.estimated_cost_usd - 2.64).abs() < 1e-9,
-            "{}",
-            snap.estimated_cost_usd
-        );
+        let cost = snap.estimated_cost_usd.expect("known price");
+        assert!((cost - 2.64).abs() < 1e-9, "{cost}");
 
-        // Una llamada de un endpoint local no acumula coste y tampoco toca el
-        // modelo activo (no es un hot-swap: la siguiente llamada sigue usando el
-        // modelo activo actual).
+        // Una llamada de un endpoint local sin precio declarado deja el coste
+        // acumulado como desconocido (proposal2 D-3: `unknown`, nunca `0`) y no
+        // toca el modelo activo (no es un hot-swap).
         handle.record_turn_for(
             "qwen3-local",
             true,
@@ -1835,15 +2138,10 @@ mod tests {
         let snap = handle.snapshot();
         assert_eq!(snap.model, "gemini-2.5-pro");
         assert!(!snap.is_local_endpoint);
-        assert!(
-            (snap.estimated_cost_usd - 2.64).abs() < 1e-9,
-            "{}",
-            snap.estimated_cost_usd
-        );
+        assert!(snap.estimated_cost_usd.is_none());
         assert_eq!(snap.cumulative.input_tokens, 261_000);
-        // La barra sigue mostrando el coste estimado del modelo activo remoto.
         assert!(
-            snap.format_status_bar().contains("~$"),
+            snap.format_status_bar().contains("cost unknown"),
             "{}",
             snap.format_status_bar()
         );
@@ -1945,11 +2243,11 @@ mod tests {
             reasoning_tokens: 0,
         };
         // sonnet: (1.5M uncached * 3.00) + (0.5M cached * 0.30) + (1M * 15.00) = 19.65
-        let sonnet = estimate_usage_cost_usd("claude-sonnet-4-5", usage);
+        let sonnet = estimate_usage_cost_usd("claude-sonnet-4-5", usage).expect("known price");
         assert!((sonnet - 19.65).abs() < 1e-9, "{sonnet}");
 
         // haiku: (1.5M uncached * 1.00) + (0.5M cached * 0.10) + (1M * 5.00) = 6.55
-        let haiku = estimate_usage_cost_usd("claude-haiku-4-5", usage);
+        let haiku = estimate_usage_cost_usd("claude-haiku-4-5", usage).expect("known price");
         assert!((haiku - 6.55).abs() < 1e-9, "{haiku}");
 
         let opus_usage = TokenUsage {
@@ -1959,7 +2257,7 @@ mod tests {
             reasoning_tokens: 0,
         };
         // opus: (1M * 15.00) + (1M * 75.00) = 90.0
-        let opus = estimate_usage_cost_usd("claude-opus-4", opus_usage);
+        let opus = estimate_usage_cost_usd("claude-opus-4", opus_usage).expect("known price");
         assert!((opus - 90.0).abs() < 1e-9, "{opus}");
     }
 
@@ -2139,8 +2437,9 @@ mod tests {
     #[test]
     fn meter_line_first_turn_uses_estimate_and_second_turn_reported_usage() {
         let req1 = meter_agent_view(1, Vec::new());
-        let proj1 = project_memory(&req1.goal, &req1.memory, &TieredContextConfig::default());
-        let line1 = meter_line_for(&req1, &proj1, "gpt-4o");
+        let cfg = TieredContextConfig::for_model("gpt-4o");
+        let proj1 = project_memory(&req1.goal, &req1.memory, &cfg);
+        let line1 = meter_line_for(&req1, &proj1, "gpt-4o", &cfg);
         assert!(line1.starts_with("[meter] turn 1 "), "{line1}");
         assert!(line1.contains("ctx ~"), "{line1}");
         assert!(line1.contains("in 0 (cache 0)"), "{line1}");
@@ -2182,8 +2481,8 @@ mod tests {
             ),
         ];
         let req2 = meter_agent_view(2, props);
-        let proj2 = project_memory(&req2.goal, &req2.memory, &TieredContextConfig::default());
-        let line2 = meter_line_for(&req2, &proj2, "gpt-4o");
+        let proj2 = project_memory(&req2.goal, &req2.memory, &cfg);
+        let line2 = meter_line_for(&req2, &proj2, "gpt-4o", &cfg);
         assert!(line2.starts_with("[meter] turn 2 "), "{line2}");
         assert!(line2.contains("ctx 12000 ("), "{line2}");
         assert!(line2.contains("in 30000 (cache 5000)"), "{line2}");
@@ -2328,15 +2627,12 @@ mod tests {
         }
         impl Responder for MeterResponder {
             fn respond(&mut self, req: &AgentView) -> Option<Reply> {
-                let projected = project_memory(
-                    &req.goal,
-                    &req.memory,
-                    &TieredContextConfig::for_model("gpt-4o"),
-                );
+                let cfg = TieredContextConfig::for_model("gpt-4o");
+                let projected = project_memory_for_view(req, &cfg);
                 self.lines
                     .lock()
                     .unwrap()
-                    .push(meter_line_for(req, &projected, "gpt-4o"));
+                    .push(meter_line_for(req, &projected, "gpt-4o", &cfg));
                 let turn = req.request;
                 self.pending.push(MeterReport {
                     agent: req.agent,
@@ -2512,5 +2808,291 @@ mod tests {
         assert!(names.contains(&"shell_exec"), "{names:?}");
         assert!(names.contains(&"fs_read"), "{names:?}");
         assert!(names.contains(&"context_edit"), "{names:?}");
+    }
+
+    #[test]
+    fn reported_tokens_trigger_compaction_at_ratio_of_profile_window() {
+        // proposal2 task 1.1 / D-2: a 32 000-token profile window with ratio 0.8
+        // (25 600) compacts when the last turn reported 25 000 input + 1 000 output.
+        let mut memory = vec![
+            ("user".to_string(), "fix bug".to_string()),
+            ("say".to_string(), "locating".to_string()),
+        ];
+        for i in 0..4 {
+            memory.push((
+                "call".to_string(),
+                format!("fs_read {{\"path\":\"f{i}.rs\"}}"),
+            ));
+            memory.push((
+                "observe".to_string(),
+                format!("content-{i} {}", "x".repeat(120)),
+            ));
+        }
+        let cfg = TieredContextConfig::for_model_with_limits("qwen-local", Some(32_000), None);
+        assert_eq!(cfg.model_context_tokens, 32_000);
+        assert!(
+            (cfg.model_context_tokens as f64 * cfg.auto_compact_ratio as f64 - 25_600.0).abs()
+                < 1.0
+        );
+
+        let mut req = meter_agent_view(2, Vec::new());
+        req.memory = memory;
+        // Before any reported usage the small char estimate does not compact.
+        let before = project_memory_for_view(&req, &cfg);
+        assert_ne!(before.highest_tier, ToolOutputTier::Tier2Compacted);
+
+        req.props = vec![
+            (
+                "agent.meter.reported".to_string(),
+                onyx_soul_agents::Value::Bool(true),
+            ),
+            (
+                "agent.meter.ctx_total".to_string(),
+                onyx_soul_agents::Value::Int(26_000),
+            ),
+        ];
+        let after = project_memory_for_view(&req, &cfg);
+        assert_eq!(after.highest_tier, ToolOutputTier::Tier2Compacted);
+        assert!(
+            after
+                .turns
+                .iter()
+                .any(|t| matches!(t, ProjectedTurn::User(s) if s.starts_with("[session_summary]"))),
+            "{:?}",
+            after.turns
+        );
+    }
+
+    #[test]
+    fn provider_specific_flash_models_are_not_priced_as_gemini_flash() {
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 0,
+            output_tokens: 500_000,
+            reasoning_tokens: 0,
+        };
+        // `contains("flash")` used to price DeepSeek's Flash as Gemini Flash.
+        assert_eq!(estimate_usage_cost_usd("deepseek-v4.1-flash", usage), None);
+        assert!(!model_price_known("deepseek-v4.1-flash"));
+        // Gemini Flash families stay known.
+        let gemini_flash = estimate_usage_cost_usd("gemini-2.5-flash", usage)
+            .expect("gemini flash must remain known");
+        assert!(gemini_flash > 0.0);
+        assert!(model_price_known("gemini-2.5-flash"));
+        let gemini_lite = estimate_usage_cost_usd("gemini-2.5-flash-lite", usage)
+            .expect("gemini flash-lite must remain known");
+        assert!(gemini_lite < gemini_flash);
+        // Telemetry/meter report unknown instead of a fabricated cost.
+        let handle =
+            SessionTelemetryHandle::new_with_limits("deepseek-v4.1-flash", false, None, None);
+        handle.record_turn_for_with_pricing("deepseek-v4.1-flash", false, usage, None);
+        assert_eq!(handle.snapshot().estimated_cost_usd, None);
+    }
+
+    #[test]
+    fn unknown_model_cost_is_unknown_not_zero_and_window_is_flagged_assumed() {
+        let handle = SessionTelemetryHandle::new_with_limits("acme-new-model-9", false, None, None);
+        let usage = TokenUsage {
+            input_tokens: 1_000,
+            cached_input_tokens: 0,
+            output_tokens: 200,
+            reasoning_tokens: 0,
+        };
+        handle.record_turn_for_with_pricing("acme-new-model-9", false, usage, None);
+        let snap = handle.snapshot();
+        assert_eq!(snap.estimated_cost_usd, None);
+        let bar = snap.format_status_bar();
+        assert!(bar.contains("cost unknown"), "{bar}");
+        assert!(!bar.contains("$0"), "{bar}");
+        assert!(bar.contains("window assumed"), "{bar}");
+
+        let cfg = TieredContextConfig::for_model_with_limits("acme-new-model-9", None, None);
+        let req = meter_agent_view(
+            2,
+            vec![
+                (
+                    "agent.meter.reported".to_string(),
+                    onyx_soul_agents::Value::Bool(true),
+                ),
+                (
+                    "agent.meter.ctx".to_string(),
+                    onyx_soul_agents::Value::Int(1_000),
+                ),
+                (
+                    "agent.meter.cost_known".to_string(),
+                    onyx_soul_agents::Value::Bool(false),
+                ),
+            ],
+        );
+        let projected = project_memory_for_view(&req, &cfg);
+        let line = meter_line_for(&req, &projected, "acme-new-model-9", &cfg);
+        assert!(line.contains("cost unknown"), "{line}");
+    }
+
+    #[test]
+    fn profile_prices_override_builtins_and_explicit_zero_is_known() {
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 500_000,
+            output_tokens: 1_000_000,
+            reasoning_tokens: 0,
+        };
+        // Custom prices: 10 in, 2 cached, 30 out → 0.5M*10 + 0.5M*2 + 1M*30 = 36.
+        let pricing = ModelPricing::from_profile(Some(10.0), Some(2.0), Some(30.0)).unwrap();
+        let custom = estimate_usage_cost_usd_with_pricing("gpt-4o", usage, Some(pricing)).unwrap();
+        assert!((custom - 36.0).abs() < 1e-9, "{custom}");
+        // price_cached_in defaults to price_in.
+        let no_cache = ModelPricing::from_profile(Some(1.0), None, Some(2.0)).unwrap();
+        assert_eq!(no_cache.cached_input_per_million, 1.0);
+
+        // Explicit zero prices on a local model: cost is known 0 and no assumed warning.
+        let zero = ModelPricing::from_profile(Some(0.0), None, Some(0.0)).unwrap();
+        let cfg =
+            TieredContextConfig::for_model_with_limits("qwen-local", Some(32_000), Some(zero));
+        assert_eq!(cfg.model_context_tokens, 32_000);
+        let handle =
+            SessionTelemetryHandle::new_with_limits("qwen-local", true, Some(32_000), Some(zero));
+        handle.record_turn_for_with_pricing("qwen-local", true, usage, Some(zero));
+        let snap = handle.snapshot();
+        assert_eq!(snap.estimated_cost_usd, Some(0.0));
+        let bar = snap.format_status_bar();
+        assert!(bar.contains("~$0.000"), "{bar}");
+        assert!(!bar.contains("unknown"), "{bar}");
+        assert!(!bar.contains("window assumed"), "{bar}");
+    }
+
+    #[test]
+    fn first_turn_meter_marks_unknown_model_cost_unknown() {
+        let cfg = TieredContextConfig::for_model_with_limits("acme-new-model-9", None, None);
+        let req = meter_agent_view(1, Vec::new());
+        let projected = project_memory_for_view(&req, &cfg);
+        let line = meter_line_for(&req, &projected, "acme-new-model-9", &cfg);
+        assert!(line.contains("cost unknown"), "{line}");
+    }
+
+    #[test]
+    fn guided_prompt_changes_by_phase_with_byte_identical_tools() {
+        use crate::gemini::GUIDED_HARNESS_INSTRUCTION;
+        use crate::llm_profile::LlmHarness;
+        use crate::openai::build_openai_request_body_with_harness;
+
+        let base = meter_agent_view(1, Vec::new());
+        let mut localise = base.clone();
+        localise.props = vec![
+            (
+                "agent.harness".to_string(),
+                onyx_soul_agents::Value::Text("guided".into()),
+            ),
+            (
+                "agent.phase".to_string(),
+                onyx_soul_agents::Value::Text("localise".into()),
+            ),
+        ];
+        let mut repair = localise.clone();
+        repair.props = vec![
+            (
+                "agent.harness".to_string(),
+                onyx_soul_agents::Value::Text("guided".into()),
+            ),
+            (
+                "agent.phase".to_string(),
+                onyx_soul_agents::Value::Text("repair".into()),
+            ),
+        ];
+        let cfg = TieredContextConfig::for_model("gpt-4o");
+        let body_l = build_openai_request_body_with_harness(
+            &localise,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Classic,
+        );
+        let body_r = build_openai_request_body_with_harness(
+            &repair,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Classic,
+        );
+        assert_eq!(
+            serde_json::to_string(&body_l["tools"]).unwrap(),
+            serde_json::to_string(&body_r["tools"]).unwrap(),
+            "tool definitions must be byte-identical across guided phases"
+        );
+        let prompt_l = body_l["messages"][0]["content"].as_str().unwrap();
+        let prompt_r = body_r["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt_l.contains(GUIDED_HARNESS_INSTRUCTION), "{prompt_l}");
+        assert!(prompt_l.contains("Current phase: localise"), "{prompt_l}");
+        assert!(prompt_r.contains("Current phase: repair"), "{prompt_r}");
+        assert_ne!(prompt_l, prompt_r);
+        // Guided keeps the classic tool set (not only shell_exec).
+        let names: Vec<&str> = body_l["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"fs_read") && names.contains(&"shell_exec"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn free_mode_renders_unoffered_tool_calls_as_plain_text_without_mutating_memory() {
+        use crate::llm_profile::LlmHarness;
+        use crate::openai::build_openai_request_body_with_harness;
+
+        let mut req = meter_agent_view(
+            2,
+            vec![(
+                "agent.harness".to_string(),
+                onyx_soul_agents::Value::Text("free".into()),
+            )],
+        );
+        req.memory = vec![
+            ("user".to_string(), "fix it".to_string()),
+            ("call".to_string(), r#"fs_read {"path":"a.rs"}"#.to_string()),
+            ("observe".to_string(), "file contents here".to_string()),
+        ];
+        let before = req.memory.clone();
+        let cfg = TieredContextConfig::for_model("gpt-4o");
+        let body = build_openai_request_body_with_harness(
+            &req,
+            "gpt-4o",
+            cfg,
+            "",
+            None,
+            false,
+            &[],
+            &[],
+            LlmHarness::Classic,
+        );
+        // Only the shell tool is offered in free mode.
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{tools:?}");
+        let tool_text = serde_json::to_string(tools).unwrap();
+        assert!(tool_text.contains("shell_exec"), "{tool_text}");
+        assert!(!tool_text.contains("fs_read"), "{tool_text}");
+        // Past fs_read call/result appears as plain text, not a structured tool call.
+        let messages = serde_json::to_string(&body["messages"]).unwrap();
+        assert!(messages.contains("[past tool call] fs_read"), "{messages}");
+        assert!(
+            messages.contains("[past tool result: fs_read]"),
+            "{messages}"
+        );
+        assert!(messages.contains("file contents here"), "{messages}");
+        assert!(!messages.contains("tool_calls"), "{messages}");
+        assert!(!messages.contains("{\"role\":\"tool\"}"), "{messages}");
+        // Projection never touches graph memory.
+        assert_eq!(req.memory, before);
     }
 }

@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 use onyx_soul_agents::{AgentView, ApprovalPolicy};
 use onyx_workspace::{
     ExternalDriverConfig, ProcessJob, ProcessLimits, PromptTransport,
-    apply_sanitized_env_for_external_harness, clean_process_path, configure_process_isolation,
-    ensure_sandbox_tmp_dir, resolve_process_binary, scrub_secrets, spawn_subagent_driver_from_args,
+    apply_external_harness_fs_jail, apply_sanitized_env_for_external_harness, clean_process_path,
+    configure_process_isolation, ensure_sandbox_tmp_dir, resolve_process_binary, scrub_secrets,
+    spawn_subagent_driver_from_args,
 };
 
 /// Resultado de una ejecución de un harness CLI externo dentro de un worktree (`SDD-10` §3).
@@ -181,6 +182,13 @@ impl ExternalHarnessDriver for ExternalDriverRunner {
             self.config.inherit_home,
         );
 
+        // `FIX-86..89`/`FIX-97`: confinamiento FS (Landlock en Linux) del harness al worktree
+        // + HOME del sandbox + temp dir del proceso; el guard mantiene los fds abiertos
+        // hasta completar el `spawn`.
+        let fs_jail =
+            apply_external_harness_fs_jail(&mut cmd, worktree_path, &sandbox_tmp, &resolved.path)
+                .map_err(|e| format!("driver `{}`: {e}", self.config.id))?;
+
         let mut child = cmd.spawn().map_err(|e| {
             format!(
                 "failed to spawn external driver `{}` (bin `{}`): {e}",
@@ -188,6 +196,8 @@ impl ExternalHarnessDriver for ExternalDriverRunner {
                 resolved.path.display()
             )
         })?;
+        // El fork/exec ya ocurrió: se pueden cerrar los fds del padre usados por el jail.
+        drop(fs_jail);
 
         // Asignación inmediata al `ProcessJob`: ningún intervalo sin cobertura entre
         // `spawn` y el bucle de espera (los nietos heredan el job/grupo de procesos).
@@ -195,8 +205,8 @@ impl ExternalHarnessDriver for ExternalDriverRunner {
 
         // Hilos lectores acotados **antes** de escribir stdin: un prompt grande o una pipe
         // llena nunca pueden bloquear el bucle de espera.
-        let stdout_handle = read_pipe_capped(child.stdout.take(), PIPE_CAP_BYTES);
-        let stderr_handle = read_pipe_capped(child.stderr.take(), PIPE_CAP_BYTES);
+        let (stdout_handle, stdout_buf) = read_pipe_capped(child.stdout.take(), PIPE_CAP_BYTES);
+        let (stderr_handle, stderr_buf) = read_pipe_capped(child.stderr.take(), PIPE_CAP_BYTES);
 
         // Escritor de stdin en hilo dedicado: tolera `BrokenPipe` si el hijo cierra la
         // entrada temprano o muere; al terminarse cierra el lado de lectura del hijo.
@@ -237,8 +247,8 @@ impl ExternalHarnessDriver for ExternalDriverRunner {
                     kill_process_tree(&mut job, &mut child);
                     drop(job);
                     drop(prompt_file);
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    let _ = join_pipe_bounded(stdout_handle, &stdout_buf, Duration::from_secs(2));
+                    let _ = join_pipe_bounded(stderr_handle, &stderr_buf, Duration::from_secs(2));
                     if let Some(h) = stdin_writer {
                         let _ = h.join();
                     }
@@ -260,12 +270,10 @@ impl ExternalHarnessDriver for ExternalDriverRunner {
 
         let exit_code = status.code().unwrap_or(-1);
 
-        let stdout = stdout_handle
-            .join()
-            .map_err(|_| "stdout reader thread panicked")?;
-        let stderr = stderr_handle
-            .join()
-            .map_err(|_| "stderr reader thread panicked")?;
+        // `FIX-84`: tras matar el árbol, un descendiente `setsid` podría seguir reteniendo
+        // la pipe de stdout; la espera del lector tiene plazo y devuelve lo capturado.
+        let stdout = join_pipe_bounded(stdout_handle, &stdout_buf, Duration::from_secs(2));
+        let stderr = join_pipe_bounded(stderr_handle, &stderr_buf, Duration::from_secs(2));
         if let Some(h) = stdin_writer {
             let _ = h.join();
         }
@@ -371,31 +379,56 @@ impl ApprovalPolicy for ExternalDriverApprovalPolicy {
     }
 }
 
-/// Lee una pipe hasta EOF en un hilo, almacenando a lo sumo `cap` bytes (patrón `read_pipe_capped`
-/// de `onyx-workspace`; se duplica localmente porque es privado allí y el runner vive en `open-onyx`).
+type PipeBuffer = Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// Lee una pipe hasta EOF en un hilo, almacenando a lo sumo `cap` bytes en un buffer
+/// compartido (patrón `read_pipe_capped` de `onyx-workspace`; se duplica localmente
+/// porque es privado allí y el runner vive en `open-onyx`).
 fn read_pipe_capped<R: Read + Send + 'static>(
     pipe: Option<R>,
     cap: usize,
-) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
+) -> (thread::JoinHandle<()>, PipeBuffer) {
+    let buffer: PipeBuffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let buffer_thread = Arc::clone(&buffer);
+    let handle = thread::spawn(move || {
         let Some(mut reader) = pipe else {
-            return String::new();
+            return;
         };
-        let mut collected = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if collected.len() < cap {
-                        let take = (cap - collected.len()).min(n);
-                        collected.extend_from_slice(&chunk[..take]);
+                    if let Ok(mut guard) = buffer_thread.lock() {
+                        if guard.len() < cap {
+                            let take = (cap - guard.len()).min(n);
+                            guard.extend_from_slice(&chunk[..take]);
+                        }
                     }
                 }
             }
         }
-        String::from_utf8_lossy(&collected).into_owned()
-    })
+    });
+    (handle, buffer)
+}
+
+/// `FIX-84`: espera al lector de una pipe como máximo `timeout` (si un descendiente
+/// escapado retiene el extremo de escritura, no se bloquea el job) y devuelve el
+/// contenido capturado hasta ese momento.
+fn join_pipe_bounded(
+    handle: thread::JoinHandle<()>,
+    buffer: &PipeBuffer,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+    let bytes = buffer.lock().map(|guard| guard.clone()).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Quita secuencias ANSI sin dependencias: CSI (`ESC [ ... <final-letter>`), OSC

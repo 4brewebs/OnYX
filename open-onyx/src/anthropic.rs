@@ -44,7 +44,8 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::context::{
     MeterSink, ProjectedTurn, ReasoningEffort, SessionTelemetryHandle, TieredContextConfig,
-    TokenUsage, append_meter_line, build_meter_report, meter_line_for, project_memory,
+    TokenUsage, append_meter_line, build_meter_report, meter_line_for,
+    project_memory_for_view_with_harness,
 };
 use crate::gemini::{
     PendingCallQueue, QueuedToolCall, StreamPreviewHandle, next_queued_call, push_queued_calls,
@@ -363,8 +364,10 @@ pub(crate) fn build_anthropic_request_body_with_harness(
     mcp_schemas: &[ToolSchema],
     harness: crate::llm_profile::LlmHarness,
 ) -> JsonValue {
-    let mut projected = project_memory(&req.goal, &req.memory, &budget);
-    let meter = meter_line_for(req, &projected, model);
+    let harness = crate::context::view_harness(req, harness);
+    let guided_phase = crate::context::view_phase(req);
+    let mut projected = project_memory_for_view_with_harness(req, &budget, harness);
+    let meter = meter_line_for(req, &projected, model, &budget);
     append_meter_line(&mut projected.turns, &meter);
     let mut messages: Vec<JsonValue> = Vec::with_capacity(projected.turns.len() + 1);
 
@@ -508,7 +511,11 @@ pub(crate) fn build_anthropic_request_body_with_harness(
     // `REQ-04.2`: prompt caching `ephemeral` en el bloque de `system`.
     let system = json!([{
         "type": "text",
-        "text": crate::gemini::system_instruction_text_for(harness, project_instructions),
+        "text": crate::gemini::system_instruction_text_for_phase(
+            harness,
+            guided_phase.as_deref(),
+            project_instructions
+        ),
         "cache_control": {"type": "ephemeral"}
     }]);
 
@@ -931,8 +938,9 @@ fn parse_anthropic_result_with_meter(
     meter_elapsed_ms: Option<u64>,
 ) -> Reply {
     if let Some(usage) = result.usage {
+        let pricing = shared.context_config.pricing;
         if let Some(tel) = telemetry {
-            tel.record_turn_for(model, is_local_endpoint, usage);
+            tel.record_turn_for_with_pricing(model, is_local_endpoint, usage, pricing);
         }
         if let (Some(sink), Some(elapsed_ms)) = (&shared.meter_sink, meter_elapsed_ms) {
             sink(build_meter_report(
@@ -942,6 +950,7 @@ fn parse_anthropic_result_with_meter(
                 is_local_endpoint,
                 usage,
                 elapsed_ms,
+                pricing,
             ));
         }
     }

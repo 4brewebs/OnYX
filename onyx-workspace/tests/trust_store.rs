@@ -316,7 +316,13 @@ fn store_records_are_matched_case_insensitively_by_hash_and_tolerate_comments() 
 #[test]
 fn workspace_path_with_quote_backslash_and_hash_round_trips() {
     let env = Env::new("odd");
-    let ws = env.workspace("we\"ird\\#dir");
+    // `"` y `\` son caracteres de nombre válidos en Unix pero inválidos en Windows;
+    // allí se usa otro nombre espinoso (hash + espacio) con la misma intención.
+    #[cfg(unix)]
+    let odd_name = "we\"ird\\#dir";
+    #[cfg(windows)]
+    let odd_name = "we#ird dir";
+    let ws = env.workspace(odd_name);
     write_config(&ws, "a = 1\n");
     trust_workspace(&ws, Some(&env.store())).unwrap();
     assert_eq!(eval(&env, &ws).status, WorkspaceTrustStatus::Trusted);

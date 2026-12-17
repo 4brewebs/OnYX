@@ -16,13 +16,13 @@ use crate::impact::{
     ImpactAssessment, apply_impact_escalation, evaluate_mutation_impact,
     evaluate_unified_diff_impact,
 };
-use crate::policy::{PermissionDecision, WorkspacePolicy, compile_glob_regex};
+use crate::policy::{PermissionDecision, WorkspacePolicy, compile_glob_regex, is_mutating_tool};
 use crate::sandbox::{
     JobCgroup, ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
     prepare_sandboxed_shell_command_with_cgroup,
 };
 use crate::sprout::SproutSupervisor;
-use crate::state::WorkspaceMode;
+use crate::state::{WorkspaceMode, WorkspaceModeHandle};
 use std::borrow::Cow;
 
 /// Descripción declarativa de una herramienta del workspace para inyectar en LLMs.
@@ -37,6 +37,49 @@ pub struct ToolSchema {
     pub description: Cow<'static, str>,
     pub parameters: JsonValue,
     pub requires_approval: bool,
+}
+
+fn json_value_kind(v: &JsonValue) -> &'static str {
+    match v {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
+
+fn json_value_matches_type(v: &JsonValue, expected: &str) -> bool {
+    match expected {
+        "string" => v.is_string(),
+        "integer" => {
+            v.as_i64().is_some()
+                || v.as_u64().is_some()
+                || v.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+/// Una línea y menos de 200 caracteres para el formato D-5.
+fn clip_tool_error(msg: &str) -> String {
+    let single: String = msg
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if single.chars().count() <= 199 {
+        single
+    } else {
+        let mut out: String = single.chars().take(196).collect();
+        out.push_str("...");
+        out
+    }
 }
 
 /// `SDD-04` 4C-audit: metadatos de una lectura registrada en `seen_reads`.
@@ -94,6 +137,9 @@ pub struct WorkspaceTools {
     /// `SDD-04` 4C-audit: secuencia global de ejecuciones de tool (se bumpa
     /// en `execute_with_tick`); ancora la ventana `FS_READ_DEDUP_WINDOW`.
     tool_exec_seq: Arc<AtomicU64>,
+    /// `FIX-26`: modo de sesión vivo compartido con el `WorkspaceToolBridge` (y entre
+    /// clones); `execute` lo reaplica como defensa en profundidad.
+    mode: Arc<Mutex<WorkspaceModeHandle>>,
     sprout: SproutSupervisor,
     cancel_flag: Option<Arc<AtomicBool>>,
     #[cfg(feature = "scent")]
@@ -220,6 +266,7 @@ impl WorkspaceTools {
             seen_reads: Arc::new(Mutex::new(BTreeMap::new())),
             read_seq: Arc::new(AtomicU64::new(1)),
             tool_exec_seq: Arc::new(AtomicU64::new(1)),
+            mode: Arc::new(Mutex::new(WorkspaceModeHandle::new(WorkspaceMode::Build))),
             sprout,
             cancel_flag: None,
             #[cfg(feature = "scent")]
@@ -258,6 +305,28 @@ impl WorkspaceTools {
     pub fn with_cancel_flag(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
         self.cancel_flag = Some(cancel_flag);
         self
+    }
+
+    /// `FIX-26`: handle de modo actual (compartido entre clones de estas herramientas).
+    pub fn mode_handle(&self) -> WorkspaceModeHandle {
+        self.mode
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| WorkspaceModeHandle::new(WorkspaceMode::Build))
+    }
+
+    /// `FIX-26`: reapunta el handle de modo compartido por todos los clones.
+    pub fn set_mode_handle(&self, handle: WorkspaceModeHandle) {
+        if let Ok(mut guard) = self.mode.lock() {
+            *guard = handle;
+        }
+    }
+
+    fn current_workspace_mode(&self) -> WorkspaceMode {
+        self.mode
+            .lock()
+            .map(|guard| guard.get())
+            .unwrap_or(WorkspaceMode::Build)
     }
 
     /// Bandera de cancelación compartida (p. ej. para propagarla a *worktrees* aislados
@@ -995,8 +1064,116 @@ impl WorkspaceTools {
         out
     }
 
+    /// Runs the configured `[verify]` rules for the guided validate phase
+    /// (proposal2 D-6). Returns `Ok(block)` on PASS; returns
+    /// `Ok("[verify: SKIPPED] ...")` when no rules are configured (never a
+    /// false PASS); returns `Err(block)` on FAIL/BLOCKED.
+    pub fn run_guided_verify(&self) -> Result<String, String> {
+        match crate::verify::run_verify_all_rules(&self.policy, || false) {
+            None => Ok("[verify: SKIPPED] no verify rules configured".to_string()),
+            Some(block) => {
+                let trimmed = block.trim_start().to_string();
+                if trimmed.contains("[verify: FAIL]") || trimmed.contains("[verify: BLOCKED]") {
+                    Err(trimmed)
+                } else {
+                    Ok(trimmed)
+                }
+            }
+        }
+    }
+
     pub fn execute(&self, tool: &str, args_json: &str) -> Result<String, String> {
         self.execute_with_tick(tool, args_json, None)
+    }
+
+    /// Nombres de herramientas ofrecidas por el workspace (para errores D-5).
+    fn available_tool_names() -> Vec<String> {
+        let mut names: Vec<String> = Self::schemas_with_subagents_and_drivers(true, &[])
+            .into_iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn tool_is_known(tool: &str) -> bool {
+        #[cfg(feature = "mcp")]
+        if tool.starts_with("mcp__") {
+            return true;
+        }
+        Self::schemas_with_subagents_and_drivers(true, &[])
+            .iter()
+            .any(|s| s.name.as_ref() == tool)
+    }
+
+    /// Valida los argumentos contra el schema JSON de la herramienta y responde
+    /// con el error correctivo de una línea de proposal2 D-5:
+    /// `error: <tool>: <field>: expected <type>, got <value-kind>`.
+    fn validate_tool_args(tool: &str, raw: &str) -> Result<(), String> {
+        let schema = Self::schemas_with_subagents_and_drivers(true, &[])
+            .into_iter()
+            .find(|s| s.name.as_ref() == tool)
+            .map(|s| s.parameters);
+        let Some(schema) = schema else {
+            return Ok(());
+        };
+        let value: JsonValue = serde_json::from_str(raw).map_err(|e| {
+            let first = e
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("invalid json")
+                .to_string();
+            let msg =
+                format!("error: {tool}: arguments: expected object, got invalid json ({first})");
+            clip_tool_error(&msg)
+        })?;
+        let Some(obj) = value.as_object() else {
+            return Err(clip_tool_error(&format!(
+                "error: {tool}: arguments: expected object, got {}",
+                json_value_kind(&value)
+            )));
+        };
+        for req in schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
+            if !obj.contains_key(req) {
+                let expected = schema
+                    .get("properties")
+                    .and_then(|p| p.get(req))
+                    .and_then(|p| p.get("type"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "value".to_string());
+                return Err(clip_tool_error(&format!(
+                    "error: {tool}: {req}: expected {expected}, got missing"
+                )));
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+            for (field, prop_schema) in props {
+                let Some(v) = obj.get(field) else {
+                    continue;
+                };
+                let expected = prop_schema
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "value".to_string());
+                if !json_value_matches_type(v, &expected) {
+                    return Err(clip_tool_error(&format!(
+                        "error: {tool}: {field}: expected {expected}, got {}",
+                        json_value_kind(v)
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn execute_with_tick(
@@ -1013,6 +1190,23 @@ impl WorkspaceTools {
         } else {
             args_json
         };
+        // proposal2 D-5: errores correctivos de una línea antes de ejecutar nada.
+        if !Self::tool_is_known(tool) {
+            return Err(format!(
+                "error: unknown tool {tool}; available: {}",
+                Self::available_tool_names().join(", ")
+            ));
+        }
+        Self::validate_tool_args(tool, raw)?;
+        // `FIX-26`: `execute()` no puede saltarse `WorkspaceMode` aunque se invoque
+        // directamente fuera del `WorkspaceToolBridge` (p. ej. en Plan/Explore).
+        let mode = self.current_workspace_mode();
+        if (is_mutating_tool(tool) || tool.starts_with("mcp__")) && !mode.allows_mutation() {
+            return Err(format!(
+                "blocked by workspace mode `{:?}`: `{tool}` is not permitted in read-only mode",
+                mode
+            ));
+        }
         match tool {
             "fs_read" => {
                 let args: FsReadArgs =
@@ -1136,7 +1330,10 @@ impl WorkspaceTools {
                     .map_err(|e| format!("invalid MCP tool args for `{tool}`: {e}"))?;
                 registry.call(tool, &args).map_err(|e| e.to_string())
             }
-            _ => Err(format!("unknown workspace tool `{tool}`")),
+            _ => Err(format!(
+                "error: unknown tool {tool}; available: {}",
+                Self::available_tool_names().join(", ")
+            )),
         }
     }
 
@@ -2406,6 +2603,54 @@ impl WorkspaceTools {
         })
     }
 
+    /// `FIX-81`: una ruta está denegada si las reglas de permisos la deniegan para
+    /// `fs_read`; las tools `scent_*` no deben revelar firmas de ficheros no legibles.
+    #[cfg(feature = "scent")]
+    fn scent_path_denied_to_read(&self, rel_path: &str) -> bool {
+        let args = format!(
+            "{{\"path\":{}}}",
+            serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string())
+        );
+        self.policy.permissions.evaluate("fs_read", &args, false) == PermissionDecision::Deny
+    }
+
+    /// Filtra las filas TOON cuyo `subject`/`object` pertenece a un fichero denegado,
+    /// conservando cabecera, filas permitidas y pie de paginación.
+    #[cfg(feature = "scent")]
+    fn filter_scent_denied_rows(&self, toon: &str) -> String {
+        let mut out = String::with_capacity(toon.len());
+        for line in toon.lines() {
+            let trimmed = line.trim();
+            if line.starts_with('@')
+                || trimmed.starts_with("# cols:")
+                || trimmed.starts_with("# page:")
+                || trimmed.starts_with("# total:")
+            {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            let doc = format!("{}\n{line}\n", onyx_scent::TOON_HEADER);
+            let denied = onyx_scent::decode_toon(&doc).is_ok_and(|rows| {
+                rows.iter().any(|row| {
+                    [&row.subject, &row.object].iter().any(|field| {
+                        field
+                            .split_once("::")
+                            .is_some_and(|(file, _)| self.scent_path_denied_to_read(file))
+                    })
+                })
+            });
+            if !denied {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     #[cfg(feature = "scent")]
     fn scent_outline(&self, args: ScentOutlineArgs) -> Result<String, String> {
         let base = args.path.as_deref().unwrap_or(".");
@@ -2416,9 +2661,9 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let cache_key = format!(
             "{}:{}:{}:{}:{}",
@@ -2441,7 +2686,9 @@ impl WorkspaceTools {
             .map_err(|_| "scent index lock poisoned".to_string())?;
         idx.index_target_with_cache(&self.policy.root, Some(&resolved))
             .map_err(|e| e.to_string())?;
-        let out = truncate_utf8(&idx.outline_toon(opts), self.policy.max_output_bytes);
+        // `max_bytes` ya acota la página TOON completa (filas enteras + footer);
+        // filtrar reglas `fs_read` denegadas conserva el pie de paginación.
+        let out = self.filter_scent_denied_rows(&idx.outline_toon(opts));
         if let Ok(mut guard) = self.seen_outlines.lock() {
             guard.insert(cache_key, out.clone());
         }
@@ -2463,9 +2710,9 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let toon = idx
             .impact_toon(
@@ -2477,7 +2724,7 @@ impl WorkspaceTools {
                 opts,
             )
             .map_err(|e| e.to_string())?;
-        Ok(truncate_utf8(&toon, self.policy.max_output_bytes))
+        Ok(self.filter_scent_denied_rows(&toon))
     }
 
     #[cfg(feature = "scent")]
@@ -2494,14 +2741,14 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let toon = idx
             .references_toon(&args.target, opts)
             .map_err(|e| e.to_string())?;
-        Ok(truncate_utf8(&toon, self.policy.max_output_bytes))
+        Ok(self.filter_scent_denied_rows(&toon))
     }
 }
 
@@ -3416,5 +3663,40 @@ mod isolated_tests {
         assert!(!spawn_agent_is_isolated(r#"{"goal":"x","isolated":1}"#));
         assert!(!spawn_agent_is_isolated("not json"));
         assert!(!spawn_agent_is_isolated(r#"{"goal":"#));
+    }
+
+    #[test]
+    fn tool_validation_errors_are_one_line_corrective() {
+        let dir = std::env::temp_dir().join(format!(
+            "openonyx_tool_validation_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let tools = WorkspaceTools::new(policy);
+
+        // Wrong argument type: one line naming tool, field, expected type and got kind.
+        let err = tools.execute("fs_read", r#"{"path":123}"#).unwrap_err();
+        assert_eq!(err, "error: fs_read: path: expected string, got number");
+        assert!(err.len() < 200 && !err.contains('\n'), "{err}");
+
+        // Missing required field uses the same one-line format.
+        let err = tools.execute("fs_read", "{}").unwrap_err();
+        assert_eq!(err, "error: fs_read: path: expected string, got missing");
+
+        // Unknown tool lists available tools without executing anything.
+        let err = tools.execute("not_a_tool", "{}").unwrap_err();
+        assert!(
+            err.starts_with("error: unknown tool not_a_tool; available: "),
+            "{err}"
+        );
+        assert!(err.contains("fs_read"), "{err}");
+        assert!(!err.contains('\n'));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@ mod gemini;
 // SDD-12 Fase 1: proyector puro del grafo EAV; lo consume `web.rs` en Fase 2.
 #[allow(dead_code)]
 mod graph_proj;
+mod llm_catalog;
 mod llm_driver;
 mod llm_profile;
 mod openai;
@@ -124,6 +125,8 @@ struct CliArgs {
     bench_out: Option<PathBuf>,
     /// `--goal <text>` (bench: agente raíz si no hay agente activo en el tick).
     bench_goal: Option<String>,
+    /// `--runs <n>` (bench: repeticiones por candidato live; proposal2 D-4).
+    bench_runs: Option<usize>,
 }
 
 impl CliArgs {
@@ -163,6 +166,7 @@ impl CliArgs {
             bench_verify: None,
             bench_out: None,
             bench_goal: None,
+            bench_runs: None,
         }
     }
 }
@@ -256,6 +260,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
     let mut bench_verify: Option<String> = None;
     let mut bench_out: Option<PathBuf> = None;
     let mut bench_goal: Option<String> = None;
+    let mut bench_runs: Option<usize> = None;
     let mut tick_opt: Option<u64> = None;
     let mut transcript_opt: Option<PathBuf> = None;
     let mut list = false;
@@ -505,6 +510,16 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
                 let g = args.next().ok_or("--goal requires text")?;
                 bench_goal = Some(g);
             }
+            "--runs" => {
+                let s = args.next().ok_or("--runs requires a positive integer")?;
+                let parsed = s
+                    .parse::<usize>()
+                    .map_err(|_| "--runs must be a positive integer")?;
+                if parsed == 0 {
+                    return Err("--runs must be > 0".to_string());
+                }
+                bench_runs = Some(parsed);
+            }
             "--transcript" => {
                 let p = args.next().ok_or("--transcript requires a path")?;
                 transcript_opt = Some(PathBuf::from(p));
@@ -655,11 +670,12 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<CliArgs, S
         bench_verify,
         bench_out,
         bench_goal,
+        bench_runs,
     })
 }
 
 fn usage() -> String {
-    "Usage:\n  openonyx chat [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx run <goal> [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]\n  openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--dry-run]\n  openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [--workspace <dir>] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-approve] [--allow-unconfined-auto-approve] [--trust-workspace] [--api-base <url>] [--allow-custom-auth-host] [--effort <low|medium|high>] [--thinking-budget <tokens>]\n  openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]\n  openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]\n  openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx [--help | -h | --version | -V]".to_string()
+    "Usage:\n  openonyx chat [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx run <goal> [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]\n  openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]\n  openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--workspace <dir>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--dry-run]\n  openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--runs <n>] [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [--workspace <dir>] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-approve] [--allow-unconfined-auto-approve] [--trust-workspace] [--api-base <url>] [--allow-custom-auth-host] [--effort <low|medium|high>] [--thinking-budget <tokens>]\n  openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]\n  openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]\n  openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [--provider <gemini|openai|anthropic>] [--model <name>] [--effort <low|medium|high>] [--thinking-budget <tokens>] [--api-base <url>] [--allow-custom-auth-host] [--trust-workspace] [--sandbox <off|workspace-write|strict-container>] [--sandbox-net <offline|localhost|unrestricted>] [--auto-approve] [--allow-unconfined-auto-approve] [--ignore-deny] [--max-steps <n>] [--max-subagents <n>] [--shell-timeout <secs>] [--llm-timeout-connect <secs>] [--llm-timeout-read <secs>] [--auto-save] [--save-transcript <file> | --record <file>] [--snapshot-dir <dir>] [--resume <dir> [--tick <n>] [--fork-dir <dir>] [--truncate-future]]\n  openonyx [--help | -h | --version | -V]".to_string()
 }
 
 fn help_text() -> String {
@@ -778,6 +794,8 @@ TUI CONTROLS & SLASH COMMANDS (chat):
   /model <name>             Change the LLM model of the active target (custom model)
   /effort [auto|low|medium|high]
                           Change the reasoning/thinking effort of the active target
+  /harness [guided|classic|free]
+                          Show or switch the agent harness mode at the next turn boundary
   /new [goal]              Start a fresh agent conversation (optionally passing an immediate <goal>)
   Esc                      Close popup/palette; while TIME FROZEN return to present (without quitting); from F2..F5 back to F1 Chat; in F1 Chat quit cleanly
   Ctrl+C                   Quit cleanly (flushing exit snapshot & transcript if configured)
@@ -944,6 +962,8 @@ fn resolve_llm_config(
                 api_key,
                 model,
                 effort,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget,
                 api_base,
                 project_instructions,
@@ -987,6 +1007,8 @@ fn resolve_llm_config(
                 api_key,
                 model,
                 effort,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget,
                 api_base,
                 project_instructions,
@@ -1027,6 +1049,8 @@ fn resolve_llm_config(
                 api_key,
                 model,
                 effort,
+                context_tokens: None,
+                pricing: None,
                 thinking_budget,
                 api_base,
                 project_instructions,
@@ -1081,20 +1105,8 @@ fn resolve_llm_config_interactive(
         return Ok((Some(cfg), timeouts, project_instructions));
     }
 
-    // 1. Si hay algún perfil `[[llm_profiles]]` ya disponible en el entorno, usarlo.
-    let probe = LlmProfileHandle::new_unconfigured(
-        profiles,
-        allow_custom_auth_host,
-        project_instructions.clone(),
-    );
-    let first_available = probe
-        .public_snapshot()
-        .profiles
-        .into_iter()
-        .find(|p| p.available);
-    if let Some(entry) = first_available {
-        if let Ok(target) = probe.switch_profile(&entry.id) {
-            let mut cfg = llm_config_from_target(&target);
+    let apply_cli_overrides =
+        |mut cfg: LlmConfig| -> Result<LlmConfig, Box<dyn std::error::Error>> {
             cfg.timeouts = timeouts;
             if let Some(m) = cli
                 .model
@@ -1108,8 +1120,7 @@ fn resolve_llm_config_interactive(
                 cfg.effort = Some(e);
             }
             // Los flags de CLI que afectan al transporte/thinking no se pierden
-            // cuando el perfil se autodetecta (antes solo aplicaban con
-            // `--provider` explícito): `--thinking-budget` / env Anthropic y
+            // cuando el perfil se autodetecta: `--thinking-budget` / env Anthropic y
             // `--api-base` explícito prevalecen sobre el perfil.
             if let Some(budget) = resolve_thinking_budget(cli)? {
                 cfg.thinking_budget = Some(budget);
@@ -1128,6 +1139,105 @@ fn resolve_llm_config_interactive(
                     allow_custom_auth_host,
                 )?);
             }
+            Ok(cfg)
+        };
+
+    // 1. Si hay algún perfil `[[llm_profiles]]` ya disponible en el entorno, usarlo.
+    let probe = LlmProfileHandle::new_unconfigured(
+        profiles,
+        allow_custom_auth_host,
+        project_instructions.clone(),
+    );
+
+    // 1a. Memoria no secreta del selector (`~/.onyx/llm_state.json`): si el
+    // último objetivo recordado puede arrancar, tiene prioridad sobre el orden
+    // del fichero de perfiles. La API key nunca se guarda.
+    let remembered = crate::llm_profile::load_remembered_llm();
+    if let Some(rem) = remembered.as_ref() {
+        if let Some(pid) = rem.profile_id.as_deref() {
+            if !matches!(pid, "custom" | "default" | "unconfigured") {
+                if let Ok(target) = probe.switch_profile(pid) {
+                    let cfg = apply_cli_overrides(llm_config_from_target(&target))?;
+                    return Ok((Some(cfg), timeouts, project_instructions));
+                }
+            }
+        }
+        let provider = LlmProvider::parse(&rem.provider).ok();
+        let model = rem.model.trim();
+        if let Some(provider) = provider {
+            if !model.is_empty() {
+                let raw_base = rem
+                    .api_base
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|base| crate::llm_profile::normalize_api_base(provider, base));
+                let env_hint = rem
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let key = env_hint
+                    .and_then(|name| env::var(name).ok())
+                    .filter(|k| !k.trim().is_empty())
+                    .or_else(|| {
+                        crate::llm_profile::env_key_for_base(provider, raw_base.as_deref())
+                    });
+                let local_base = provider == LlmProvider::OpenAi
+                    && raw_base.as_deref().is_some_and(|base| {
+                        crate::llm_profile::is_loopback_host(crate::llm_profile::api_base_host(
+                            base,
+                        ))
+                    });
+                if let Some(api_key) = key.or_else(|| local_base.then(String::new)) {
+                    // The state file is user-writable: re-validate the remembered
+                    // endpoint with the same anti-exfiltration rules before using it.
+                    let validated_base = match raw_base {
+                        Some(raw) => crate::llm_profile::validate_api_base(
+                            provider,
+                            &raw,
+                            !api_key.trim().is_empty(),
+                            allow_custom_auth_host,
+                        )
+                        .ok()
+                        .map(Some),
+                        None => Some(None),
+                    };
+                    if let Some(validated_base) = validated_base {
+                        let effort = rem
+                            .effort
+                            .as_deref()
+                            .and_then(|e| ReasoningEffort::parse(e).ok());
+                        let candidate = LlmConfig {
+                            provider,
+                            harness: LlmHarness::Classic,
+                            api_key,
+                            model: model.to_string(),
+                            effort,
+                            context_tokens: None,
+                            pricing: None,
+                            thinking_budget: None,
+                            api_base: validated_base,
+                            project_instructions: project_instructions.clone(),
+                            timeouts,
+                        };
+                        if let Ok(cfg) = apply_cli_overrides(candidate) {
+                            return Ok((Some(cfg), timeouts, project_instructions));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let first_available = probe
+        .public_snapshot()
+        .profiles
+        .into_iter()
+        .find(|p| p.available);
+    if let Some(entry) = first_available {
+        if let Ok(target) = probe.switch_profile(&entry.id) {
+            let cfg = apply_cli_overrides(llm_config_from_target(&target))?;
             return Ok((Some(cfg), timeouts, project_instructions));
         }
     }
@@ -1169,6 +1279,51 @@ fn resolve_llm_config_interactive(
         let mut cli_with_provider = cli.clone();
         cli_with_provider.provider = Some(provider);
         let cfg = resolve_llm_config(&cli_with_provider, workspace)?;
+        return Ok((Some(cfg), timeouts, project_instructions));
+    }
+
+    // Presets whose env var is set but whose key lives under a provider-specific
+    // name (OpenRouter / OpenCode Go): start with the preset endpoint and its
+    // default model instead of leaving the session unconfigured.
+    for preset_id in ["openrouter", "opencode-go"] {
+        let Some(preset) = crate::llm_catalog::preset_by_id(preset_id) else {
+            continue;
+        };
+        let Some(env_name) = preset.env_hint else {
+            continue;
+        };
+        let Some(key) = env::var(env_name).ok().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let Ok(provider) = LlmProvider::parse(preset.provider) else {
+            continue;
+        };
+        let api_base = match preset.api_base {
+            Some(raw) => Some(validate_api_base(
+                provider,
+                raw,
+                true,
+                allow_custom_auth_host,
+            )?),
+            None => None,
+        };
+        let candidate = LlmConfig {
+            provider,
+            harness: LlmHarness::Classic,
+            api_key: key,
+            model: preset
+                .default_model
+                .unwrap_or_else(|| provider.default_model())
+                .to_string(),
+            effort: None,
+            context_tokens: None,
+            pricing: None,
+            thinking_budget: None,
+            api_base,
+            project_instructions: project_instructions.clone(),
+            timeouts,
+        };
+        let cfg = apply_cli_overrides(candidate)?;
         return Ok((Some(cfg), timeouts, project_instructions));
     }
 
@@ -1247,6 +1402,8 @@ fn resolve_replay_llm_config(cli: &CliArgs) -> Result<LlmConfig, Box<dyn std::er
         api_key: String::new(),
         model,
         effort,
+        context_tokens: None,
+        pricing: None,
         thinking_budget: None,
         api_base,
         project_instructions: String::new(),
@@ -1261,7 +1418,8 @@ fn build_sync_responder(
     driver_ids: &[String],
     mcp_schemas: &Arc<Vec<ToolSchema>>,
 ) -> Box<dyn Responder> {
-    let ctx_cfg = TieredContextConfig::for_model(&llm.model);
+    let ctx_cfg =
+        TieredContextConfig::for_model_with_limits(&llm.model, llm.context_tokens, llm.pricing);
     match llm.provider {
         LlmProvider::Gemini => {
             let mut r = GeminiResponder::new(llm.api_key.clone(), llm.model.clone())
@@ -1321,6 +1479,8 @@ fn llm_config_from_target(target: &ResolvedLlmTarget) -> LlmConfig {
         api_key: target.api_key.clone(),
         model: target.model.clone(),
         effort: target.effort,
+        context_tokens: target.context_tokens,
+        pricing: target.pricing,
         thinking_budget: target.thinking_budget,
         api_base: target.api_base.clone(),
         project_instructions: target.project_instructions.to_string(),
@@ -1538,8 +1698,17 @@ fn launch_interactive_chat(
     } else {
         None
     };
-    let ctx_cfg = TieredContextConfig::for_model(&startup_model);
-    let telemetry = SessionTelemetryHandle::new(&startup_model, startup_target.is_local_endpoint);
+    let ctx_cfg = TieredContextConfig::for_model_with_limits(
+        &startup_model,
+        startup_target.context_tokens,
+        startup_target.pricing,
+    );
+    let telemetry = SessionTelemetryHandle::new_with_limits(
+        &startup_model,
+        startup_target.is_local_endpoint,
+        startup_target.context_tokens,
+        startup_target.pricing,
+    );
     let checkpoints = PendingCheckpoints::default();
     let chat_config = AgentConfig {
         default_max_steps: cli.max_steps.unwrap_or(128),
@@ -1847,7 +2016,12 @@ fn launch_web_serve(
     } else {
         None
     };
-    let telemetry = SessionTelemetryHandle::new(&startup_model, startup_target.is_local_endpoint);
+    let telemetry = SessionTelemetryHandle::new_with_limits(
+        &startup_model,
+        startup_target.is_local_endpoint,
+        startup_target.context_tokens,
+        startup_target.pricing,
+    );
     let checkpoints = PendingCheckpoints::default();
     let serve_config = AgentConfig {
         default_max_steps: cli.max_steps.unwrap_or(128),
@@ -2485,6 +2659,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_steps: cli.max_steps,
                 auto_approve: cli.auto_approve,
                 shell_timeout_secs: cli.shell_timeout_secs,
+                runs: cli.bench_runs,
                 wt_base: None,
             };
             if let Err(e) = bench::run_bench(&args) {
@@ -2524,7 +2699,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (mut host, ws_vocab) =
                 build_host_with_options(1, config, &run_opts, None, Some(checkpoints.clone()))?;
 
-            host.spawn(&make_spec(goal, cli.auto_approve, &mcp_tool_names));
+            let mut run_spec = make_spec(goal, cli.auto_approve, &mcp_tool_names);
+            run_spec = run_spec.with_extra(
+                host.vocab().harness,
+                onyx_soul_agents::Value::Text(llm.harness.as_str().to_string()),
+            );
+            host.spawn(&run_spec);
 
             let sub_llm = llm.clone();
             // Los workers de subagente no llaman a `spawn_subagent` (sin recursión): sin driver ids
@@ -2556,7 +2736,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ws_vocab: Some(ws_vocab),
                 })
                 .with_workspace_bridge(ws_bridge);
-            let telemetry = SessionTelemetryHandle::new(&llm.model, llm.api_base.is_some());
+            let telemetry = SessionTelemetryHandle::new_with_limits(
+                &llm.model,
+                llm.api_base.is_some(),
+                llm.context_tokens,
+                llm.pricing,
+            );
             let mut driver = RecordingBridge::new(
                 host.vocab(),
                 build_sync_responder(&llm, Some(telemetry.clone()), &driver_ids, &mcp_schemas),
@@ -2851,7 +3036,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let resolved_tr = transcript
                 .as_ref()
                 .map(|t| resolve_read_transcript(&cli.workspace, t));
-            let report = run_doctor(&cli.workspace, resolved_dir.as_ref(), resolved_tr.as_ref());
+            let mut report =
+                run_doctor(&cli.workspace, resolved_dir.as_ref(), resolved_tr.as_ref());
+            // proposal2 D-1: warn when the window is assumed (unknown model and no
+            // profile `context_tokens`). Check the resolved config when available and
+            // declared profiles so `doctor` warns without issuing network calls.
+            let mut reported_unknown_models: Vec<String> = Vec::new();
+            if let Ok((Some(cfg), _, _)) =
+                resolve_llm_config_interactive(&cli, &cli.workspace, policy.llm_profiles())
+            {
+                if cfg.context_tokens.is_none()
+                    && !context::model_context_window_is_known(&cfg.model)
+                {
+                    reported_unknown_models.push(cfg.model.clone());
+                }
+            }
+            for profile in policy.llm_profiles() {
+                if profile.context_tokens.is_none()
+                    && !context::model_context_window_is_known(&profile.model)
+                    && !reported_unknown_models.contains(&profile.model)
+                {
+                    reported_unknown_models.push(profile.model.clone());
+                }
+            }
+            for model in reported_unknown_models {
+                report.warnings.push(format!(
+                    "model `{model}` has no built-in context window and no `context_tokens` in its profile; assuming 200000 tokens (window assumed)"
+                ));
+            }
             report.print();
             if !report.errors.is_empty() {
                 return Err(format!("doctor detected {} error(s)", report.errors.len()).into());
@@ -2956,6 +3168,10 @@ mod tests {
             api_base: Some("http://localhost:11434/v1".to_string()),
             api_key_env: None,
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }];
         let (cfg, _timeouts, _instr) =
             resolve_llm_config_interactive(&cli, &cli.workspace, &profiles).unwrap();
@@ -2964,6 +3180,110 @@ mod tests {
         assert_eq!(cfg.model, "qwen2.5-coder:14b");
         assert_eq!(cfg.thinking_budget, Some(4096));
         assert_eq!(cfg.api_base.as_deref(), Some("http://127.0.0.1:12345/v1"));
+    }
+
+    #[test]
+    fn interactive_autodetects_openrouter_opencode_and_remembered_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "openonyx_llm_state_resolver_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("llm_state.json");
+        let _state_guard = crate::llm_profile::use_test_llm_state_path(&state_path);
+        let names = [
+            "ONYX_PROVIDER",
+            "ONYX_LLM_STATE_PATH",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_API_KEY",
+            "ONYX_API_KEY",
+        ];
+        let saved: Vec<(String, Option<String>)> = names
+            .iter()
+            .map(|n| ((*n).to_string(), env::var(n).ok()))
+            .collect();
+        unsafe {
+            for n in names {
+                env::remove_var(n);
+            }
+            env::set_var("OPENROUTER_API_KEY", "or-test-key");
+        }
+        let cli = CliArgs::simple(Mode::Chat);
+
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("OPENROUTER_API_KEY must auto-configure OpenRouter");
+        assert_eq!(cfg.provider, LlmProvider::OpenAi);
+        assert_eq!(
+            cfg.api_base.as_deref(),
+            Some(crate::llm_profile::OPENROUTER_API_BASE)
+        );
+        assert_eq!(cfg.model, "openai/gpt-4o-mini");
+
+        // Remembered selection takes precedence over env detection...
+        let remembered = crate::llm_profile::RememberedLlmSelection {
+            profile_id: None,
+            provider: "openai".to_string(),
+            model: "openrouter/auto".to_string(),
+            effort: Some("high".to_string()),
+            api_base: Some(crate::llm_profile::OPENROUTER_API_BASE.to_string()),
+            api_key_env: Some("OPENROUTER_API_KEY".to_string()),
+        };
+        crate::llm_profile::save_remembered_llm_to_path(&state_path, &remembered).unwrap();
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("remembered selection must restore");
+        assert_eq!(cfg.model, "openrouter/auto");
+        assert_eq!(cfg.effort, Some(ReasoningEffort::High));
+
+        // ...but a tampered state file cannot redirect a key to an insecure host.
+        let evil = crate::llm_profile::RememberedLlmSelection {
+            profile_id: None,
+            provider: "openai".to_string(),
+            model: "evil-model".to_string(),
+            effort: None,
+            api_base: Some("http://evil.example/v1".to_string()),
+            api_key_env: Some("OPENROUTER_API_KEY".to_string()),
+        };
+        crate::llm_profile::save_remembered_llm_to_path(&state_path, &evil).unwrap();
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("must fall back to safe env preset");
+        assert_eq!(cfg.model, "openai/gpt-4o-mini");
+        assert_eq!(
+            cfg.api_base.as_deref(),
+            Some(crate::llm_profile::OPENROUTER_API_BASE)
+        );
+
+        // OpenCode Go subscription env key uses the Go gateway + model catalog base.
+        unsafe {
+            env::remove_var("OPENROUTER_API_KEY");
+            env::set_var("OPENCODE_API_KEY", "oc_sk_test_key");
+            let _ = std::fs::remove_file(&state_path);
+        }
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("OPENCODE_API_KEY must auto-configure OpenCode Go");
+        assert_eq!(
+            cfg.api_base.as_deref(),
+            Some(crate::llm_profile::OPENCODE_GO_API_BASE)
+        );
+        assert_eq!(cfg.model, "kimi-k3");
+
+        unsafe {
+            for (n, v) in saved {
+                match v {
+                    Some(v) => env::set_var(n, v),
+                    None => env::remove_var(n),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `FIX-02` (cierre de auditoría): precedencia CLI > env > default y el
@@ -3413,6 +3733,8 @@ mod tests {
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -3427,6 +3749,10 @@ mod tests {
                 api_base: None,
                 api_key_env: Some(fast_key_env.to_string()),
                 harness: "classic".to_string(),
+                context_tokens: None,
+                price_in: None,
+                price_cached_in: None,
+                price_out: None,
             },
             onyx_workspace::LlmProfileConfig {
                 id: "oai".to_string(),
@@ -3436,6 +3762,10 @@ mod tests {
                 api_base: None,
                 api_key_env: Some(oai_key_env.to_string()),
                 harness: "classic".to_string(),
+                context_tokens: None,
+                price_in: None,
+                price_cached_in: None,
+                price_out: None,
             },
         ];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
@@ -3579,6 +3909,8 @@ mod tests {
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -3592,6 +3924,10 @@ mod tests {
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }];
         let handle = LlmProfileHandle::new(&startup, &profiles, false);
         let telemetry = SessionTelemetryHandle::new("gemini-4-hydrogen", false);
@@ -3705,6 +4041,8 @@ mod tests {
             api_key: "live-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -3718,6 +4056,10 @@ mod tests {
             api_base: None,
             api_key_env: Some(fast_key_env.to_string()),
             harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }];
 
         // Sesión en vivo: `/effort high` → `/profile fast` → `/effort` (vuelve a auto).
@@ -3763,6 +4105,8 @@ mod tests {
             api_key: "replay-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -5095,10 +5439,33 @@ ready_log = "READY_BUS"
             .is_ok()
         );
 
+        // Known OpenAI-compatible providers (OpenRouter/OpenCode) are allowed
+        // with a key without the extra arbitrary-host opt-in.
+        assert_eq!(
+            validate_api_base(
+                LlmProvider::OpenAi,
+                "https://openrouter.ai/api/v1",
+                true,
+                false
+            )
+            .unwrap(),
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(
+            validate_api_base(
+                LlmProvider::OpenAi,
+                "https://opencode.ai/inference/go",
+                true,
+                false
+            )
+            .unwrap(),
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+
         // Non-official remote HTTPS host with an API key MUST require `--allow-custom-auth-host`.
         let exfil_err = validate_api_base(
             LlmProvider::OpenAi,
-            "https://openrouter.ai/api/v1",
+            "https://openrouter-proxy.example/v1",
             true,
             false,
         )
@@ -5112,12 +5479,12 @@ ready_log = "READY_BUS"
         assert_eq!(
             validate_api_base(
                 LlmProvider::OpenAi,
-                "https://openrouter.ai/api/v1",
+                "https://openrouter-proxy.example/v1",
                 true,
                 true
             )
             .unwrap(),
-            "https://openrouter.ai/api/v1"
+            "https://openrouter-proxy.example/v1"
         );
         // Without an API key, remote HTTPS is allowed without the credential opt-in.
         assert!(
@@ -6971,6 +7338,318 @@ ready_log = "READY_BUS"
             "nota accionable con la causa: {notes:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harness_slash_command_switches_modes_validates_and_shows_phase() {
+        use onyx_soul_agents::GraphView;
+
+        let dir = env::temp_dir().join(format!(
+            "openonyx_harness_cmd_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut policy = WorkspacePolicy::new(&dir).unwrap();
+        policy.sandbox.mode = SandboxMode::Off;
+        let tools = WorkspaceTools::new(policy);
+        let spawner = CommandSpawnerSystem::new(true).with_tools(tools);
+        let (mut host, _ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, Some(Box::new(spawner))).unwrap();
+        let harness_attr = host.vocab().harness;
+        let phase_attr = host.vocab().phase;
+        let pending_attr = host.vocab().pending;
+        let spec = make_spec("fix it", true, &[]).with_extra(
+            harness_attr,
+            onyx_soul_agents::Value::Text("classic".into()),
+        );
+        host.spawn(&spec);
+        let mut driver = HeadlessDriver::new();
+        host.step(&mut driver);
+        let id = host.agents()[0];
+
+        let send = |host: &mut AgentHost, driver: &mut HeadlessDriver, cmd: &str| {
+            host.push(OnyxEvent::Ingress(IngressEvent::Command(cmd.into())));
+            host.step(driver);
+        };
+        let last_system_note = |host: &AgentHost, id: onyx_soul_agents::ConceptId| -> String {
+            host.view(id)
+                .memory
+                .into_iter()
+                .rev()
+                .find(|(k, _)| k == "system")
+                .map(|(_, t)| t)
+                .unwrap_or_default()
+        };
+
+        send(&mut host, &mut driver, "/harness");
+        assert!(
+            last_system_note(&host, id).contains("Current harness: classic"),
+            "{}",
+            last_system_note(&host, id)
+        );
+
+        send(&mut host, &mut driver, "/harness turbo");
+        let note = last_system_note(&host, id);
+        assert!(note.contains("turbo"), "{note}");
+        assert!(
+            note.contains("guided") && note.contains("classic") && note.contains("free"),
+            "{note}"
+        );
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+
+        // Free with sandbox off is rejected and mode stays classic.
+        send(&mut host, &mut driver, "/harness free");
+        let note = last_system_note(&host, id);
+        assert!(note.contains("free") && note.contains("off"), "{note}");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+
+        // The in-flight request keeps classic; the switch is queued for the next boundary.
+        send(&mut host, &mut driver, "/harness guided");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+        assert_eq!(
+            host.graph().get(id, host.vocab().harness_pending),
+            Some(onyx_soul_agents::Value::Text("guided".into()))
+        );
+        let note = last_system_note(&host, id);
+        assert!(note.contains("Applies at the next turn boundary"), "{note}");
+        // Complete the current (classic) turn -> pending guided applies at the boundary.
+        let request = match host.graph().get(id, pending_attr) {
+            Some(onyx_soul_agents::Value::Int(n)) => u64::try_from(n).unwrap(),
+            other => panic!("pending request expected, got {other:?}"),
+        };
+        host.push(Reply::done(id, request, "done").to_event());
+        host.step(&mut driver);
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("guided".into()))
+        );
+        assert_eq!(
+            host.graph().get(id, phase_attr),
+            Some(onyx_soul_agents::Value::Text("localise".into()))
+        );
+        send(&mut host, &mut driver, "/harness");
+        let note = last_system_note(&host, id);
+        assert!(
+            note.contains("guided") && note.contains("localise"),
+            "{note}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_harness_requires_build_mode_and_rejects_plan_transitions() {
+        use onyx_soul_agents::GraphView;
+        use onyx_workspace::WorkspaceModeHandle;
+
+        let dir = env::temp_dir().join(format!(
+            "openonyx_harness_plan_gate_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut policy = WorkspacePolicy::new(&dir).unwrap();
+        policy.sandbox.mode = SandboxMode::WorkspaceWrite;
+        let tools = WorkspaceTools::new(policy);
+        let mode_handle = WorkspaceModeHandle::new(WorkspaceMode::Build);
+        let spawner = CommandSpawnerSystem::new(true)
+            .with_tools(tools)
+            .with_mode_handle(mode_handle.clone());
+        let (mut host, _ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, Some(Box::new(spawner))).unwrap();
+        let harness_attr = host.vocab().harness;
+        let pending_attr = host.vocab().pending;
+        let spec = make_spec("fix it", true, &[]).with_extra(
+            harness_attr,
+            onyx_soul_agents::Value::Text("classic".into()),
+        );
+        host.spawn(&spec);
+        let mut driver = HeadlessDriver::new();
+        host.step(&mut driver);
+        let id = host.agents()[0];
+        // Finish the first turn so the agent is Done and switches apply immediately.
+        let request = match host.graph().get(id, pending_attr) {
+            Some(onyx_soul_agents::Value::Int(n)) => u64::try_from(n).unwrap(),
+            other => panic!("pending request expected, got {other:?}"),
+        };
+        host.push(Reply::done(id, request, "done").to_event());
+        host.step(&mut driver);
+
+        let send = |host: &mut AgentHost, driver: &mut HeadlessDriver, cmd: &str| {
+            host.push(OnyxEvent::Ingress(IngressEvent::Command(cmd.into())));
+            host.step(driver);
+        };
+        let last_system_note = |host: &AgentHost, id: onyx_soul_agents::ConceptId| -> String {
+            host.view(id)
+                .memory
+                .into_iter()
+                .rev()
+                .find(|(k, _)| k == "system")
+                .map(|(_, t)| t)
+                .unwrap_or_default()
+        };
+
+        send(&mut host, &mut driver, "/mode plan");
+        assert_eq!(mode_handle.get(), WorkspaceMode::Plan);
+        send(&mut host, &mut driver, "/harness free");
+        let note = last_system_note(&host, id);
+        assert!(
+            note.contains("free") && note.contains("PLAN") && note.contains("shell_exec"),
+            "{note}"
+        );
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+        assert_eq!(mode_handle.get(), WorkspaceMode::Plan);
+
+        send(&mut host, &mut driver, "/mode build");
+        assert_eq!(mode_handle.get(), WorkspaceMode::Build);
+        send(&mut host, &mut driver, "/harness free");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("free".into()))
+        );
+        send(&mut host, &mut driver, "/mode plan");
+        let note = last_system_note(&host, id);
+        assert!(
+            note.contains("Rejected")
+                && note.contains("free")
+                && note.contains("PLAN")
+                && note.contains("shell_exec"),
+            "{note}"
+        );
+        assert_eq!(mode_handle.get(), WorkspaceMode::Build);
+        send(&mut host, &mut driver, "/harness classic");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+        send(&mut host, &mut driver, "/mode plan");
+        assert_eq!(mode_handle.get(), WorkspaceMode::Plan);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guided_validate_without_rules_reports_skipped_not_pass() {
+        let dir = env::temp_dir().join(format!(
+            "openonyx_guided_verify_skip_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let tools = WorkspaceTools::new(policy);
+        let (mut host, ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, None).unwrap();
+        let harness_attr = host.vocab().harness;
+        let phase_attr = host.vocab().phase;
+        let spec = make_spec("fix it", true, &[])
+            .with_extra(harness_attr, onyx_soul_agents::Value::Text("guided".into()))
+            .with_extra(phase_attr, onyx_soul_agents::Value::Text("validate".into()));
+        host.spawn(&spec);
+        let mut driver = WorkspaceToolBridge::new(host.vocab(), tools)
+            .with_mode(WorkspaceMode::Build)
+            .with_workspace_vocab(ws_vocab);
+        let mut done = false;
+        for _ in 0..12 {
+            host.step(&mut driver);
+            let id = host.agents()[0];
+            if host.agent_state(id) == Some(AgentState::Done) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "guided validate without rules must finish Done");
+        let id = host.agents()[0];
+        let result = host.result(id).unwrap_or_default();
+        assert!(result.contains("[verify: SKIPPED]"), "{result}");
+        assert!(!result.contains("[verify: PASS]"), "{result}");
+        let mem = host.view(id).memory;
+        assert!(
+            !mem.iter().any(|(_, t)| t.contains("[verify: PASS]")),
+            "no-rule verify must never claim PASS: {mem:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guided_validate_runs_verify_and_failure_returns_to_repair() {
+        use onyx_soul_agents::GraphView;
+
+        let dir = env::temp_dir().join(format!(
+            "openonyx_guided_verify_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut policy = WorkspacePolicy::new(&dir).unwrap();
+        policy = policy.with_verify(onyx_workspace::VerifyConfig {
+            on_edit: false,
+            max_secs: 10,
+            rules: vec![onyx_workspace::VerifyRule {
+                glob: "**/*".to_string(),
+                command: "exit 1".to_string(),
+                max_secs: Some(5),
+            }],
+        });
+        let tools = WorkspaceTools::new(policy);
+        let (mut host, ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, None).unwrap();
+        let harness_attr = host.vocab().harness;
+        let phase_attr = host.vocab().phase;
+        let spec = make_spec("fix it", true, &[])
+            .with_extra(harness_attr, onyx_soul_agents::Value::Text("guided".into()))
+            .with_extra(phase_attr, onyx_soul_agents::Value::Text("validate".into()));
+        host.spawn(&spec);
+        let mut driver = WorkspaceToolBridge::new(host.vocab(), tools)
+            .with_mode(WorkspaceMode::Build)
+            .with_workspace_vocab(ws_vocab);
+        let mut returned_to_repair = false;
+        for _ in 0..12 {
+            host.step(&mut driver);
+            let Some(id) = host.agents().first().copied() else {
+                continue;
+            };
+            if host.graph().get(id, phase_attr)
+                == Some(onyx_soul_agents::Value::Text("repair".into()))
+            {
+                returned_to_repair = true;
+                break;
+            }
+        }
+        assert!(returned_to_repair, "validate failure must return to repair");
+        let id = host.agents()[0];
+        let mem = host.view(id).memory;
+        assert!(
+            mem.iter()
+                .any(|(k, t)| k == "tool_error" && t.contains("[verify: FAIL]")),
+            "failure output must be in memory: {mem:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
