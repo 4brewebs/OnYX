@@ -4,9 +4,8 @@
 //! cargo test -p onyx-scent --features cli --test scent_cli
 //! ```
 //!
-//! FIX-72: el workflow actual (`ci.yml:29`, `cargo test --workspace --locked`) no activa la
-//! feature `cli`, así que este fichero NO se compila en CI hasta que se añada ese paso
-//! (requiere OK de Lucas; no se toca CI aquí).
+//! CI runs this suite explicitly with `cargo test -p onyx-scent --features cli --locked`
+//! (`.github/workflows/ci.yml`), and all cases are active (no `#[ignore]`).
 #![cfg(feature = "cli")]
 
 use std::fs;

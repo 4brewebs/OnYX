@@ -4,9 +4,9 @@
 //! cargo test -p onyx-workspace --features scent --test scent_tools
 //! ```
 //!
-//! Igual que el binario `scent` (FIX-72), el workflow actual no activa esta feature, así que
-//! este fichero no se compila en CI. Solo API pública: `PermissionRules`, `WorkspacePolicy`,
-//! `WorkspaceTools::execute`.
+//! `cargo test --workspace --locked` enables the `scent` feature through `open-onyx`, so
+//! these 4 tests run in CI's workspace suite. Solo API pública: `PermissionRules`,
+//! `WorkspacePolicy`, `WorkspaceTools::execute`.
 #![cfg(feature = "scent")]
 
 use std::fs;
