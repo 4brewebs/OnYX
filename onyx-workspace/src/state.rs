@@ -2543,12 +2543,36 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let fake_dir = write_fake_git(&dir, "#!/bin/sh\nsetsid sleep 30 &\nexit 0\n");
+        let pid_file = dir.join("escaped.pid");
+        // El hijo escribe su PID solo después de que `setsid` lo haya movido a una
+        // sesión nueva; el shell padre espera esa señal antes de salir para que
+        // `job.terminate()` no pueda matarlo antes de escapar (carrera del test).
+        let fake_dir = write_fake_git(
+            &dir,
+            r#"#!/bin/sh
+setsid sh -c 'echo $$ > "$ONYX_TEST_ESCAPED_PID"; exec sleep 30' &
+while [ ! -s "$ONYX_TEST_ESCAPED_PID" ]; do :; done
+"#,
+        );
         let mut cmd = git_cmd(&dir);
         cmd.env("PATH", fake_git_path(&fake_dir));
+        cmd.env("ONYX_TEST_ESCAPED_PID", &pid_file);
         let start = Instant::now();
         let res = run_git(&mut cmd, Duration::from_secs(1));
         let elapsed = start.elapsed();
+        let escaped_pid = std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !escaped_pid.is_empty() {
+            let _ = std::process::Command::new("sh")
+                .args(["-c", "kill \"$1\" 2>/dev/null || true", "sh", &escaped_pid])
+                .status();
+        }
+        assert!(
+            !escaped_pid.is_empty(),
+            "escaped descendant did not record its pid; setsid failed?"
+        );
         assert_eq!(
             res.map(|o| o.status).unwrap_err().kind(),
             std::io::ErrorKind::TimedOut,
