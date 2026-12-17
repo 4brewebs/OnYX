@@ -627,7 +627,6 @@ fn plan_mode_policy_denies_fs_write() {
 /// Plan (el `WorkspaceModeHandle` compartido con el bridge dice Plan), cualquier llamada a
 /// `execute` sobre las mismas herramientas escribe igualmente: solo el bridge lo filtra.
 #[test]
-#[ignore = "BUG: FIX-26 (diseño, decide Lucas §7) WorkspaceTools::execute no reaplica WorkspaceMode; con la sesión en Plan, fs_write por execute() escribe en disco; el modo solo se aplica en WorkspaceToolBridge (onyx-workspace/src/tools.rs:805-815, :1135-1144; bridge.rs:574)"]
 fn execute_refuses_mutations_while_session_is_in_plan_mode() {
     use onyx_soul_agents::AgentHost;
     use onyx_workspace::{WorkspaceModeHandle, WorkspaceToolBridge};

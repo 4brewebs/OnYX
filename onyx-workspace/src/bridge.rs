@@ -123,10 +123,11 @@ pub struct IsolatedWorktreeResult {
 
 impl WorkspaceToolBridge {
     pub fn new(vocab: Vocab, tools: WorkspaceTools) -> Self {
+        let mode = tools.mode_handle();
         Self {
             vocab,
             ws_vocab: None,
-            mode: WorkspaceModeHandle::new(WorkspaceMode::Build),
+            mode,
             require_read_before_edit: false,
             checkpoints: None,
             tools,
@@ -175,6 +176,7 @@ impl WorkspaceToolBridge {
     }
 
     pub fn with_mode_handle(mut self, mode: WorkspaceModeHandle) -> Self {
+        self.tools.set_mode_handle(mode.clone());
         self.mode = mode;
         self
     }
@@ -485,6 +487,7 @@ impl WorkspaceToolBridge {
             }
         };
         let mut child_tools = WorkspaceTools::new(policy);
+        child_tools.set_mode_handle(self.mode.clone());
         if let Some(flag) = self.tools.cancel_flag() {
             child_tools = child_tools.with_cancel_flag(flag);
         }

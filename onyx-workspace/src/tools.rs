@@ -16,13 +16,13 @@ use crate::impact::{
     ImpactAssessment, apply_impact_escalation, evaluate_mutation_impact,
     evaluate_unified_diff_impact,
 };
-use crate::policy::{PermissionDecision, WorkspacePolicy, compile_glob_regex};
+use crate::policy::{PermissionDecision, WorkspacePolicy, compile_glob_regex, is_mutating_tool};
 use crate::sandbox::{
     JobCgroup, ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
     prepare_sandboxed_shell_command_with_cgroup,
 };
 use crate::sprout::SproutSupervisor;
-use crate::state::WorkspaceMode;
+use crate::state::{WorkspaceMode, WorkspaceModeHandle};
 use std::borrow::Cow;
 
 /// Descripción declarativa de una herramienta del workspace para inyectar en LLMs.
@@ -94,6 +94,9 @@ pub struct WorkspaceTools {
     /// `SDD-04` 4C-audit: secuencia global de ejecuciones de tool (se bumpa
     /// en `execute_with_tick`); ancora la ventana `FS_READ_DEDUP_WINDOW`.
     tool_exec_seq: Arc<AtomicU64>,
+    /// `FIX-26`: modo de sesión vivo compartido con el `WorkspaceToolBridge` (y entre
+    /// clones); `execute` lo reaplica como defensa en profundidad.
+    mode: Arc<Mutex<WorkspaceModeHandle>>,
     sprout: SproutSupervisor,
     cancel_flag: Option<Arc<AtomicBool>>,
     #[cfg(feature = "scent")]
@@ -220,6 +223,7 @@ impl WorkspaceTools {
             seen_reads: Arc::new(Mutex::new(BTreeMap::new())),
             read_seq: Arc::new(AtomicU64::new(1)),
             tool_exec_seq: Arc::new(AtomicU64::new(1)),
+            mode: Arc::new(Mutex::new(WorkspaceModeHandle::new(WorkspaceMode::Build))),
             sprout,
             cancel_flag: None,
             #[cfg(feature = "scent")]
@@ -258,6 +262,28 @@ impl WorkspaceTools {
     pub fn with_cancel_flag(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
         self.cancel_flag = Some(cancel_flag);
         self
+    }
+
+    /// `FIX-26`: handle de modo actual (compartido entre clones de estas herramientas).
+    pub fn mode_handle(&self) -> WorkspaceModeHandle {
+        self.mode
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| WorkspaceModeHandle::new(WorkspaceMode::Build))
+    }
+
+    /// `FIX-26`: reapunta el handle de modo compartido por todos los clones.
+    pub fn set_mode_handle(&self, handle: WorkspaceModeHandle) {
+        if let Ok(mut guard) = self.mode.lock() {
+            *guard = handle;
+        }
+    }
+
+    fn current_workspace_mode(&self) -> WorkspaceMode {
+        self.mode
+            .lock()
+            .map(|guard| guard.get())
+            .unwrap_or(WorkspaceMode::Build)
     }
 
     /// Bandera de cancelación compartida (p. ej. para propagarla a *worktrees* aislados
@@ -962,6 +988,15 @@ impl WorkspaceTools {
         } else {
             args_json
         };
+        // `FIX-26`: `execute()` no puede saltarse `WorkspaceMode` aunque se invoque
+        // directamente fuera del `WorkspaceToolBridge` (p. ej. en Plan/Explore).
+        let mode = self.current_workspace_mode();
+        if (is_mutating_tool(tool) || tool.starts_with("mcp__")) && !mode.allows_mutation() {
+            return Err(format!(
+                "blocked by workspace mode `{:?}`: `{tool}` is not permitted in read-only mode",
+                mode
+            ));
+        }
         match tool {
             "fs_read" => {
                 let args: FsReadArgs =
