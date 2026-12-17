@@ -2341,6 +2341,54 @@ impl WorkspaceTools {
         })
     }
 
+    /// `FIX-81`: una ruta está denegada si las reglas de permisos la deniegan para
+    /// `fs_read`; las tools `scent_*` no deben revelar firmas de ficheros no legibles.
+    #[cfg(feature = "scent")]
+    fn scent_path_denied_to_read(&self, rel_path: &str) -> bool {
+        let args = format!(
+            "{{\"path\":{}}}",
+            serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string())
+        );
+        self.policy.permissions.evaluate("fs_read", &args, false) == PermissionDecision::Deny
+    }
+
+    /// Filtra las filas TOON cuyo `subject`/`object` pertenece a un fichero denegado,
+    /// conservando cabecera, filas permitidas y pie de paginación.
+    #[cfg(feature = "scent")]
+    fn filter_scent_denied_rows(&self, toon: &str) -> String {
+        let mut out = String::with_capacity(toon.len());
+        for line in toon.lines() {
+            let trimmed = line.trim();
+            if line.starts_with('@')
+                || trimmed.starts_with("# cols:")
+                || trimmed.starts_with("# page:")
+                || trimmed.starts_with("# total:")
+            {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            let doc = format!("{}\n{line}\n", onyx_scent::TOON_HEADER);
+            let denied = onyx_scent::decode_toon(&doc).is_ok_and(|rows| {
+                rows.iter().any(|row| {
+                    [&row.subject, &row.object].iter().any(|field| {
+                        field
+                            .split_once("::")
+                            .is_some_and(|(file, _)| self.scent_path_denied_to_read(file))
+                    })
+                })
+            });
+            if !denied {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     #[cfg(feature = "scent")]
     fn scent_outline(&self, args: ScentOutlineArgs) -> Result<String, String> {
         let base = args.path.as_deref().unwrap_or(".");
@@ -2351,9 +2399,9 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let cache_key = format!(
             "{}:{}:{}:{}:{}",
@@ -2376,7 +2424,9 @@ impl WorkspaceTools {
             .map_err(|_| "scent index lock poisoned".to_string())?;
         idx.index_target_with_cache(&self.policy.root, Some(&resolved))
             .map_err(|e| e.to_string())?;
-        let out = truncate_utf8(&idx.outline_toon(opts), self.policy.max_output_bytes);
+        // `max_bytes` ya acota la página TOON completa (filas enteras + footer);
+        // filtrar reglas `fs_read` denegadas conserva el pie de paginación.
+        let out = self.filter_scent_denied_rows(&idx.outline_toon(opts));
         if let Ok(mut guard) = self.seen_outlines.lock() {
             guard.insert(cache_key, out.clone());
         }
@@ -2398,9 +2448,9 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let toon = idx
             .impact_toon(
@@ -2412,7 +2462,7 @@ impl WorkspaceTools {
                 opts,
             )
             .map_err(|e| e.to_string())?;
-        Ok(truncate_utf8(&toon, self.policy.max_output_bytes))
+        Ok(self.filter_scent_denied_rows(&toon))
     }
 
     #[cfg(feature = "scent")]
@@ -2429,14 +2479,14 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let toon = idx
             .references_toon(&args.target, opts)
             .map_err(|e| e.to_string())?;
-        Ok(truncate_utf8(&toon, self.policy.max_output_bytes))
+        Ok(self.filter_scent_denied_rows(&toon))
     }
 }
 
