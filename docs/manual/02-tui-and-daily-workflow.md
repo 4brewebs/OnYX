@@ -124,6 +124,7 @@ To prevent long sessions from overflowing context windows or burning unnecessary
 - **Tier 0 (Full)**: the latest 10 tool observations are kept verbatim.
 - **Tier 1 (Coordinate-Preserving Summaries)**: older outputs from `fs_read`, `scent_outline`, `scent_impact`, `code_search`, `glob_files`, and `shell_exec` are deterministically summarized while keeping paths, line ranges, and exit codes, maintaining cache-stable prefixes for prompt caching.
 - **Tier 2 (`/compact` & Auto-Compaction)**: upon reaching the auto-compact threshold (`80%` of context budget) or running `/compact [focus]`, `CommandSpawnerSystem` inserts a verified `[session_summary]` boundary.
+- **Checkpoint template (`[session_summary]`)**: every Tier-2 summary uses five fixed sections in this order: `goal`, `decisions`, `done`, `pending` and `files`. Empty sections render as `(none)` and multiline items (e.g. `active_plan`) keep their indented block. Useful labels are preserved inside each section (`focus`, `prior_summary`, `latest_conclusions`, `focus_matches`, `tools_used`, `pending_errors`, `recent_user_turns`, `files_modified`, `files_read`, `files_found`).
 
 ```text
 /compact
