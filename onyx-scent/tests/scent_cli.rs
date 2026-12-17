@@ -4,9 +4,8 @@
 //! cargo test -p onyx-scent --features cli --test scent_cli
 //! ```
 //!
-//! FIX-72: el workflow actual (`ci.yml:29`, `cargo test --workspace --locked`) no activa la
-//! feature `cli`, así que este fichero NO se compila en CI hasta que se añada ese paso
-//! (requiere OK de Lucas; no se toca CI aquí).
+//! CI runs this suite explicitly with `cargo test -p onyx-scent --features cli --locked`
+//! (`.github/workflows/ci.yml`), and all cases are active (no `#[ignore]`).
 #![cfg(feature = "cli")]
 
 use std::fs;
@@ -81,7 +80,6 @@ fn outline_with_zero_rows_behaves_like_one_row() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-78 el CLI pasa --max-hops 0 tal cual (iterations: 0, solo epicentros) en vez de acotar 1..=6 como el tool de workspace o salir con error (onyx-scent/src/bin/scent.rs; tools.rs:1760)"]
 fn impact_with_zero_hops_is_clamped_or_rejected() {
     let ws = workspace();
     let (ok, out) = scent(&ws.0, &["impact", "--target", "core_fn", "--max-hops", "0"]);

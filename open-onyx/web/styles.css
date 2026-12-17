@@ -2864,6 +2864,29 @@ html:has(dialog[open]) {
   min-inline-size: 34px;
 }
 
+.llm-hint {
+  margin: 0.35rem 0 0;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+}
+
+.llm-model-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.llm-model-row .text-input {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.llm-model-row .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
 .llm-checkbox-row {
   display: flex;
   align-items: center;

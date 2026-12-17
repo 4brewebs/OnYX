@@ -7,8 +7,9 @@ use std::rc::Rc;
 use onyx_soul_agents::{
     AgentConfig, AgentGraph, AgentRuntime, AgentSpawner, AgentSpec, AgentState, AgentView, Attr,
     AttrOnly, AttrRegistry, ConceptId, Ctx, Decision, DetRng, DomainEvent, Graph, GraphView,
-    IngressEvent, MemoryEntry, MemoryPolicy, OnyxEvent, OnyxSystem, Policy, REPLY_SOURCE, Reply,
-    ScriptedPolicy, SystemEvent, UniformTool, Value, Vocab, continue_agent, spawn_event,
+    HarnessMode, IngressEvent, MemoryEntry, MemoryPolicy, OnyxEvent, OnyxSystem, Policy,
+    REPLY_SOURCE, Reply, ScriptedPolicy, SystemEvent, UniformTool, Value, Vocab, continue_agent,
+    harness_set_event, spawn_event,
 };
 
 struct World {
@@ -616,7 +617,13 @@ fn tool_outside_the_agents_toolset_is_denied() {
     let id = w.spawn(&AgentSpec::new("alice", "g").with_tools(["search"]));
     let out = w.run(vec![Reply::call(id, 1, "shell ls").to_event()]);
     assert!(tool_calls(&w.v, &out).is_empty(), "{out:?}");
-    assert_eq!(w.memory(id), [("denied".into(), "shell".into())]);
+    assert_eq!(
+        w.memory(id),
+        [(
+            "tool_error".into(),
+            "error: unknown tool shell; available: search".into()
+        )]
+    );
     assert_eq!(w.state(id), AgentState::Thinking);
     assert_eq!(w.int(id, w.v.pending), 2);
 }
@@ -782,7 +789,7 @@ fn a_memory_policy_can_filter_and_rewrite() {
     impl MemoryPolicy for Redact {
         fn filter(&self, e: MemoryEntry) -> Option<MemoryEntry> {
             match e.kind.as_str() {
-                "denied" => None,
+                "denied" | "tool_error" => None,
                 "say" => Some(MemoryEntry {
                     text: e.text.replace("secret", "***"),
                     ..e
@@ -933,5 +940,284 @@ fn continue_agent_moves_result_to_say_and_keeps_steps_monotonic() {
             ("system".into(), "[/undo] ok".into()),
             ("user".into(), "turn 3".into()),
         ]
+    );
+}
+
+#[test]
+fn guided_off_phase_call_is_rejected_and_does_not_dispatch() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read", "fs_write", "shell_exec"])
+            .with_extra(harness, Value::Text("guided".into())),
+    );
+    assert_eq!(w.text(id, w.v.phase), "localise");
+    let request = w.int(id, w.v.pending) as u64;
+    let out = w.run(vec![Reply::call(id, request, "fs_write {}").to_event()]);
+    assert!(
+        tool_calls(&w.v, &out).is_empty(),
+        "off-phase tool ran: {out:?}"
+    );
+    let mem = w.memory(id);
+    let (kind, text) = mem
+        .iter()
+        .find(|(k, _)| k == "tool_error")
+        .expect("off-phase rejection remembered");
+    assert_eq!(kind, "tool_error");
+    assert!(text.contains("localise"), "{text}");
+    assert!(text.contains("fs_write"), "{text}");
+    assert!(text.contains("allowed:"), "{text}");
+    assert!(text.contains("fs_read"), "{text}");
+    assert_eq!(w.text(id, w.v.phase), "localise");
+}
+
+#[test]
+fn guided_localise_ends_on_text_then_repair_tool_calls_are_accepted() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read", "fs_write"])
+            .with_extra(harness, Value::Text("guided".into())),
+    );
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::done(id, request, "found it in f.rs").to_event(),
+    ]);
+    assert_eq!(w.text(id, w.v.phase), "repair");
+    assert!(
+        w.memory(id)
+            .iter()
+            .any(|(k, t)| k == "say" && t == "found it in f.rs")
+    );
+    // Next request is opened in repair; write calls are accepted.
+    assert_eq!(w.state(id), AgentState::Thinking);
+    let request = w.int(id, w.v.pending) as u64;
+    let out = w.run(vec![
+        Reply::call(id, request, r#"fs_write {"path":"f.rs"}"#).to_event(),
+    ]);
+    assert_eq!(tool_calls(&w.v, &out).len(), 1);
+}
+
+#[test]
+fn harness_set_event_switches_modes_and_preserves_phase() {
+    let mut w = World::new(cfg());
+    // `spawn_only` deja el agente en Idle sin abrir aún la primera petición:
+    // el set se aplica en la frontera (Idle) y conserva la fase guardada.
+    let harness = w.v.harness;
+    let phase = w.v.phase;
+    let id = w.spawn_only(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read"])
+            .with_extra(harness, Value::Text("guided".into()))
+            .with_extra(phase, Value::Text("repair".into())),
+    );
+    let classic = harness_set_event(&w.v, id, HarnessMode::Classic);
+    w.run(vec![classic]);
+    assert_eq!(w.text(id, w.v.harness), "classic");
+    assert_eq!(w.text(id, w.v.phase), "repair");
+    assert_eq!(w.state(id), AgentState::Thinking);
+}
+
+#[test]
+fn harness_switch_during_inflight_turn_applies_at_turn_boundary() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read", "fs_write"])
+            .with_extra(harness, Value::Text("classic".into())),
+    );
+    assert_eq!(w.state(id), AgentState::Thinking);
+    let request = w.int(id, w.v.pending) as u64;
+    // Orden real: Reply del turno en curso, después ev_harness_set y luego tool_result.
+    let out = w.run(vec![
+        Reply::call(id, request, r#"fs_write {"path":"f.rs"}"#).to_event(),
+        harness_set_event(&w.v, id, HarnessMode::Guided),
+        Reply::observe(id, request, "ok").to_event(),
+    ]);
+    assert_eq!(
+        tool_calls(&w.v, &out).len(),
+        1,
+        "in-flight call must finish under classic"
+    );
+    assert_eq!(
+        w.text(id, w.v.harness),
+        "guided",
+        "pending switch applies at the next turn boundary"
+    );
+    assert_eq!(w.text(id, w.v.phase), "localise");
+    assert_eq!(w.state(id), AgentState::Thinking);
+    let next_request = w.int(id, w.v.pending) as u64;
+    let out = w.run(vec![
+        Reply::call(id, next_request, r#"fs_write {"path":"f.rs"}"#).to_event(),
+    ]);
+    assert!(
+        tool_calls(&w.v, &out).is_empty(),
+        "next turn must enforce guided localise"
+    );
+    let mem = w.memory(id);
+    let (_, text) = mem
+        .iter()
+        .find(|(k, _)| k == "tool_error")
+        .expect("off-phase rejection remembered");
+    assert!(
+        text.contains("localise") && text.contains("fs_write"),
+        "{text}"
+    );
+}
+
+#[test]
+fn harness_switch_while_acting_waits_for_tool_result() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_write"])
+            .with_extra(harness, Value::Text("classic".into())),
+    );
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::call(id, request, r#"fs_write {"path":"f.rs"}"#).to_event(),
+    ]);
+    assert_eq!(w.state(id), AgentState::Acting);
+    w.run(vec![harness_set_event(&w.v, id, HarnessMode::Free)]);
+    assert_eq!(
+        w.state(id),
+        AgentState::Acting,
+        "tool call remains in flight"
+    );
+    assert_eq!(
+        w.text(id, w.v.harness),
+        "classic",
+        "switch must not mutate the in-flight turn"
+    );
+    w.run(vec![Reply::observe(id, request, "ok").to_event()]);
+    assert_eq!(w.text(id, w.v.harness), "free");
+    assert_eq!(w.state(id), AgentState::Thinking);
+}
+
+#[test]
+fn free_harness_rejects_tools_other_than_shell_exec() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read", "fs_write", "shell_exec"])
+            .with_extra(harness, Value::Text("free".into())),
+    );
+    let request = w.int(id, w.v.pending) as u64;
+    let out = w.run(vec![
+        Reply::call(id, request, r#"fs_write {"path":"f.rs"}"#).to_event(),
+    ]);
+    assert!(
+        tool_calls(&w.v, &out).is_empty(),
+        "free must not dispatch non-shell tools: {out:?}"
+    );
+    let mem = w.memory(id);
+    let (_, text) = mem
+        .iter()
+        .find(|(k, _)| k == "tool_error")
+        .expect("free rejection remembered");
+    assert!(text.contains("free"), "{text}");
+    assert!(text.contains("fs_write"), "{text}");
+    assert!(text.contains("shell_exec"), "{text}");
+    assert_eq!(w.state(id), AgentState::Thinking);
+    let next_request = w.int(id, w.v.pending) as u64;
+    let out = w.run(vec![
+        Reply::call(id, next_request, r#"shell_exec {"command":"echo ok"}"#).to_event(),
+    ]);
+    assert_eq!(
+        tool_calls(&w.v, &out).len(),
+        1,
+        "shell_exec remains allowed in free"
+    );
+}
+
+#[test]
+fn guided_verify_without_rules_finishes_done_marked_skipped() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let phase = w.v.phase;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read"])
+            .with_extra(harness, Value::Text("guided".into()))
+            .with_extra(phase, Value::Text("validate".into())),
+    );
+    assert_eq!(w.state(id), AgentState::Acting);
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::observe(id, request, "[verify: SKIPPED] no verify rules configured").to_event(),
+    ]);
+    assert_eq!(w.state(id), AgentState::Done);
+    let result = w.text(id, w.v.result);
+    assert!(result.contains("[verify: SKIPPED]"), "{result}");
+    assert!(!result.contains("[verify: PASS]"), "{result}");
+}
+
+#[test]
+fn guided_refusal_in_repair_done_keeps_skipped_marker_and_summary() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read"])
+            .with_extra(harness, Value::Text("guided".into())),
+    );
+    // localise -> repair
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![Reply::done(id, request, "found it").to_event()]);
+    assert_eq!(w.text(id, w.v.phase), "repair");
+    // repair -> validate (the refusal text becomes pending_args)
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::done(id, request, "no pude arreglarlo").to_event(),
+    ]);
+    assert_eq!(w.text(id, w.v.phase), "validate");
+    assert_eq!(w.state(id), AgentState::Acting);
+    assert_eq!(
+        w.text(id, w.v.pending_tool),
+        onyx_soul_agents::GUIDED_VERIFY_TOOL
+    );
+    // bridge reports NoRules as SKIPPED (not PASS)
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::observe(id, request, "[verify: SKIPPED] no verify rules configured").to_event(),
+    ]);
+    assert_eq!(w.state(id), AgentState::Done);
+    let result = w.text(id, w.v.result);
+    assert!(result.contains("[verify: SKIPPED]"), "{result}");
+    assert!(result.contains("no pude arreglarlo"), "{result}");
+    assert!(!result.contains("[verify: PASS]"), "{result}");
+}
+
+#[test]
+fn guided_validate_failure_returns_to_repair_with_output_in_memory() {
+    let mut w = World::new(cfg());
+    let harness = w.v.harness;
+    let phase = w.v.phase;
+    let id = w.spawn(
+        &AgentSpec::new("alice", "g")
+            .with_tools(["fs_read"])
+            .with_extra(harness, Value::Text("guided".into()))
+            .with_extra(phase, Value::Text("validate".into())),
+    );
+    assert_eq!(w.state(id), AgentState::Acting);
+    assert_eq!(
+        w.text(id, w.v.pending_tool),
+        onyx_soul_agents::GUIDED_VERIFY_TOOL
+    );
+    let request = w.int(id, w.v.pending) as u64;
+    w.run(vec![
+        Reply::tool_error(id, request, "[verify: FAIL] test failed").to_event(),
+    ]);
+    assert_eq!(w.text(id, w.v.phase), "repair");
+    let mem = w.memory(id);
+    assert!(
+        mem.iter()
+            .any(|(k, t)| k == "tool_error" && t.contains("[verify: FAIL]")),
+        "{mem:?}"
     );
 }

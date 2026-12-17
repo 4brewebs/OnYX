@@ -21,6 +21,9 @@ const IGNORED_DIRS: &[&str] = &[
     "__pycache__",
     ".next",
 ];
+/// Generated output directories that may contain huge single-file JS bundles
+/// (e.g. mdBook's `searchindex.js`). Skipped at any depth relative to root.
+const IGNORED_GENERATED_DIR: [&str; 2] = ["docs", "book"];
 const MAX_MULTI_TARGET_MATCHES: usize = 6;
 /// Fast-path anti-racy: solo se puede saltar `fs::read` + `blake3` (stat-only hit) cuando el
 /// `mtime` es idéntico al validado Y el archivo tiene ≥ 2 s de antigüedad (las ediciones
@@ -131,6 +134,15 @@ impl WorkspaceIndex {
     /// `.gitignore` hygiene in the cache directory.
     pub fn save_cache(&self, path: &Path) -> Result<(), ScentError> {
         if let Some(parent) = path.parent() {
+            // FIX-71: nunca escribir la caché a través de un directorio symlink
+            // (p. ej. `.onyx` apuntando fuera del workspace).
+            if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(ScentError::Io {
+                    path: parent.display().to_string(),
+                    message: "refusing to write scent cache through a symlinked directory"
+                        .to_string(),
+                });
+            }
             fs::create_dir_all(parent).map_err(|e| ScentError::Io {
                 path: parent.display().to_string(),
                 message: e.to_string(),
@@ -287,10 +299,13 @@ impl WorkspaceIndex {
                 }
                 stats.cache_hits += 1;
             } else {
-                let source = String::from_utf8(bytes).map_err(|e| ScentError::Parse {
-                    path: rel_path.clone(),
-                    message: format!("non-UTF-8 source file: {e}"),
-                })?;
+                let Ok(source) = String::from_utf8(bytes) else {
+                    // FIX-69: un fichero no UTF-8 se omite sin tumbar el resto del índice.
+                    if self.cache.remove(rel_path).is_some() {
+                        self.dirty = true;
+                    }
+                    continue;
+                };
                 let mut parsed = parse_source(rel_path, *lang, &source, hash)?;
                 parsed.file_len = file_len;
                 parsed.mtime_secs = mtime_secs;
@@ -827,11 +842,18 @@ fn collect_files_sorted(
             continue;
         }
         if meta.is_dir() {
-            let name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if IGNORED_DIRS.contains(&name.as_str()) {
+            // FIX-79: los directorios ignorados solo aplican en la raíz del workspace;
+            // un `src/target` o `web/node_modules` anidado sí se indexa.
+            if dir == root {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if IGNORED_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+            }
+            if is_ignored_generated_dir(root, &path) {
                 continue;
             }
             collect_files_sorted(root, &path, out)?;
@@ -842,6 +864,25 @@ fn collect_files_sorted(
         }
     }
     Ok(())
+}
+
+fn is_ignored_generated_dir(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = rel.components();
+    matches!(
+        (
+            components.next(),
+            components.next(),
+            components.next()
+        ),
+        (
+            Some(Component::Normal(first)),
+            Some(Component::Normal(second)),
+            None
+        ) if first == IGNORED_GENERATED_DIR[0] && second == IGNORED_GENERATED_DIR[1]
+    )
 }
 
 fn supported_rel_file(
@@ -862,23 +903,23 @@ fn supported_rel_file(
     if !canon.starts_with(root) {
         return Ok(None);
     }
-    let rel = canon
-        .strip_prefix(root)
-        .map(normalize_rel)
-        .map_err(|e| ScentError::Io {
-            path: path.display().to_string(),
-            message: e.to_string(),
-        })?;
+    let rel = canon.strip_prefix(root).map_err(|e| ScentError::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    // FIX-69: un nombre de fichero no UTF-8 se omite (no se pierde el resto del índice).
+    let Some(rel) = normalize_rel(rel) else {
+        return Ok(None);
+    };
     Ok(Some((rel, lang)))
 }
 
-fn normalize_rel(path: &Path) -> String {
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    parts.join("/")
+fn normalize_rel(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        if let Component::Normal(s) = component {
+            parts.push(s.to_str()?.to_string());
+        }
+    }
+    Some(parts.join("/"))
 }

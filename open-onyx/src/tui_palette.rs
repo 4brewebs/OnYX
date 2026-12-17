@@ -127,6 +127,16 @@ impl PaletteItem {
         )
     }
 
+    /// Harness mode (`guided|classic|free`).
+    pub fn llm_harness(mode: &str) -> Self {
+        Self::new(
+            "LLM",
+            format!("harness {mode}"),
+            "switch harness mode",
+            PaletteAction::Command(format!("/harness {mode}")),
+        )
+    }
+
     /// Agente activo (el foco vuelve a `F1 Chat`).
     pub fn agent(id: ConceptId, name: &str, is_root: bool) -> Self {
         let tag = if is_root { "root" } else { "sub" };
@@ -332,6 +342,9 @@ pub fn build_palette_items(
         for effort in ["auto", "low", "medium", "high"] {
             items.push(PaletteItem::llm_effort(effort));
         }
+        for mode in ["guided", "classic", "free"] {
+            items.push(PaletteItem::llm_harness(mode));
+        }
     }
     for row in agent_rows {
         items.push(PaletteItem::agent(row.id, &row.name, row.is_root));
@@ -468,6 +481,7 @@ mod tests {
                 },
             ],
             available_providers: vec!["gemini".to_string()],
+            remembered: None,
         }
     }
 
@@ -509,8 +523,9 @@ mod tests {
         state.open_with(items);
 
         // Query vacío: 5 vistas + 1 LLM Setup (/llm) + 1 perfil disponible
-        // (el no disponible queda fuera del filtro) + 1 provider + 4 efforts + 2 agents.
-        assert_eq!(state.visible_items().len(), 14);
+        // (el no disponible queda fuera del filtro) + 1 provider + 4 efforts
+        // + 3 harness modes + 2 agents.
+        assert_eq!(state.visible_items().len(), 17);
 
         state.insert_char('p');
         state.insert_char('r');

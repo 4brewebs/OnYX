@@ -552,6 +552,13 @@ fn apply_meter_report(ctx: &mut Ctx, v: &Vocab, report: &MeterReport) {
         .set(agent, v.meter_ctx, Value::Int(to_i64(report.input_tokens)));
     ctx.graph.set(
         agent,
+        v.meter_ctx_total,
+        Value::Int(to_i64(
+            report.input_tokens.saturating_add(report.output_tokens),
+        )),
+    );
+    ctx.graph.set(
+        agent,
         v.meter_input,
         Value::Int(prev_input.saturating_add(to_i64(report.input_tokens))),
     );

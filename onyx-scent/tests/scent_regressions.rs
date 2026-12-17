@@ -1,7 +1,7 @@
 //! Regresiones de `onyx-scent` (hallazgos de Colorado, `harness-scent.md`; numeración de
 //! Lince en `SDD-fixes.md`, FIX-68…FIX-81). Solo API pública del crate.
 //!
-//! - Cada bug reproducible va con `#[ignore = "BUG: FIX-NN …"]` y, al lado, un control verde.
+//! - Cada bug tiene su test de regresión activo (ya no `#[ignore]`) y, al lado, un control verde.
 //! - FIX-68 aborta el proceso (stack overflow → SIGABRT): el caso se ejecuta en un proceso
 //!   hijo relanzando este mismo binario de test (`current_exe`), nunca en un hilo.
 //! - FIX-72 (el binario `scent` no se compila en CI) y FIX-78 viven en `scent_cli.rs`, bajo
@@ -65,6 +65,7 @@ fn set_mtime_old(path: &Path) {
 // ───────────── FIX-68: anidamiento profundo (proceso hijo) ─────────────
 
 const CHILD_ENV: &str = "FORJA_SCENT_DEPTH";
+const CHILD_LANG_ENV: &str = "FORJA_SCENT_LANG";
 
 /// Cuerpo que solo trabaja dentro del proceso hijo (con `FORJA_SCENT_DEPTH`); en una
 /// ejecución normal no hace nada.
@@ -74,22 +75,37 @@ fn deep_nesting_child_entrypoint() {
         return;
     };
     let depth: usize = depth.parse().unwrap();
+    let lang = std::env::var(CHILD_LANG_ENV).unwrap_or_else(|_| "rs".to_string());
     let dir = TempDir::new("deep");
-    let src = format!(
-        "fn f() {{ let x = {}1{}; }}\npub fn ok() {{}}\n",
-        "(".repeat(depth),
-        ")".repeat(depth)
-    );
-    fs::write(dir.path().join("a.rs"), src).unwrap();
+    let (file_name, src) = match lang.as_str() {
+        "js" => (
+            "a.js",
+            format!(
+                "const x = {}1{};\nfunction ok() {{}}\n",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            ),
+        ),
+        _ => (
+            "a.rs",
+            format!(
+                "fn f() {{ let x = {}1{}; }}\npub fn ok() {{}}\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            ),
+        ),
+    };
+    fs::write(dir.path().join(file_name), src).unwrap();
     let mut idx = WorkspaceIndex::new();
     // `Ok` o `Err` acotado: ambos valen; lo único prohibido es abortar.
     let r = idx.index_workspace(dir.path());
-    println!("FORJA depth={depth} result_ok={}", r.is_ok());
+    println!("FORJA depth={depth} lang={lang} result_ok={}", r.is_ok());
 }
 
-/// Relanza este binario con solo `deep_nesting_child_entrypoint` y pila de 8 MiB (la de
-/// los criterios de aceptación). Devuelve (éxito, stderr).
-fn run_deep_child(depth: usize) -> (bool, String) {
+/// Relanza este binario con solo `deep_nesting_child_entrypoint` y la pila real del hilo
+/// principal de Windows (`1 MiB` vía `RUST_MIN_STACK`; el hilo de test por defecto tiene
+/// más y ocultaba el stack overflow de `visit_ts_js`). Devuelve (éxito, stderr).
+fn run_deep_child_lang(depth: usize, lang: &str) -> (bool, String) {
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
             "deep_nesting_child_entrypoint",
@@ -98,7 +114,8 @@ fn run_deep_child(depth: usize) -> (bool, String) {
             "--test-threads=1",
         ])
         .env(CHILD_ENV, depth.to_string())
-        .env("RUST_MIN_STACK", "8388608")
+        .env(CHILD_LANG_ENV, lang)
+        .env("RUST_MIN_STACK", "1048576")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -108,19 +125,34 @@ fn run_deep_child(depth: usize) -> (bool, String) {
         "child printed a result but failed: {stderr}"
     );
     (
-        out.status.success() && stdout.contains(&format!("FORJA depth={depth}")),
+        out.status.success() && stdout.contains(&format!("FORJA depth={depth} lang={lang}")),
         stderr,
     )
+}
+
+fn run_deep_child(depth: usize) -> (bool, String) {
+    run_deep_child_lang(depth, "rs")
 }
 
 #[test]
 fn moderate_nesting_indexes_without_abort_in_child_process() {
     let (ok, stderr) = run_deep_child(200);
-    assert!(ok, "depth 200 must not abort: {stderr}");
+    assert!(ok, "depth 200 must not abort with 1 MiB stack: {stderr}");
 }
 
 #[test]
-#[ignore = "BUG: FIX-68 visit/visit_children recursivos desbordan la pila con ~20 000 paréntesis anidados en un .rs y abortan el proceso entero (SIGABRT) (onyx-scent/src/lang.rs:182-198, :224)"]
+fn deep_js_nesting_does_not_overflow_1mib_stack() {
+    for depth in [200, 2_000] {
+        let (ok, stderr) = run_deep_child_lang(depth, "js");
+        assert!(
+            ok,
+            "JS depth {depth} aborted with 1 MiB stack: {}",
+            stderr.lines().rev().take(3).collect::<Vec<_>>().join(" / ")
+        );
+    }
+}
+
+#[test]
 fn deep_nesting_does_not_abort_the_process() {
     for depth in [20_000, 100_000] {
         let (ok, stderr) = run_deep_child(depth);
@@ -147,7 +179,6 @@ fn utf8_workspace_indexes_every_file() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-69 un .rs con contenido no UTF-8 tumba el índice entero con Err(Parse) y se pierde good.rs (onyx-scent/src/index.rs:290-293)"]
 fn non_utf8_content_does_not_drop_the_rest_of_the_index() {
     let dir = TempDir::new("utf8_bad_content");
     fs::write(dir.path().join("good.rs"), "pub fn good_symbol() {}\n").unwrap();
@@ -160,7 +191,6 @@ fn non_utf8_content_does_not_drop_the_rest_of_the_index() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-69 un nombre de fichero no UTF-8 se normaliza con to_string_lossy y el join posterior no existe: Err(Io) tumba el índice entero (onyx-scent/src/index.rs:879, :237)"]
 fn non_utf8_file_name_does_not_drop_the_rest_of_the_index() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -200,7 +230,6 @@ fn toon_roundtrip_preserves_pipes_newlines_and_backslashes() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-70 decode_toon no invierte render_toon: un subject con # inicial se toma por comentario y los campos se recortan con trim (onyx-scent/src/toon.rs:109, :120-123)"]
 fn toon_roundtrip_preserves_leading_hash_and_spaces() {
     let rows = vec![row("#dir/a.rs::f", "  fn f()  ")];
     let out = render_toon(&rows, ToonPageOptions::default());
@@ -221,7 +250,6 @@ fn cache_is_written_under_regular_onyx_dir() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-71 si .onyx es un symlink fuera de la raíz, save_cache crea scent.idx y .gitignore fuera del workspace (onyx-scent/src/index.rs:133-138; cache.rs:32-52)"]
 fn symlinked_onyx_dir_does_not_write_outside_root() {
     let dir = TempDir::new("onyx_symlink");
     let ws = dir.path().join("ws");
@@ -270,7 +298,6 @@ fn cache_payload_is_stable_except_saved_at_field() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-73 saved_at_secs se escribe en el .idx y nunca se lee: dos guardados del mismo índice no son byte a byte iguales (onyx-scent/src/cache.rs:58-65, :130)"]
 fn cache_payload_is_byte_identical_for_identical_index() {
     let (a, b) = two_saves("idx_raw");
     assert!(a == b, "two saves of the same index differ");
@@ -316,7 +343,6 @@ fn heat_decays_with_in_range_decay() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-74 decay_bp fuera del rango documentado 0..=10_000 no se valida: con 60000 el vecino queda a la misma temperatura que el epicentro (onyx-scent/src/distiller.rs:12)"]
 fn out_of_range_decay_does_not_equalize_heat() {
     let (epi, nb) = neighbor_vs_epicenter(&DistillerConfig {
         iterations: 3,
@@ -334,7 +360,6 @@ fn distill_on_well_formed_arena_does_not_panic() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-75 una arista con source_id/target_id fuera de nodes provoca index out of bounds en distill_heat (onyx-scent/src/distiller.rs:73, :78)"]
 fn dangling_edge_does_not_panic() {
     let (_dir, idx, epi) = call_pair();
     let mut arena = ScentArena::new();
@@ -370,7 +395,6 @@ fn toon_paginates_small_rows_within_max_bytes() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-76 la primera fila TOON se emite aunque supere max_bytes (emitted > 0): 100 kB con max_bytes=512 (onyx-scent/src/toon.rs:70)"]
 fn first_toon_row_respects_max_bytes() {
     let rows = vec![row("s", &"x".repeat(100_000))];
     let out = render_toon(
@@ -431,7 +455,6 @@ fn typescript_class_heritage_yields_type_references() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-77 visit_java no emite raw_type_refs: extends/implements no generan referencias (onyx-scent/src/lang.rs:571-657)"]
 fn java_class_heritage_yields_type_references() {
     let rows = references_of(
         &[
@@ -451,7 +474,6 @@ fn java_class_heritage_yields_type_references() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-77 visit_python no emite raw_type_refs: las clases base no generan referencias (onyx-scent/src/lang.rs:466-570)"]
 fn python_class_bases_yield_type_references() {
     let rows = references_of(
         &[
@@ -483,7 +505,6 @@ fn root_target_and_node_modules_are_ignored() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-79 IGNORED_DIRS se aplica por nombre de componente a cualquier profundidad: src/target/mod.rs o pkg/node_modules no se indexan (onyx-scent/src/index.rs:834; decisión de diseño pendiente, SDD-fixes §7)"]
 fn nested_dirs_named_target_or_node_modules_are_indexed() {
     let dir = TempDir::new("ignored_nested");
     fs::create_dir_all(dir.path().join("src/target")).unwrap();
@@ -497,6 +518,25 @@ fn nested_dirs_named_target_or_node_modules_are_indexed() {
     let mut idx = WorkspaceIndex::new();
     let stats = idx.index_workspace(dir.path()).unwrap();
     assert_eq!(stats.total_files, 2, "{}", outline(&idx));
+}
+
+#[test]
+fn generated_mdbook_book_dir_is_not_indexed() {
+    let dir = TempDir::new("ignored_docs_book");
+    fs::create_dir_all(dir.path().join("docs/book")).unwrap();
+    fs::write(
+        dir.path().join("docs/book/searchindex.js"),
+        "function generated() {}\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("docs/manual.md"), "# manual\n").unwrap();
+    fs::write(dir.path().join("lib.rs"), "pub fn real() {}\n").unwrap();
+    let mut idx = WorkspaceIndex::new();
+    let stats = idx.index_workspace(dir.path()).unwrap();
+    assert_eq!(stats.total_files, 1, "{}", outline(&idx));
+    let out = outline(&idx);
+    assert!(out.contains("real"), "{out}");
+    assert!(!out.contains("generated"), "{out}");
 }
 
 // ───────────── FIX-80: caché falsificada con checksum válido ─────────────
@@ -547,7 +587,6 @@ fn tampered_cache_with_stale_checksum_is_rejected() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-80 una caché .idx falsificada con checksum blake3 recalculado (sin clave) y stat coincidente se acepta sin rehash e inyecta símbolos inexistentes (onyx-scent/src/index.rs:259-261; cache.rs:118-125; decisión de diseño §7)"]
 fn forged_cache_with_valid_checksum_does_not_inject_symbols() {
     let (dir, mut bytes) = workspace_with_cache();
     assert!(replace_all(&mut bytes, b"real_fn", b"evil_fn") > 0);

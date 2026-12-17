@@ -2,8 +2,8 @@
 //! `--api-key` explícita, atacado desde fuera **sin autenticar**.
 //!
 //! Cada test corre bajo [`hard_timeout`] para no colgar nunca el CI. Las mediciones de
-//! memoria, hilos y descriptores leen `/proc/<pid>` y solo se hacen en Linux. Lo que
-//! falla hoy está en `#[ignore = "BUG: ..."]` (ejecutar con `-- --ignored`).
+//! memoria, hilos y descriptores leen `/proc/<pid>` y solo se hacen en Linux. Todas las
+//! regresiones están activas (sin `#[ignore]`).
 
 mod common_web;
 

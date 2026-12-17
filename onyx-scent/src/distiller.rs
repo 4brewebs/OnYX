@@ -54,6 +54,9 @@ pub fn distill_heat(
     let mut hops: Vec<Option<u16>> = vec![None; n];
     let mut rels: Vec<Option<RelationKind>> = vec![None; n];
     let mut origins: Vec<Option<usize>> = vec![None; n];
+    // `decay_bp` está documentado en `0..=10_000`; fuera de rango se satura al máximo
+    // para que un factor > 1 nunca iguale ni supere la temperatura del epicentro.
+    let decay_bp = u64::from(config.decay_bp.min(MAX_TEMPERATURE_BP));
 
     for &id in epicenter_ids {
         if id < n {
@@ -70,6 +73,11 @@ pub fn distill_heat(
         let mut next_origins = origins.clone();
 
         for edge in &arena.edges {
+            // Aristas huérfanas (endpoints fuera del arena) se ignoran en lugar de
+            // indexar fuera de rango.
+            if edge.source_id >= n || edge.target_id >= n {
+                continue;
+            }
             let src_temp = temps[edge.source_id];
             if src_temp == 0 {
                 continue;
@@ -79,10 +87,9 @@ pub fn distill_heat(
                 next_hops[edge.target_id] = Some(hop);
             }
 
-            let propagated =
-                ((u64::from(src_temp) * u64::from(edge.weight_bp) * u64::from(config.decay_bp))
-                    / 100_000_000)
-                    .min(u64::from(MAX_TEMPERATURE_BP)) as u16;
+            let propagated = ((u64::from(src_temp) * u64::from(edge.weight_bp) * decay_bp)
+                / 100_000_000)
+                .min(u64::from(MAX_TEMPERATURE_BP)) as u16;
 
             if propagated > next_temps[edge.target_id] {
                 next_temps[edge.target_id] = propagated;

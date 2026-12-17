@@ -30,6 +30,10 @@ fn free_profile() -> LlmProfileConfig {
         api_base: None,
         api_key_env: None,
         harness: "free".to_string(),
+        context_tokens: None,
+        price_in: None,
+        price_cached_in: None,
+        price_out: None,
     }
 }
 

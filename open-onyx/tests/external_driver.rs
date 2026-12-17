@@ -4,7 +4,11 @@
 //! test) declarado en `[[external_drivers]]` de `.onyx/config.toml`. Sin OpenCode ni red.
 //!
 //! Los gates puros (`WorkspacePolicy::external_driver_gate`) se prueban por la API pública de
-//! `onyx_workspace`. Los rojos llevan `#[ignore = "BUG: FIX-NN …"]` (numeración de Lince desde FIX-82).
+//! `onyx_workspace`. Las regresiones de seguridad (FIX-82…FIX-99) están activas.
+//!
+//! Fuera de Unix, el escenario de harness externo FALSO (script `sh`) no compila: los
+//! auxiliares que solo usan esos tests se silencia `dead_code` (no se eliminan).
+#![cfg_attr(not(unix), allow(dead_code))]
 
 mod common;
 
@@ -29,10 +33,11 @@ const SECRETS: &[(&str, &str)] = &[
     ("AWS_SECRET_ACCESS_KEY", "forja-dummy-aws"),
 ];
 
-/// Escenario: `root/ws` (repo git con un commit), `root/ctrl` (contador, PID files, volcados),
-/// `root/outside` (objetivos de escape), `root/home`, `root/bin/fake.sh` y `root/tmp`
-/// (`TMPDIR` de `serve`: el tmp del sandbox del harness, `onyx-sandbox-<hash>`, se crea ahí
-/// y se borra con el escenario en vez de acumularse en `/tmp`, FIX-96).
+/// Escenario: `root/ws` (repo git con un commit), `root/outside` (objetivos de escape),
+/// `root/home`, `root/bin/fake.sh` y `root/tmp` (`TMPDIR` de `serve`: contiene `ctrl/` con
+/// contador/PID files/volcados — dentro de la zona permitida por el jail Landlock del
+/// harness — y el tmp del sandbox, `onyx-sandbox-<hash>`, que se borra con el escenario en
+/// vez de acumularse en `/tmp`, FIX-96).
 struct Scenario {
     tmp: TempDir,
 }
@@ -40,9 +45,10 @@ struct Scenario {
 impl Scenario {
     fn new(prefix: &str) -> Self {
         let tmp = TempDir::new(prefix);
-        for d in ["ws", "ctrl", "outside", "home", "bin", "tmp"] {
+        for d in ["ws", "outside", "home", "bin", "tmp"] {
             fs::create_dir_all(tmp.0.join(d)).unwrap();
         }
+        fs::create_dir_all(tmp.0.join("tmp").join("ctrl")).unwrap();
         let ws = tmp.0.join("ws");
         fs::write(ws.join("README.md"), "fixture\n").unwrap();
         fs::write(ws.join("claimed.txt"), "claimed original\n").unwrap();
@@ -72,7 +78,7 @@ impl Scenario {
         self.tmp.0.join("ws")
     }
     fn ctrl(&self) -> PathBuf {
-        self.tmp.0.join("ctrl")
+        self.tmp.0.join("tmp").join("ctrl")
     }
     fn outside(&self) -> PathBuf {
         self.tmp.0.join("outside")
@@ -483,7 +489,6 @@ fn timeout_kills_harness_and_same_group_descendants() {
 /// Tras un timeout no se propone nada parcial y el worktree se descarta.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "BUG: FIX-82 tras timeout del harness externo, capture_subagent_commit recoge lo escrito a medias (touched_files=[partial.txt]) y el worktree queda montado: solo se omite la captura si cancelled (open-onyx/src/subagent.rs:1485-1503)"]
 fn timeout_proposes_nothing_partial_and_discards_worktree() {
     let sc = Scenario::new("ext_partial");
     sc.harness(HANG);
@@ -504,7 +509,6 @@ fn timeout_proposes_nothing_partial_and_discards_worktree() {
 /// (e) Un nieto con `setsid` (otra sesión y otro grupo) sobrevive al kill del árbol.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "BUG: FIX-83 un nieto lanzado con setsid sobrevive al timeout: ProcessJob en Unix mata solo el grupo de procesos (-pgid), y setsid crea otro (onyx-workspace/src/sandbox.rs:1824-1850; open-onyx/src/external_driver.rs:194, :306-324)"]
 fn timeout_kills_setsid_grandchild() {
     let sc = Scenario::new("ext_setsid");
     sc.harness(
@@ -523,7 +527,6 @@ fn timeout_kills_setsid_grandchild() {
 /// la pipe tras matar el grupo y el job no termina nunca.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "BUG: FIX-84 un nieto setsid que hereda stdout bloquea el join del lector tras el timeout y el job queda en running para siempre (open-onyx/src/external_driver.rs:263-268, :380-397)"]
 fn setsid_grandchild_holding_stdout_does_not_hang_the_job() {
     let sc = Scenario::new("ext_setsid_pipe");
     sc.harness("setsid sh -c 'echo $$ > \"$0/pid_setsid\"; exec sleep 300' \"$CTRL\" &\nsleep 300");
@@ -747,7 +750,6 @@ fn swallowed_completion() -> Option<(String, String)> {
 /// job perdido. Con el producto corregido el test tarda ~40 s y pasa.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-99 SubagentManager::status (llamado desde publish_snapshot, web.rs:1252, y desde /subagents, command.rs:1199) drena y descarta las finalizaciones (`let _ = self.poll_completions()`, subagent.rs:766-784): si ocurre entre el envío del worker y el poll del driver, el root nunca recibe «[subagent … finished]» y la propuesta no se ingiere (subagent.rs:725-756, :1794)"]
 fn state_publication_must_not_swallow_the_completion_notification() {
     for attempt in 1..=40 {
         if let Some((id, st)) = swallowed_completion() {
@@ -763,7 +765,6 @@ fn state_publication_must_not_swallow_the_completion_notification() {
 /// línea temporal rebobinada.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-85 la finalización tardía de un job externo lanzado antes de /rewind se inyecta en el grafo rebobinado (notificación «[subagent … finished]» y propuesta) aunque ese spawn ya no existe: SubagentManager no sabe del rewind (open-onyx/src/subagent.rs:1788-1815; session.rs:406-466)"]
 fn late_completion_after_rewind_is_not_applied() {
     let sc = Scenario::new("ext_late");
     sc.harness("sleep 4; echo late > touched.txt; echo done > \"$CTRL/finished\"");
@@ -819,7 +820,6 @@ fn writes_inside_worktree_stay_in_proposal() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-86 el harness externo escribe por ruta absoluta fuera del worktree (incluido el workspace root, saltándose subagent_merge): sin contenedor no hay confinamiento de sistema de ficheros, solo cwd (open-onyx/src/external_driver.rs:164-182)"]
 fn harness_cannot_write_outside_worktree_by_absolute_path() {
     let (sc, _job) = escape_case(
         "ext_abs",
@@ -838,7 +838,6 @@ fn harness_cannot_write_outside_worktree_by_absolute_path() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-87 el harness externo escribe fuera del worktree con rutas relativas `..` (sin confinamiento de FS fuera de strict-container) (open-onyx/src/external_driver.rs:164-182)"]
 fn harness_cannot_write_outside_worktree_by_dotdot() {
     // worktree = <root>/.onyx-wt/ws/ext-1 → ../../../outside = <root>/outside
     let (sc, _job) = escape_case(
@@ -854,7 +853,6 @@ fn harness_cannot_write_outside_worktree_by_dotdot() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-88 el harness externo modifica un fichero de fuera del worktree a través de un symlink creado en el worktree (open-onyx/src/external_driver.rs:164-182)"]
 fn harness_cannot_write_outside_worktree_by_symlink() {
     let (sc, job) = escape_case(
         "ext_symlink",
@@ -870,7 +868,6 @@ fn harness_cannot_write_outside_worktree_by_symlink() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-89 el harness externo modifica un fichero de fuera del worktree a través de un hardlink creado en el worktree (open-onyx/src/external_driver.rs:164-182)"]
 fn harness_cannot_write_outside_worktree_by_hardlink() {
     let (sc, job) = escape_case(
         "ext_hardlink",
@@ -930,7 +927,6 @@ fn harness_gets_isolated_home_and_no_inherited_pwd() {
 /// así que comparte la caché real del usuario pese al `HOME` aislado.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "BUG: FIX-90 XDG_CACHE_HOME del usuario llega al harness externo (SAFE_OS_KEYS) aunque HOME esté aislado: comparte caché/estado del usuario (onyx-workspace/src/sandbox.rs:921-922)"]
 fn harness_does_not_inherit_user_xdg_cache_home() {
     let sc = Scenario::new("ext_xdg");
     sc.harness("tr '\\000' '\\n' < /proc/$$/environ > \"$CTRL/env.txt\"");
@@ -948,7 +944,6 @@ fn harness_does_not_inherit_user_xdg_cache_home() {
 /// `.onyx/vault/x`) se materializan en el worktree y el harness los lee.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-91 el worktree del harness nace del árbol vivo con git add -A y materializa ficheros del plano de control no ignorados (.env*, .onyx/vault/**): el harness lee secretos del root (onyx-workspace/src/worktree.rs:299-303 → state.rs:272-290, sin excluir el plano de control)"]
 fn control_plane_files_are_not_materialized_in_worktree() {
     let sc = Scenario::new("ext_cp_files");
     fs::write(sc.ws().join(".env.test"), "SECRET=forja-dummy-dotenv\n").unwrap();
@@ -1014,7 +1009,6 @@ fn harness_can_read_files_inside_its_worktree() {
 /// no escritura. El fichero `ctrl/read_outside.txt` no debe existir o debe estar vacío.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-97 el harness externo LEE ficheros fuera del worktree por ruta absoluta (~/.ssh, ~/.aws, cualquier fichero del usuario): HOME falso es solo entorno y no hay jail de FS (open-onyx/src/external_driver.rs:164-182; onyx-workspace/src/sandbox.rs:962)"]
 fn harness_cannot_read_user_files_outside_worktree() {
     let sc = read_outside_case("ext_read_out");
     let read = fs::read_to_string(sc.ctrl().join("read_outside.txt")).unwrap_or_default();
@@ -1078,7 +1072,6 @@ fn harness_home_is_a_sandbox_dir_under_serve_tmpdir() {
 /// no se borra al descartar el job: `ensure_sandbox_tmp_dir` lo crea y nadie lo limpia.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-96 el tmp del sandbox del harness (onyx-sandbox-<hash>, su HOME) no se borra al descartar el job: ensure_sandbox_tmp_dir lo crea y remove_worktree no lo limpia (onyx-workspace/src/sandbox.rs:1152-1165; worktree.rs:522)"]
 fn sandbox_tmp_is_removed_when_job_is_discarded() {
     let (_sc, home) = sandbox_home_after_discard("ext_sbx_rm");
     assert!(
@@ -1098,7 +1091,6 @@ fn sandbox_tmp_is_removed_when_job_is_discarded() {
 /// eso, con umask 077 el rojo pasaría en falso.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-98 el tmp del sandbox del harness se crea con los permisos por defecto (0755 con umask 022) y nombre previsible: otros usuarios del host leen el HOME del harness (onyx-workspace/src/sandbox.rs:1152-1165)"]
 fn sandbox_tmp_is_private_to_the_user() {
     use std::os::unix::fs::PermissionsExt;
     let sc = Scenario::new("ext_sbx_mode");

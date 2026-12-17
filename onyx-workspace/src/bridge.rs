@@ -125,10 +125,11 @@ pub struct IsolatedWorktreeResult {
 
 impl WorkspaceToolBridge {
     pub fn new(vocab: Vocab, tools: WorkspaceTools) -> Self {
+        let mode = tools.mode_handle();
         Self {
             vocab,
             ws_vocab: None,
-            mode: WorkspaceModeHandle::new(WorkspaceMode::Build),
+            mode,
             require_read_before_edit: false,
             checkpoints: None,
             tools,
@@ -178,6 +179,7 @@ impl WorkspaceToolBridge {
     }
 
     pub fn with_mode_handle(mut self, mode: WorkspaceModeHandle) -> Self {
+        self.tools.set_mode_handle(mode.clone());
         self.mode = mode;
         self
     }
@@ -488,6 +490,7 @@ impl WorkspaceToolBridge {
             }
         };
         let mut child_tools = WorkspaceTools::new(policy);
+        child_tools.set_mode_handle(self.mode.clone());
         if let Some(flag) = self.tools.cancel_flag() {
             child_tools = child_tools.with_cancel_flag(flag);
         }
@@ -735,7 +738,18 @@ impl PlatformDriver for WorkspaceToolBridge {
         // (`deny > ask > allow`) y escalado monótono *Scent-Heated Approval* (`Allow -> Ask`)
         // antes de delegar la interacción humana al driver interno.
         let current_mode = self.current_mode(graph);
-        for view in pending_approvals(graph, &self.vocab) {
+        let pending_approval_views = pending_approvals(graph, &self.vocab);
+        // `FIX-01`: poda `handled_approvals` al conjunto pendiente actual (paridad con
+        // `RecordingBridge`): evita crecimiento ilimitado y permite reutilizar `(agent, request)`
+        // tras un restore aunque el caller no haya cableado `with_restore_epoch`.
+        let active_approval_keys: BTreeSet<(u64, u64)> = pending_approval_views
+            .iter()
+            .filter(|v| v.pending_approval.is_some())
+            .map(|v| (v.agent.0, v.request))
+            .collect();
+        self.handled_approvals
+            .retain(|key| active_approval_keys.contains(key));
+        for view in pending_approval_views {
             let Some(pending) = &view.pending_approval else {
                 continue;
             };
@@ -901,7 +915,36 @@ impl PlatformDriver for WorkspaceToolBridge {
         if let Some(inner) = self.inner.as_mut() {
             inner.present(graph, surfaces);
         }
-        for (agent, request, pending) in pending_tool_calls(graph, &self.vocab) {
+        let pending_calls = pending_tool_calls(graph, &self.vocab);
+        // `FIX-01`: poda `dispatched` al conjunto pendiente actual (paridad con
+        // `RecordingBridge`): una clave que dejó de estar pendiente en el grafo (porque se
+        // consumió su respuesta o porque hubo un restore) sale del conjunto aunque el caller
+        // no haya inyectado `restore_epoch`.
+        let active_call_keys: BTreeSet<(u64, u64)> = pending_calls
+            .iter()
+            .filter(|(_, _, pending)| {
+                pending.tool != "spawn_agent"
+                    && !is_async_subagent_tool(&pending.tool)
+                    && !is_host_timeline_tool(&pending.tool)
+            })
+            .map(|(agent, request, _)| (agent.0, *request))
+            .collect();
+        self.dispatched.retain(|key| active_call_keys.contains(key));
+        for (agent, request, pending) in pending_calls {
+            if pending.tool == onyx_soul_agents::GUIDED_VERIFY_TOOL {
+                if !self.dispatched.insert((agent.0, request)) {
+                    continue;
+                }
+                let mut reply = match self.tools.run_guided_verify() {
+                    Ok(out) => Reply::observe(agent, request, out),
+                    Err(err) => Reply::tool_error(agent, request, err),
+                };
+                if let Some(cid) = pending.call_id {
+                    reply = reply.with_call_id(cid);
+                }
+                self.push_reply(reply);
+                continue;
+            }
             if pending.tool == "context_edit" {
                 if !self.dispatched.insert((agent.0, request)) {
                     continue;

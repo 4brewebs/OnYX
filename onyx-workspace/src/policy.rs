@@ -895,6 +895,9 @@ pub enum PolicyError {
         max_command_timeout_secs: u64,
     },
     FreeHarnessRequiresSandbox,
+    FreeHarnessRequiresWritableMode {
+        mode: WorkspaceMode,
+    },
 }
 
 impl std::fmt::Display for PolicyError {
@@ -910,6 +913,11 @@ impl std::fmt::Display for PolicyError {
             PolicyError::FreeHarnessRequiresSandbox => write!(
                 f,
                 "profile setting `harness = \"free\"` requires an active sandbox, but the effective sandbox mode is `off` (use `--sandbox workspace-write` or `strict-container`, or `harness = \"classic\"`)"
+            ),
+            PolicyError::FreeHarnessRequiresWritableMode { mode } => write!(
+                f,
+                "`free` harness requires `shell_exec`, but workspace mode `{}` is read-only; switch to `BUILD` (`/mode build`) or choose `classic`/`guided`",
+                mode.as_label()
             ),
         }
     }
@@ -1022,6 +1030,21 @@ impl WorkspacePolicy {
     pub fn validate_harness(&self, harness: &str) -> Result<(), PolicyError> {
         if harness == "free" && self.sandbox.mode == SandboxMode::Off {
             return Err(PolicyError::FreeHarnessRequiresSandbox);
+        }
+        Ok(())
+    }
+
+    /// Valida el harness contra el modo de workspace actual: `free` solo tiene
+    /// `shell_exec` y ese tool está prohibido en modos de solo lectura (`Plan`/
+    /// `Explore`), así que esa combinación se rechaza en la transición.
+    pub fn validate_harness_in_mode(
+        &self,
+        harness: &str,
+        mode: WorkspaceMode,
+    ) -> Result<(), PolicyError> {
+        self.validate_harness(harness)?;
+        if harness == "free" && !mode.allows_mutation() {
+            return Err(PolicyError::FreeHarnessRequiresWritableMode { mode });
         }
         Ok(())
     }

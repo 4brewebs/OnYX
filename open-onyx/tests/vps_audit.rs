@@ -3,6 +3,10 @@
 //! `X-Forwarded-Proto`), FIX-37 / FIX-42 (CSRF con cookie), FIX-40 (`--sandbox off` filtra
 //! `ONYX_WEB_API_KEY` y las claves de proveedor al hijo), FIX-41 (parser HTTP permisivo).
 //! Cada bug lleva su control. Valores ficticios: nunca se usan claves reales ni red externa.
+//!
+//! Fuera de Unix, los tests que lanzan el binario con escenarios `sh` no compilan:
+//! los auxiliares que solo usan esos tests se silencia `dead_code` (no se eliminan).
+#![cfg_attr(not(unix), allow(dead_code))]
 
 mod common;
 

@@ -571,7 +571,7 @@ fn resolve_service_cwd(
 ) -> Result<PathBuf, String> {
     let trimmed = raw_cwd.trim();
     if trimmed.is_empty() || trimmed == "." {
-        return Ok(clean_process_path(workspace_root));
+        return Ok(workspace_root.to_path_buf());
     }
     if let Some(pol) = policy {
         // Rechaza escapes fuera del workspace (incluso si el subdirectorio aún no existe).
@@ -579,15 +579,21 @@ fn resolve_service_cwd(
             .resolve_existing(trimmed)
             .or_else(|_| pol.resolve_for_write(trimmed))
             .map_err(|e| format!("service `{id}` invalid cwd `{raw_cwd}`: {e}"))?;
-        return Ok(clean_process_path(&checked));
+        return Ok(checked);
     }
     let p = Path::new(trimmed);
-    if p.is_absolute() || trimmed.replace('\\', "/").split('/').any(|seg| seg == "..") {
+    // `has_root()` (no solo `is_absolute()`): en Windows una ruta raízada sin unidad
+    // (p. ej. `/etc`) no es `absolute`, pero `join` la resuelve contra la raíz de la
+    // unidad actual y escaparía del workspace.
+    if p.has_root() || trimmed.replace('\\', "/").split('/').any(|seg| seg == "..") {
         return Err(format!(
             "service `{id}` cwd `{raw_cwd}` escapes workspace root"
         ));
     }
-    Ok(clean_process_path(&workspace_root.join(p)))
+    // Se conserva la ruta tal como se resolvió (canónica; en Windows puede llevar el
+    // prefijo verbatim `\\?\`). Los puntos de arranque de procesos aplican
+    // `clean_process_path` al usarla (`build_shell_command`).
+    Ok(workspace_root.join(p))
 }
 
 fn apply_service_field(

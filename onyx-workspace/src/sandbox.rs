@@ -1106,7 +1106,7 @@ pub fn apply_sanitized_env_for_external_harness(
     ];
 
     #[cfg(not(windows))]
-    const SAFE_OS_KEYS: &[&str] = &["SHELL", "XDG_CACHE_HOME"];
+    const SAFE_OS_KEYS: &[&str] = &["SHELL"];
 
     for (k, v) in std::env::vars() {
         let in_default_allow = SAFE_BASE_KEYS
@@ -1145,8 +1145,14 @@ pub fn apply_sanitized_env_for_external_harness(
             if let Some(real_home) = user_home_dir() {
                 cmd.env("HOME", real_home);
             }
+            if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+                cmd.env("XDG_CACHE_HOME", xdg);
+            }
         } else {
             cmd.env("HOME", &clean_tmp);
+            // `FIX-90`: el `XDG_CACHE_HOME` del usuario no debe filtrarse al harness
+            // aunque su `HOME` esté aislado; se redirige a la caché del sandbox.
+            cmd.env("XDG_CACHE_HOME", clean_tmp.join("xdg-cache"));
         }
     }
     #[cfg(windows)]
@@ -1335,21 +1341,74 @@ fn classify_resolved_binary(p: &Path) -> Option<ResolvedProcessBinary> {
     })
 }
 
-/// Crea (si no existe) un directorio temporal seguro específico para el sandbox del workspace.
-pub fn ensure_sandbox_tmp_dir(workspace_root: &Path) -> Result<PathBuf, String> {
+/// Ruta determinista del directorio temporal del sandbox para `workspace_root`.
+pub fn sandbox_tmp_dir_for(workspace_root: &Path) -> PathBuf {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in workspace_root.to_string_lossy().as_bytes() {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let dir = std::env::temp_dir().join(format!("onyx-sandbox-{hash:016x}"));
-    fs::create_dir_all(&dir).map_err(|e| {
-        format!(
-            "failed to prepare sandbox temp dir `{}`: {e}",
-            dir.display()
-        )
-    })?;
-    Ok(dir)
+    std::env::temp_dir().join(format!("onyx-sandbox-{hash:016x}"))
+}
+
+/// Crea (si no existe) un directorio temporal seguro específico para el sandbox del workspace.
+///
+/// `FIX-98`: en Unix se crea con modo `0700` exacto (independiente de la umask) y se rechaza
+/// cualquier entrada preexistente que sea un symlink o no sea un directorio real; tras
+/// crearse se reafirma `0700` (un directorio precreado por otro usuario falla el chmod).
+pub fn ensure_sandbox_tmp_dir(workspace_root: &Path) -> Result<PathBuf, String> {
+    let dir = sandbox_tmp_dir_for(workspace_root);
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "sandbox temp dir `{}` exists but is not a real directory",
+                    dir.display()
+                ));
+            }
+        }
+        if !dir.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&dir).map_err(|e| {
+                format!(
+                    "failed to prepare sandbox temp dir `{}`: {e}",
+                    dir.display()
+                )
+            })?;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to secure sandbox temp dir `{}`: {e}", dir.display()))?;
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "failed to prepare sandbox temp dir `{}`: {e}",
+                dir.display()
+            )
+        })?;
+        Ok(dir)
+    }
+}
+
+/// `FIX-96`: elimina (best-effort) el directorio temporal del sandbox asociado a un
+/// `workspace_root` (p. ej. el worktree de un subagente descartado). Nunca sigue symlinks.
+pub(crate) fn remove_sandbox_tmp_dir(workspace_root: &Path) {
+    let dir = sandbox_tmp_dir_for(workspace_root);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            let _ = fs::remove_file(&dir);
+        }
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Err(_) => {}
+    }
 }
 
 /// Verifica si un comando de shell intenta escribir o alterar rutas del Control Plane
@@ -2260,6 +2319,231 @@ fn contains_non_local_url(lower: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// FIX-86..89 / FIX-97: confinamiento FS Landlock del harness externo (Linux)
+// ---------------------------------------------------------------------------
+
+/// Guard RAII con los fds de las rutas abiertas para las reglas Landlock; debe
+/// mantenerse vivo hasta que `Command::spawn` haya forkeado (el `pre_exec` captura
+/// sus raw fds) y soltarse inmediatamente después del spawn.
+pub struct ExternalHarnessFsJail {
+    #[cfg(target_os = "linux")]
+    _files: Vec<fs::File>,
+}
+
+impl Drop for ExternalHarnessFsJail {
+    fn drop(&mut self) {
+        // Los fds (campos `_files`) se cierran aquí en el padre tras completar el spawn.
+    }
+}
+
+/// Aplica el jail de filesystem Landlock (Linux) al `Command` del harness externo:
+/// lectura/ejecución de directorios de sistema + `PATH`, y escritura solo en el
+/// worktree, `sandbox_tmp` y el temp dir del proceso. En kernels sin Landlock
+/// degrada sin jail FS; fuera de Linux es no-op.
+pub fn apply_external_harness_fs_jail(
+    cmd: &mut Command,
+    worktree_root: &Path,
+    sandbox_tmp: &Path,
+    harness_bin: &Path,
+) -> Result<ExternalHarnessFsJail, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_external_jail::apply(cmd, worktree_root, sandbox_tmp, harness_bin)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cmd, worktree_root, sandbox_tmp, harness_bin);
+        Ok(ExternalHarnessFsJail {})
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_external_jail {
+    use super::*;
+    use std::mem::size_of;
+    use std::os::raw::{c_int, c_long};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: c_long = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: usize = 1;
+    const LANDLOCK_RULE_PATH_BENEATH: usize = 1;
+    const PR_SET_NO_NEW_PRIVS: c_int = 38;
+
+    const ACCESS_EXECUTE: u64 = 1 << 0;
+    const ACCESS_WRITE_FILE: u64 = 1 << 1;
+    const ACCESS_READ_FILE: u64 = 1 << 2;
+    const ACCESS_READ_DIR: u64 = 1 << 3;
+    const ACCESS_BASE_MASK: u64 = (1 << 13) - 1; // Landlock ABI 1: bits 0..=12
+    const ACCESS_REFER: u64 = 1 << 13; // Landlock ABI 2
+    const ACCESS_TRUNCATE: u64 = 1 << 14; // Landlock ABI 3
+
+    unsafe extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn prctl(option: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    #[repr(C)]
+    struct LandlockRulesetAttr {
+        handled_access_fs: u64,
+    }
+
+    #[repr(C, packed)]
+    struct LandlockPathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    fn landlock_abi() -> i64 {
+        // `landlock_create_ruleset(NULL, 0, VERSION)` devuelve el ABI soportado.
+        let rc = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                0usize,
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        rc as i64
+    }
+
+    pub(super) fn apply(
+        cmd: &mut Command,
+        worktree_root: &Path,
+        sandbox_tmp: &Path,
+        harness_bin: &Path,
+    ) -> Result<ExternalHarnessFsJail, String> {
+        let abi = landlock_abi();
+        if abi < 1 {
+            // Kernel sin Landlock: se mantiene el comportamiento previo (sin jail FS).
+            return Ok(ExternalHarnessFsJail { _files: Vec::new() });
+        }
+        let mut handled = ACCESS_BASE_MASK;
+        if abi >= 2 {
+            handled |= ACCESS_REFER;
+        }
+        if abi >= 3 {
+            handled |= ACCESS_TRUNCATE;
+        }
+        let ro_rights = ACCESS_EXECUTE | ACCESS_READ_FILE | ACCESS_READ_DIR;
+        let dev_rights = ACCESS_WRITE_FILE | ACCESS_READ_FILE | ACCESS_READ_DIR;
+
+        fn add_path(
+            files: &mut Vec<fs::File>,
+            rules: &mut Vec<(i32, u64)>,
+            path: &Path,
+            rights: u64,
+            required: bool,
+        ) -> Result<(), String> {
+            match fs::File::open(path) {
+                Ok(file) => {
+                    let fd = file.as_raw_fd();
+                    files.push(file);
+                    rules.push((fd, rights));
+                    Ok(())
+                }
+                Err(err) if required => Err(format!(
+                    "failed to open `{}` for external harness filesystem jail: {err}",
+                    path.display()
+                )),
+                Err(_) => Ok(()),
+            }
+        }
+
+        let mut files: Vec<fs::File> = Vec::new();
+        let mut rules: Vec<(i32, u64)> = Vec::new();
+
+        // Sistema: solo lectura/ejecución (binarios, librerías, ld.so, /proc, /etc).
+        for sys_dir in [
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/sys", "/proc",
+        ] {
+            add_path(&mut files, &mut rules, Path::new(sys_dir), ro_rights, false)?;
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for bin_dir in std::env::split_paths(&path_var) {
+                if bin_dir.is_absolute() {
+                    add_path(&mut files, &mut rules, &bin_dir, ro_rights, false)?;
+                }
+            }
+        }
+        // `/dev`: permite escribir a `/dev/null` y similares sin crear nodos.
+        add_path(&mut files, &mut rules, Path::new("/dev"), dev_rights, false)?;
+
+        // Escritura: worktree, HOME del sandbox y el TMPDIR del propio proceso.
+        add_path(&mut files, &mut rules, worktree_root, handled, true)?;
+        add_path(&mut files, &mut rules, sandbox_tmp, handled, true)?;
+        let temp_dir = std::env::temp_dir();
+        add_path(&mut files, &mut rules, &temp_dir, handled, false)?;
+
+        // El binario del harness (y su directorio) puede vivir fuera del worktree:
+        // solo lectura/ejecución.
+        if let Some(parent) = harness_bin.parent() {
+            add_path(&mut files, &mut rules, parent, ro_rights, false)?;
+        }
+        add_path(
+            &mut files,
+            &mut rules,
+            harness_bin,
+            ACCESS_EXECUTE | ACCESS_READ_FILE,
+            false,
+        )?;
+
+        let rules_for_child = rules;
+        let pre_exec = move || unsafe {
+            // Sin `no_new_privs` Landlock rechaza `restrict_self`.
+            if prctl(PR_SET_NO_NEW_PRIVS, 1u64, 0u64, 0u64, 0u64) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let attr = LandlockRulesetAttr {
+                handled_access_fs: handled,
+            };
+            let ruleset_fd = syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const LandlockRulesetAttr as usize,
+                size_of::<LandlockRulesetAttr>(),
+                0usize,
+            ) as c_int;
+            if ruleset_fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for (parent_fd, allowed_access) in &rules_for_child {
+                let rule = LandlockPathBeneathAttr {
+                    allowed_access: *allowed_access,
+                    parent_fd: *parent_fd,
+                };
+                let rc = syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset_fd as usize,
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    &rule as *const LandlockPathBeneathAttr as usize,
+                    0usize,
+                );
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    close(ruleset_fd);
+                    return Err(err);
+                }
+            }
+            let rc = syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd as usize, 0usize);
+            let result = if rc != 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+            close(ruleset_fd);
+            result
+        };
+        unsafe {
+            cmd.pre_exec(pre_exec);
+        }
+        Ok(ExternalHarnessFsJail { _files: files })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RAII ProcessJob (Win32 Job Objects / POSIX PGID) — compartido con SDD-08
 // ---------------------------------------------------------------------------
 
@@ -2449,9 +2733,12 @@ mod unix_job {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
-    /// Handle RAII a un grupo de procesos POSIX (`PGID`); al soltar o terminar mata `-pgid`
-    /// y, al destruirse (`Drop`), elimina el sub-cgroup por job si existiera (`FIX-100`).
+    /// Handle RAII a un grupo de procesos POSIX (`PGID`); al soltar o terminar mata el
+    /// grupo y los descendientes que hayan escapado con `setsid` (`FIX-83`, recorriendo
+    /// `/proc` en Linux antes de matar), y al destruirse (`Drop`) elimina el sub-cgroup
+    /// por job si existiera (`FIX-100`).
     pub struct ProcessJob {
+        root_pid: u32,
         pgid: u32,
         terminated: bool,
         cgroup: Option<JobCgroup>,
@@ -2472,6 +2759,7 @@ mod unix_job {
                 return None;
             }
             Some(Self {
+                root_pid: pid,
                 pgid: pid,
                 terminated: false,
                 cgroup,
@@ -2481,6 +2769,16 @@ mod unix_job {
         pub fn terminate(&mut self) {
             if !self.terminated {
                 self.terminated = true;
+                let descendants = collect_descendant_pids(self.root_pid);
+                for pid in descendants {
+                    if let Ok(p) = i32::try_from(pid) {
+                        if p > 0 && p != std::process::id() as i32 {
+                            unsafe {
+                                kill(p, SIGKILL);
+                            }
+                        }
+                    }
+                }
                 if let Ok(pgid) = i32::try_from(self.pgid) {
                     if pgid > 0 {
                         unsafe {
@@ -2488,7 +2786,64 @@ mod unix_job {
                         }
                     }
                 }
+                if let Ok(pid) = i32::try_from(self.root_pid) {
+                    if pid > 0 && pid != std::process::id() as i32 {
+                        unsafe {
+                            kill(pid, SIGKILL);
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /// `FIX-83`: PIDs descendientes de `root_pid` según `/proc/*/stat` (Linux). Permite
+    /// matar nietos que crearon su propia sesión/grupo con `setsid` y ya no caen en `-pgid`.
+    fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::collections::BTreeMap;
+            let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let Ok(pid) = name.parse::<u32>() else {
+                        continue;
+                    };
+                    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                        continue;
+                    };
+                    let Some(close_paren) = stat.rfind(')') else {
+                        continue;
+                    };
+                    let mut fields = stat[close_paren + 1..].split_whitespace();
+                    let _state = fields.next();
+                    let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    children.entry(ppid).or_default().push(pid);
+                }
+            }
+            let mut out = Vec::new();
+            let mut stack = vec![root_pid];
+            while let Some(cur) = stack.pop() {
+                if let Some(kids) = children.get(&cur) {
+                    for &kid in kids {
+                        if kid != root_pid && !out.contains(&kid) {
+                            out.push(kid);
+                            stack.push(kid);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root_pid;
+            Vec::new()
         }
     }
 
