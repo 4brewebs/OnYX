@@ -4,7 +4,11 @@
 //! test) declarado en `[[external_drivers]]` de `.onyx/config.toml`. Sin OpenCode ni red.
 //!
 //! Los gates puros (`WorkspacePolicy::external_driver_gate`) se prueban por la API pública de
-//! `onyx_workspace`. Los rojos llevan `#[ignore = "BUG: FIX-NN …"]` (numeración de Lince desde FIX-82).
+//! `onyx_workspace`. Las regresiones de seguridad (FIX-82…FIX-99) están activas.
+//!
+//! Fuera de Unix, el escenario de harness externo FALSO (script `sh`) no compila: los
+//! auxiliares que solo usan esos tests se silencia `dead_code` (no se eliminan).
+#![cfg_attr(not(unix), allow(dead_code))]
 
 mod common;
 

@@ -3,6 +3,12 @@
 //! Implementación pura sobre `std::process::Command` (**0 `tokio`**, **0 crates externos nuevos**):
 //! - Captura el *working tree* real de `root` (incluyendo cambios sin commitear) mediante
 //!   [`capture_git_tree_checkpoint`] + `git commit-tree` efímero sin tocar `HEAD` ni `.git/index`.
+//! - La salida del *worktree* en [`WorktreeManager::create_worktree`] usa el mismo Git
+//!   endurecido que el checkpoint ([`git_cmd`], FIX-102): config global/sistema excluida y
+//!   hooks neutralizados. Así los bytes en disco del *worktree* coinciden con los blobs
+//!   capturados (el instalador de Git en Windows fija `core.autocrlf=true` en la config de
+//!   sistema; un checkout con esa config convertiría EOL y la reconciliación 3-way vería
+//!   cambios fantasma o conflictos falsos en archivos que el hijo no tocó).
 //! - Resuelve rutas hermanas cortas (aptas para Windows) con override `ONYX_WT_DIR` y fallback a `temp_dir`.
 //! - Reconcilia cambios concurrentes en `merge_tick` con `git merge-tree --write-tree --merge-base`
 //!   (requiere Git `>= 2.38.0`), aplicando únicamente el delta `<root_now_commit>..<merged_tree>`
@@ -17,7 +23,7 @@ use std::time::Duration;
 
 use crate::policy::is_control_plane_rel_path;
 use crate::sandbox::NetworkPolicy;
-use crate::state::{capture_git_tree_checkpoint, capture_git_tree_checkpoint_excluding};
+use crate::state::{capture_git_tree_checkpoint, capture_git_tree_checkpoint_excluding, git_cmd};
 
 /// Variable de entorno opcional para sobreescribir el directorio base de *worktrees* temporales.
 pub const ONYX_WT_DIR_ENV: &str = "ONYX_WT_DIR";
@@ -297,17 +303,22 @@ impl WorktreeManager {
         }
 
         let (base_commit, base_tree) = create_ephemeral_commit(
+        let (base_commit, base_tree) = create_ephemeral_commit_excluding(
             &self.workspace_root,
             None,
             &format!("onyx-wt-base:{job_id}@t{spawn_tick}"),
         )?;
 
         let branch_name = format!("{SUBAGENT_BRANCH_PREFIX}{job_id}");
-        let out = Command::new("git")
-            .args(["worktree", "add", "-b", &branch_name])
-            .arg(&worktree_path)
-            .arg(&base_commit)
-            .current_dir(&self.workspace_root)
+        // Checkout hermetico (mismo Git endurecido que la captura, FIX-102): sin config
+        // global/sistema ni hooks `post-checkout` de un repositorio hostil, y sin la
+        // conversion EOL ambiente (`core.autocrlf` del instalador). La paridad de bytes
+        // con el `base_commit` capturado es la premisa de la reconciliacion 3-way.
+        let mut add_cmd = git_cmd(&self.workspace_root);
+        add_cmd.args(["worktree", "add", "-b", &branch_name]);
+        add_cmd.arg(&worktree_path);
+        add_cmd.arg(&base_commit);
+        let out = add_cmd
             .output()
             .map_err(|e| format!("failed to run git worktree add: {e}"))?;
         if !out.status.success() {

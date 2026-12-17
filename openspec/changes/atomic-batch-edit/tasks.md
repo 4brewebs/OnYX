@@ -21,4 +21,4 @@
 ## 5. Verification
 - [x] 5.1 Unit tests in `onyx-workspace/src/tests/`: cross-file atomicity (failing hunk ⇒ zero files touched), policy abort, read-before-edit denial with path named, rollback on simulated Phase 2 I/O error, and structured error report shape.
 - [x] 5.2 Unit tests: checkpoint capture (one entry per batch) + full-batch undo restore; `fs_edit`/`fs_write` regression suite passes unchanged.
-- [ ] 5.3 Run `cargo test -p onyx-workspace`, `clippy --workspace --all-targets --locked -- -D warnings`, `cargo fmt --check`, and `openspec validate --all --strict`.
+- [x] 5.3 Run `cargo test -p onyx-workspace`, `clippy --workspace --all-targets --locked -- -D warnings`, `cargo fmt --check`, and `openspec validate --all --strict`.

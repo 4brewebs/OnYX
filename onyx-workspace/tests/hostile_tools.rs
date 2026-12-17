@@ -3,17 +3,22 @@
 //! workspace, plano de control, límites de tamaño/tiempo, permisos y JSON de argumentos.
 //!
 //! Solo API pública; nada lee `$HOME` (no se usa `with_loaded_config*`). Los casos de
-//! enlaces simbólicos y `sh` son `#[cfg(unix)]`. Los rojos son `#[ignore = "BUG: …"]`.
+//! enlaces simbólicos y `sh` son `#[cfg(unix)]`.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use onyx_workspace::{
-    PermissionDecision, PermissionRules, SandboxConfig, SandboxMode, WorkspaceMode,
-    WorkspacePolicy, WorkspaceTools, is_mutating_tool,
+    PermissionDecision, PermissionRules, WorkspaceMode, WorkspacePolicy, WorkspaceTools,
+    is_mutating_tool,
 };
+// Solo los tests `shell_*` (Unix) usan sandbox desactivado para ejecutar comandos reales.
+#[cfg(unix)]
+use onyx_workspace::{SandboxConfig, SandboxMode};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -338,6 +343,7 @@ fn fs_read_single_huge_line_is_capped_by_max_read_bytes() {
     );
 }
 
+#[cfg(unix)]
 fn shell_tools(env: &Env, timeout: Duration) -> WorkspaceTools {
     let sandbox = SandboxConfig {
         mode: SandboxMode::Off,
@@ -350,6 +356,7 @@ fn shell_tools(env: &Env, timeout: Duration) -> WorkspaceTools {
     )
 }
 
+#[cfg(unix)]
 fn shell(t: &WorkspaceTools, cmd: &str) -> Result<String, String> {
     t.execute("shell_exec", &obj(&[("command", cmd)]))
 }
