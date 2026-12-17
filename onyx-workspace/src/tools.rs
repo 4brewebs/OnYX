@@ -1065,11 +1065,12 @@ impl WorkspaceTools {
     }
 
     /// Runs the configured `[verify]` rules for the guided validate phase
-    /// (proposal2 D-6). Returns `Ok(block)` on PASS (or when no rules are
-    /// configured) and `Err(block)` on FAIL/BLOCKED.
+    /// (proposal2 D-6). Returns `Ok(block)` on PASS; returns
+    /// `Ok("[verify: SKIPPED] ...")` when no rules are configured (never a
+    /// false PASS); returns `Err(block)` on FAIL/BLOCKED.
     pub fn run_guided_verify(&self) -> Result<String, String> {
         match crate::verify::run_verify_all_rules(&self.policy, || false) {
-            None => Ok("[verify: PASS] no verify rules configured".to_string()),
+            None => Ok("[verify: SKIPPED] no verify rules configured".to_string()),
             Some(block) => {
                 let trimmed = block.trim_start().to_string();
                 if trimmed.contains("[verify: FAIL]") || trimmed.contains("[verify: BLOCKED]") {

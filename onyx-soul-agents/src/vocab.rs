@@ -84,6 +84,8 @@ pub struct Vocab {
     pub result: Attr,
     /// proposal2 D-7: active harness mode (`guided` | `classic` | `free`).
     pub harness: Attr,
+    /// A requested harness mode waiting for the current turn boundary.
+    pub harness_pending: Attr,
     /// proposal2 D-6: guided phase (`localise` | `repair` | `validate`).
     pub phase: Attr,
     /// Event payload key for `AgentHarnessSet.mode`.
@@ -194,6 +196,7 @@ impl Vocab {
             born: a("born"),
             result: a("result"),
             harness: a("harness"),
+            harness_pending: a("harness_pending"),
             phase: a("phase"),
             mode: a("mode"),
             mem_count: a("mem_count"),

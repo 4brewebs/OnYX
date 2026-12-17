@@ -9,11 +9,13 @@
 use onyx_core::{Attr, ConceptId, Graph, GraphView, OnyxEvent, Value};
 
 use crate::util::{domain, text};
-use crate::vocab::Vocab;
+use crate::vocab::{AgentState, Vocab};
 
 /// Internal pending-tool sentinel used by the runtime to ask the external
 /// workspace bridge to run `[verify]` during the guided validate phase.
 pub const GUIDED_VERIFY_TOOL: &str = "__guided_verify__";
+/// The only tool the free harness may dispatch (enforced in the soul runtime).
+pub const FREE_ALLOWED_TOOL: &str = "shell_exec";
 
 /// Harness modes selectable by profile key or `/harness <mode>`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -130,6 +132,65 @@ pub fn off_phase_error(phase: GuidedPhase, tool: &str) -> String {
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect()
+}
+
+/// Error correctivo (una línea) si la tool no está permitida por el harness/fase,
+/// o `None` si puede despacharse. `Classic` permite todo; `Guided` aplica la
+/// restricción de fase; `Free` solo permite [`FREE_ALLOWED_TOOL`].
+pub fn off_harness_error(
+    mode: HarnessMode,
+    phase: Option<GuidedPhase>,
+    tool: &str,
+) -> Option<String> {
+    match mode {
+        HarnessMode::Classic => None,
+        HarnessMode::Guided => {
+            let phase = phase.unwrap_or(GuidedPhase::Localise);
+            (!tool_allowed_in_phase(phase, tool)).then(|| off_phase_error(phase, tool))
+        }
+        HarnessMode::Free => (tool != FREE_ALLOWED_TOOL).then(|| {
+            format!("error: free harness does not allow {tool}; allowed: {FREE_ALLOWED_TOOL}")
+        }),
+    }
+}
+
+/// Reads the requested-but-not-yet-applied harness mode, if any.
+pub fn pending_harness_of<G: GraphView + ?Sized>(
+    graph: &G,
+    v: &Vocab,
+    agent: ConceptId,
+) -> Option<HarnessMode> {
+    text(graph, agent, v.harness_pending).and_then(|raw| HarnessMode::parse(&raw))
+}
+
+/// Requests a harness change at the next safe turn boundary: applies immediately
+/// only when the agent is Idle (or terminal) with no request/tool in flight;
+/// otherwise stores the mode in `harness_pending` for the runtime to apply when
+/// the current turn completes. This keeps in-flight replies/tool results under
+/// the previous harness mode.
+pub fn schedule_harness_set(graph: &mut dyn Graph, v: &Vocab, agent: ConceptId, mode: HarnessMode) {
+    let state = text(graph, agent, v.state).and_then(|s| AgentState::parse(&s));
+    if matches!(
+        state,
+        Some(AgentState::Idle | AgentState::Done | AgentState::Failed)
+    ) {
+        apply_harness_set(graph, v, agent, mode);
+        graph.set(agent, v.harness_pending, Value::Text(String::new()));
+    } else {
+        graph.set(
+            agent,
+            v.harness_pending,
+            Value::Text(mode.as_str().to_string()),
+        );
+    }
+}
+
+/// Applies a pending harness switch at a turn boundary and clears it.
+pub fn apply_pending_harness_set(graph: &mut dyn Graph, v: &Vocab, agent: ConceptId) {
+    if let Some(mode) = pending_harness_of(graph, v, agent) {
+        apply_harness_set(graph, v, agent, mode);
+        graph.set(agent, v.harness_pending, Value::Text(String::new()));
+    }
 }
 
 pub fn harness_mode_of<G: GraphView + ?Sized>(

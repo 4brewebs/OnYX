@@ -1563,32 +1563,41 @@ pub fn model_context_window(model: &str) -> usize {
     }
 }
 
+/// Tarifas built-in por familia de modelo conocida: `(input $/1M,
+/// cached_input $/1M, output $/1M)`. `flash` solo aplica a Gemini: un modelo
+/// de otro proveedor con "flash" en el nombre (p. ej. `deepseek-v4.1-flash`)
+/// debe quedar como coste desconocido, nunca con la tarifa de Gemini Flash.
+fn builtin_model_cost_rates(model: &str) -> Option<(f64, f64, f64)> {
+    let lower = model.to_ascii_lowercase();
+    if lower.starts_with("gemini-") {
+        if lower.contains("flash-lite") {
+            Some((0.075, 0.01875, 0.30))
+        } else if lower.contains("flash") {
+            Some((0.15, 0.0375, 0.60))
+        } else {
+            Some((1.25, 0.3125, 5.00))
+        }
+    } else if lower.contains("gpt-4o-mini") {
+        Some((0.15, 0.075, 0.60))
+    } else if lower.starts_with("gpt-4o") || lower.starts_with("gpt-4.1") {
+        Some((2.50, 1.25, 10.00))
+    } else if lower.starts_with("o1") || lower.starts_with("o3") {
+        Some((3.00, 1.50, 12.00))
+    } else if lower.starts_with("claude-opus") {
+        Some((15.00, 1.50, 75.00))
+    } else if lower.starts_with("claude-haiku") {
+        Some((1.00, 0.10, 5.00))
+    } else if lower.starts_with("claude-") {
+        Some((3.00, 0.30, 15.00))
+    } else {
+        None
+    }
+}
+
 /// Estima el coste en USD de un turno a partir de tarifas aproximadas por millón de tokens.
 /// Devuelve `None` cuando no hay precio conocido (proposal2 D-3: `unknown`, nunca `0`).
 pub fn estimate_usage_cost_usd(model: &str, usage: TokenUsage) -> Option<f64> {
-    let lower = model.to_ascii_lowercase();
-    // (input $/1M, cached_input $/1M, output $/1M)
-    let (in_rate, cache_rate, out_rate) = if lower.contains("flash-lite") {
-        (0.075, 0.01875, 0.30)
-    } else if lower.contains("flash") {
-        (0.15, 0.0375, 0.60)
-    } else if lower.starts_with("gemini-") {
-        (1.25, 0.3125, 5.00)
-    } else if lower.contains("gpt-4o-mini") {
-        (0.15, 0.075, 0.60)
-    } else if lower.starts_with("gpt-4o") || lower.starts_with("gpt-4.1") {
-        (2.50, 1.25, 10.00)
-    } else if lower.starts_with("o1") || lower.starts_with("o3") {
-        (3.00, 1.50, 12.00)
-    } else if lower.starts_with("claude-opus") {
-        (15.00, 1.50, 75.00)
-    } else if lower.starts_with("claude-haiku") {
-        (1.00, 0.10, 5.00)
-    } else if lower.starts_with("claude-") {
-        (3.00, 0.30, 15.00)
-    } else {
-        return None;
-    };
+    let (in_rate, cache_rate, out_rate) = builtin_model_cost_rates(model)?;
     let uncached_in = usage.input_tokens.saturating_sub(usage.cached_input_tokens);
     let billed_out = usage.output_tokens.saturating_add(usage.reasoning_tokens);
     Some(
@@ -1615,15 +1624,7 @@ pub(crate) type MeterSink = Arc<dyn Fn(MeterReport) + Send + Sync>;
 
 /// `true` when the model matches a known price family in [`estimate_usage_cost_usd`].
 pub fn model_price_known(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("flash-lite")
-        || lower.contains("flash")
-        || lower.starts_with("gemini-")
-        || lower.contains("gpt-4o")
-        || lower.starts_with("gpt-4.1")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("claude-")
+    builtin_model_cost_rates(model).is_some()
 }
 
 /// Builds the deterministic meter report for one completed provider turn.
@@ -2860,6 +2861,32 @@ mod tests {
             "{:?}",
             after.turns
         );
+    }
+
+    #[test]
+    fn provider_specific_flash_models_are_not_priced_as_gemini_flash() {
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 0,
+            output_tokens: 500_000,
+            reasoning_tokens: 0,
+        };
+        // `contains("flash")` used to price DeepSeek's Flash as Gemini Flash.
+        assert_eq!(estimate_usage_cost_usd("deepseek-v4.1-flash", usage), None);
+        assert!(!model_price_known("deepseek-v4.1-flash"));
+        // Gemini Flash families stay known.
+        let gemini_flash = estimate_usage_cost_usd("gemini-2.5-flash", usage)
+            .expect("gemini flash must remain known");
+        assert!(gemini_flash > 0.0);
+        assert!(model_price_known("gemini-2.5-flash"));
+        let gemini_lite = estimate_usage_cost_usd("gemini-2.5-flash-lite", usage)
+            .expect("gemini flash-lite must remain known");
+        assert!(gemini_lite < gemini_flash);
+        // Telemetry/meter report unknown instead of a fabricated cost.
+        let handle =
+            SessionTelemetryHandle::new_with_limits("deepseek-v4.1-flash", false, None, None);
+        handle.record_turn_for_with_pricing("deepseek-v4.1-flash", false, usage, None);
+        assert_eq!(handle.snapshot().estimated_cost_usd, None);
     }
 
     #[test]

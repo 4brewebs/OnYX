@@ -3194,6 +3194,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let state_path = dir.join("llm_state.json");
+        let _state_guard = crate::llm_profile::use_test_llm_state_path(&state_path);
         let names = [
             "ONYX_PROVIDER",
             "ONYX_LLM_STATE_PATH",
@@ -3214,7 +3215,6 @@ mod tests {
             for n in names {
                 env::remove_var(n);
             }
-            env::set_var("ONYX_LLM_STATE_PATH", &state_path);
             env::set_var("OPENROUTER_API_KEY", "or-test-key");
         }
         let cli = CliArgs::simple(Mode::Chat);
@@ -7362,6 +7362,7 @@ ready_log = "READY_BUS"
             session::build_host(1, AgentConfig::default(), None, Some(Box::new(spawner))).unwrap();
         let harness_attr = host.vocab().harness;
         let phase_attr = host.vocab().phase;
+        let pending_attr = host.vocab().pending;
         let spec = make_spec("fix it", true, &[]).with_extra(
             harness_attr,
             onyx_soul_agents::Value::Text("classic".into()),
@@ -7413,7 +7414,25 @@ ready_log = "READY_BUS"
             Some(onyx_soul_agents::Value::Text("classic".into()))
         );
 
+        // The in-flight request keeps classic; the switch is queued for the next boundary.
         send(&mut host, &mut driver, "/harness guided");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+        assert_eq!(
+            host.graph().get(id, host.vocab().harness_pending),
+            Some(onyx_soul_agents::Value::Text("guided".into()))
+        );
+        let note = last_system_note(&host, id);
+        assert!(note.contains("Applies at the next turn boundary"), "{note}");
+        // Complete the current (classic) turn -> pending guided applies at the boundary.
+        let request = match host.graph().get(id, pending_attr) {
+            Some(onyx_soul_agents::Value::Int(n)) => u64::try_from(n).unwrap(),
+            other => panic!("pending request expected, got {other:?}"),
+        };
+        host.push(Reply::done(id, request, "done").to_event());
+        host.step(&mut driver);
         assert_eq!(
             host.graph().get(id, harness_attr),
             Some(onyx_soul_agents::Value::Text("guided".into()))
@@ -7422,9 +7441,6 @@ ready_log = "READY_BUS"
             host.graph().get(id, phase_attr),
             Some(onyx_soul_agents::Value::Text("localise".into()))
         );
-        // Simulate an agent that had already reached repair.
-        // (Write the graph attribute directly in the test; /harness guided
-        // below can be re-sent after switching away.)
         send(&mut host, &mut driver, "/harness");
         let note = last_system_note(&host, id);
         assert!(
@@ -7432,6 +7448,149 @@ ready_log = "READY_BUS"
             "{note}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_harness_requires_build_mode_and_rejects_plan_transitions() {
+        use onyx_soul_agents::GraphView;
+        use onyx_workspace::WorkspaceModeHandle;
+
+        let dir = env::temp_dir().join(format!(
+            "openonyx_harness_plan_gate_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut policy = WorkspacePolicy::new(&dir).unwrap();
+        policy.sandbox.mode = SandboxMode::WorkspaceWrite;
+        let tools = WorkspaceTools::new(policy);
+        let mode_handle = WorkspaceModeHandle::new(WorkspaceMode::Build);
+        let spawner = CommandSpawnerSystem::new(true)
+            .with_tools(tools)
+            .with_mode_handle(mode_handle.clone());
+        let (mut host, _ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, Some(Box::new(spawner))).unwrap();
+        let harness_attr = host.vocab().harness;
+        let pending_attr = host.vocab().pending;
+        let spec = make_spec("fix it", true, &[]).with_extra(
+            harness_attr,
+            onyx_soul_agents::Value::Text("classic".into()),
+        );
+        host.spawn(&spec);
+        let mut driver = HeadlessDriver::new();
+        host.step(&mut driver);
+        let id = host.agents()[0];
+        // Finish the first turn so the agent is Done and switches apply immediately.
+        let request = match host.graph().get(id, pending_attr) {
+            Some(onyx_soul_agents::Value::Int(n)) => u64::try_from(n).unwrap(),
+            other => panic!("pending request expected, got {other:?}"),
+        };
+        host.push(Reply::done(id, request, "done").to_event());
+        host.step(&mut driver);
+
+        let send = |host: &mut AgentHost, driver: &mut HeadlessDriver, cmd: &str| {
+            host.push(OnyxEvent::Ingress(IngressEvent::Command(cmd.into())));
+            host.step(driver);
+        };
+        let last_system_note = |host: &AgentHost, id: onyx_soul_agents::ConceptId| -> String {
+            host.view(id)
+                .memory
+                .into_iter()
+                .rev()
+                .find(|(k, _)| k == "system")
+                .map(|(_, t)| t)
+                .unwrap_or_default()
+        };
+
+        send(&mut host, &mut driver, "/mode plan");
+        assert_eq!(mode_handle.get(), WorkspaceMode::Plan);
+        send(&mut host, &mut driver, "/harness free");
+        let note = last_system_note(&host, id);
+        assert!(
+            note.contains("free") && note.contains("PLAN") && note.contains("shell_exec"),
+            "{note}"
+        );
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+        assert_eq!(mode_handle.get(), WorkspaceMode::Plan);
+
+        send(&mut host, &mut driver, "/mode build");
+        assert_eq!(mode_handle.get(), WorkspaceMode::Build);
+        send(&mut host, &mut driver, "/harness free");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("free".into()))
+        );
+        send(&mut host, &mut driver, "/mode plan");
+        let note = last_system_note(&host, id);
+        assert!(
+            note.contains("Rejected")
+                && note.contains("free")
+                && note.contains("PLAN")
+                && note.contains("shell_exec"),
+            "{note}"
+        );
+        assert_eq!(mode_handle.get(), WorkspaceMode::Build);
+        send(&mut host, &mut driver, "/harness classic");
+        assert_eq!(
+            host.graph().get(id, harness_attr),
+            Some(onyx_soul_agents::Value::Text("classic".into()))
+        );
+        send(&mut host, &mut driver, "/mode plan");
+        assert_eq!(mode_handle.get(), WorkspaceMode::Plan);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guided_validate_without_rules_reports_skipped_not_pass() {
+        let dir = env::temp_dir().join(format!(
+            "openonyx_guided_verify_skip_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let tools = WorkspaceTools::new(policy);
+        let (mut host, ws_vocab) =
+            session::build_host(1, AgentConfig::default(), None, None).unwrap();
+        let harness_attr = host.vocab().harness;
+        let phase_attr = host.vocab().phase;
+        let spec = make_spec("fix it", true, &[])
+            .with_extra(harness_attr, onyx_soul_agents::Value::Text("guided".into()))
+            .with_extra(phase_attr, onyx_soul_agents::Value::Text("validate".into()));
+        host.spawn(&spec);
+        let mut driver = WorkspaceToolBridge::new(host.vocab(), tools)
+            .with_mode(WorkspaceMode::Build)
+            .with_workspace_vocab(ws_vocab);
+        let mut done = false;
+        for _ in 0..12 {
+            host.step(&mut driver);
+            let id = host.agents()[0];
+            if host.agent_state(id) == Some(AgentState::Done) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "guided validate without rules must finish Done");
+        let id = host.agents()[0];
+        let result = host.result(id).unwrap_or_default();
+        assert!(result.contains("[verify: SKIPPED]"), "{result}");
+        assert!(!result.contains("[verify: PASS]"), "{result}");
+        let mem = host.view(id).memory;
+        assert!(
+            !mem.iter().any(|(_, t)| t.contains("[verify: PASS]")),
+            "no-rule verify must never claim PASS: {mem:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

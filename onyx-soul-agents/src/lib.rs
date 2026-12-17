@@ -57,9 +57,10 @@ pub use config::{AgentConfig, DEFAULT_PREFIX};
 pub use driver::{AgentDriver, AgentRequest};
 pub use graph::{AgentGraph, append_agent_memory, continue_agent};
 pub use harness::{
-    GUIDED_VERIFY_TOOL, GuidedPhase, HarnessMode, LOCALISE_ALLOWED_TOOLS, allowed_tools_in_phase,
-    apply_harness_set, harness_event_mode, harness_mode_of, harness_set_event, off_phase_error,
-    phase_of, tool_allowed_in_phase,
+    FREE_ALLOWED_TOOL, GUIDED_VERIFY_TOOL, GuidedPhase, HarnessMode, LOCALISE_ALLOWED_TOOLS,
+    allowed_tools_in_phase, apply_harness_set, apply_pending_harness_set, harness_event_mode,
+    harness_mode_of, harness_set_event, off_harness_error, off_phase_error, pending_harness_of,
+    phase_of, schedule_harness_set, tool_allowed_in_phase,
 };
 pub use headless::{HeadlessDriver, HeadlessHandle};
 pub use host::{AgentHost, Fingerprint, HostBuilder, MemStore};

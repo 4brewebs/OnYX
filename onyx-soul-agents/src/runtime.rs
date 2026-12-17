@@ -56,8 +56,8 @@ use onyx_core::{
 
 use crate::config::AgentConfig;
 use crate::harness::{
-    GUIDED_VERIFY_TOOL, GuidedPhase, HarnessMode, apply_harness_set, harness_event_mode,
-    harness_mode_of, off_phase_error, phase_of, tool_allowed_in_phase,
+    GUIDED_VERIFY_TOOL, GuidedPhase, HarnessMode, apply_pending_harness_set, harness_event_mode,
+    harness_mode_of, off_harness_error, phase_of, schedule_harness_set,
 };
 use crate::policy::{
     ApprovalPolicy, Decision, DefaultMemory, MemoryEntry, MemoryPolicy, NeverApprove,
@@ -189,7 +189,7 @@ impl OnyxSystem for AgentRuntime {
                 OnyxEvent::Domain(d) if d.kind == v.ev_harness_set => {
                     if let Some(agent) = d.subject {
                         if let Some(mode) = harness_event_mode(&v, &d.data) {
-                            apply_harness_set(&mut *ctx.graph, &v, agent, mode);
+                            schedule_harness_set(&mut *ctx.graph, &v, agent, mode);
                         }
                     }
                 }
@@ -490,14 +490,14 @@ impl Step<'_> {
             }
             Decision::Call { tool, args } => {
                 if self.has_tool(ctx, id, &tool) {
-                    if self.harness_mode(ctx, id) == HarnessMode::Guided {
-                        let phase = self.ensure_guided_phase(ctx, id);
-                        if !tool_allowed_in_phase(phase, &tool) {
-                            self.remember(ctx, id, "tool_error", &off_phase_error(phase, &tool));
-                            ctx.graph.set(id, v.pending, Value::Int(0));
-                            self.set_state(ctx, id, AgentState::Idle);
-                            return;
-                        }
+                    let mode = self.harness_mode(ctx, id);
+                    let phase =
+                        (mode == HarnessMode::Guided).then(|| self.ensure_guided_phase(ctx, id));
+                    if let Some(err) = off_harness_error(mode, phase, &tool) {
+                        self.remember(ctx, id, "tool_error", &err);
+                        ctx.graph.set(id, v.pending, Value::Int(0));
+                        self.set_state(ctx, id, AgentState::Idle);
+                        return;
                     }
                     let needs_approval = self.tool_requires_approval(ctx, id, &tool)
                         || self.approval.requires_approval(
@@ -654,8 +654,11 @@ impl Step<'_> {
                 let summary = text(&*ctx.graph, id, v.pending_args).unwrap_or_default();
                 self.clear_pending_approval(ctx, id);
                 self.remember(ctx, id, "observe", &r.payload);
+                let payload = r.payload.trim();
                 let result = if summary.trim().is_empty() {
-                    r.payload
+                    payload.to_string()
+                } else if payload.starts_with("[verify: SKIPPED]") {
+                    format!("{payload}\n\n{}", summary.trim())
                 } else {
                     summary
                 };
@@ -694,6 +697,12 @@ impl Step<'_> {
         let Some(state) = self.state_of(ctx, id) else {
             return;
         };
+        if matches!(
+            state,
+            AgentState::Idle | AgentState::Done | AgentState::Failed
+        ) {
+            apply_pending_harness_set(&mut *ctx.graph, v, id);
+        }
         match state {
             AgentState::Done
             | AgentState::Failed

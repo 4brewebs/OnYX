@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use onyx_soul_agents::{
     AgentSpec, AgentState, Attr, AttrRegistry, ConceptId, Ctx, GraphView, HarnessMode,
     IngressEvent, OnyxError, OnyxEvent, OnyxSystem, SystemEvent, Value, Vocab, append_agent_memory,
-    apply_harness_set, continue_agent, harness_set_event, spawn_event,
+    continue_agent, harness_set_event, pending_harness_of, schedule_harness_set, spawn_event,
 };
 use onyx_workspace::{
     RecordedLlmProfile, SproutSupervisor, WorkspaceMode, WorkspaceModeHandle, WorkspaceTools,
@@ -977,7 +977,7 @@ impl CommandSpawnerSystem {
             let current = graph_text(&*ctx.graph, root_id, v.harness);
             if current.as_deref() != Some(want_soul.as_str()) {
                 ctx.outbox.push(harness_set_event(v, root_id, want_soul));
-                apply_harness_set(ctx.graph, v, root_id, want_soul);
+                schedule_harness_set(ctx.graph, v, root_id, want_soul);
             }
             append_agent_memory(ctx.graph, v, root_id, "system", note, now);
         }
@@ -1394,6 +1394,32 @@ impl OnyxSystem for CommandSpawnerSystem {
                             },
                         };
 
+                        // `free` solo dispone de `shell_exec`, prohibido en modos
+                        // de solo lectura: rechazar el cambio antes de entrar en
+                        // un estado donde el agente no tiene ninguna tool posible.
+                        if !next_mode.allows_mutation() {
+                            if let Some(root_id) = find_latest_root_agent(&*ctx.graph, &v) {
+                                let current_harness = pending_harness_of(&*ctx.graph, &v, root_id)
+                                    .map(|m| m.as_str().to_string())
+                                    .or_else(|| graph_text(&*ctx.graph, root_id, v.harness))
+                                    .unwrap_or_else(|| "classic".to_string());
+                                if current_harness == "free" {
+                                    append_agent_memory(
+                                        ctx.graph,
+                                        &v,
+                                        root_id,
+                                        "system",
+                                        &format!(
+                                            "[/mode] Rejected: `free` harness requires `shell_exec`, but workspace mode `{}` is read-only; switch harness to `classic`/`guided` or stay in `BUILD`. Mode unchanged.",
+                                            next_mode.as_label()
+                                        ),
+                                        now,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
                         self.mode_handle.set(next_mode);
                         if let Some(wv) = self.ws_vocab {
                             set_workspace_mode(ctx.graph, &wv, next_mode);
@@ -1627,7 +1653,10 @@ impl OnyxSystem for CommandSpawnerSystem {
                                 };
                                 if mode == HarnessMode::Free {
                                     if let Some(tools) = &self.tools {
-                                        if let Err(err) = tools.policy().validate_harness("free") {
+                                        if let Err(err) = tools.policy().validate_harness_in_mode(
+                                            "free",
+                                            self.mode_handle.get(),
+                                        ) {
                                             self.llm_note(
                                                 ctx,
                                                 &v,
@@ -1641,7 +1670,7 @@ impl OnyxSystem for CommandSpawnerSystem {
                                     }
                                 }
                                 ctx.outbox.push(harness_set_event(&v, root_id, mode));
-                                apply_harness_set(ctx.graph, &v, root_id, mode);
+                                schedule_harness_set(ctx.graph, &v, root_id, mode);
                                 let phase_note = if mode == HarnessMode::Guided {
                                     let phase = graph_text(&*ctx.graph, root_id, v.phase)
                                         .unwrap_or_else(|| "localise".to_string());

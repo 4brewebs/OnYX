@@ -433,7 +433,41 @@ impl From<&RememberedLlmSelection> for LlmRememberedPublic {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LLM_STATE_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only RAII guard: redirects `load_remembered_llm` on this thread to a
+/// temporary file without mutating process-wide environment variables.
+#[cfg(test)]
+pub(crate) struct TestLlmStatePathGuard {
+    prev: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl Drop for TestLlmStatePathGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_LLM_STATE_PATH.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn use_test_llm_state_path(path: &Path) -> TestLlmStatePathGuard {
+    let prev = TEST_LLM_STATE_PATH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.replace(path.to_path_buf())
+    });
+    TestLlmStatePathGuard { prev }
+}
+
 pub(crate) fn user_llm_state_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_LLM_STATE_PATH.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
     if let Some(raw) = env::var_os("ONYX_LLM_STATE_PATH") {
         let p = PathBuf::from(raw);
         if !p.as_os_str().is_empty() {
@@ -441,7 +475,7 @@ pub(crate) fn user_llm_state_path() -> Option<PathBuf> {
         }
     }
     // Unit tests must never read/write the real user home state unless they
-    // explicitly opt in via `ONYX_LLM_STATE_PATH`.
+    // explicitly opt in via `ONYX_LLM_STATE_PATH` or the thread-local guard.
     if cfg!(test) {
         return None;
     }
@@ -475,9 +509,10 @@ pub(crate) fn save_remembered_llm_to_path(
 }
 
 pub(crate) fn save_remembered_llm(sel: &RememberedLlmSelection) -> Result<(), String> {
-    // Do not touch the real user profile from unit tests unless an explicit
-    // `ONYX_LLM_STATE_PATH` is provided.
-    if cfg!(test) && env::var_os("ONYX_LLM_STATE_PATH").is_none() {
+    // Unit tests never persist implicit remembered state (which could race
+    // with a test that points `ONYX_LLM_STATE_PATH` at a temporary file).
+    // Explicit path tests call `save_remembered_llm_to_path` directly.
+    if cfg!(test) {
         return Ok(());
     }
     let Some(path) = user_llm_state_path() else {
@@ -487,7 +522,7 @@ pub(crate) fn save_remembered_llm(sel: &RememberedLlmSelection) -> Result<(), St
 }
 
 pub(crate) fn clear_remembered_llm() {
-    if cfg!(test) && env::var_os("ONYX_LLM_STATE_PATH").is_none() {
+    if cfg!(test) {
         return;
     }
     if let Some(path) = user_llm_state_path() {
