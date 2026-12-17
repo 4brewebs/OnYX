@@ -33,6 +33,36 @@ pub const MIN_GIT_VERSION: (u32, u32, u32) = (2, 38, 0);
 
 const SUBAGENT_BRANCH_PREFIX: &str = "onyx/sub/";
 
+/// `FIX-91`: pathspecs `:(exclude,literal)<path>` para los ficheros del Control Plane
+/// **no versionados** (untracked) del working tree de `root`, de modo que el árbol base
+/// efímero de un subagente no los materialice (p. ej. `.env*`, `.onyx/vault/**`,
+/// `.onyx/config.toml` sin commitear) y un harness externo no pueda leer secretos del
+/// root. Los ficheros versionados se conservan (su delta sigue bloqueándose en el merge).
+fn untracked_control_plane_excludes(root: &Path) -> Result<Vec<String>, String> {
+    let mut cmd = git_cmd(root);
+    cmd.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to list untracked files for worktree base: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files --others failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut excludes = Vec::new();
+    for raw in out.stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(raw).replace('\\', "/");
+        if crate::policy::is_control_plane_rel_path(&rel) {
+            excludes.push(format!(":(exclude,literal){rel}"));
+        }
+    }
+    Ok(excludes)
+}
+
 /// Política de red aplicable al entorno de ejecución de un subagente (`SDD-09` §2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubagentNetworkPolicy {
@@ -302,11 +332,13 @@ impl WorktreeManager {
             ));
         }
 
-        let (base_commit, base_tree) = create_ephemeral_commit(
+        let cp_excludes = untracked_control_plane_excludes(&self.workspace_root)?;
+        let cp_exclude_refs: Vec<&str> = cp_excludes.iter().map(String::as_str).collect();
         let (base_commit, base_tree) = create_ephemeral_commit_excluding(
             &self.workspace_root,
             None,
             &format!("onyx-wt-base:{job_id}@t{spawn_tick}"),
+            &cp_exclude_refs,
         )?;
 
         let branch_name = format!("{SUBAGENT_BRANCH_PREFIX}{job_id}");
@@ -549,6 +581,10 @@ impl WorktreeManager {
             }
             let _ = self.prune_worktrees();
         }
+
+        // `FIX-96`: el HOME temporal del sandbox del harness (bajo el temp dir del host)
+        // deja de ser necesario al desmontar el worktree.
+        crate::sandbox::remove_sandbox_tmp_dir(&handle.worktree_path);
 
         let br_del = Command::new("git")
             .args(["branch", "-D", &handle.branch_name])
