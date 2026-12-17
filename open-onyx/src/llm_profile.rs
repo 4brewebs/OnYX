@@ -22,11 +22,88 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::anthropic::DEFAULT_ANTHROPIC_MODEL;
 use crate::context::{ModelPricing, ReasoningEffort};
 use crate::gemini::DEFAULT_GEMINI_MODEL;
 use crate::openai::DEFAULT_OPENAI_MODEL;
 use onyx_workspace::{LlmProfileConfig, RecordedLlmProfile};
+
+/// Known OpenAI-compatible endpoints (allowed to receive a key without the
+/// arbitrary custom-host opt-in).
+pub(crate) const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
+pub(crate) const OPENCODE_GO_API_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
+pub(crate) const OPENCODE_CONSOLE_API_BASE: &str = "https://opencode.ai/inference/openai/v1";
+
+/// Normalizes common OpenAI-compatible base URL spellings (OpenRouter origin,
+/// OpenCode Go/Console gateway paths) so a user can paste the base URL shown by
+/// the provider without knowing the exact `/v1` suffix.
+pub(crate) fn normalize_api_base(provider: LlmProvider, raw_url: &str) -> String {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if provider != LlmProvider::OpenAi {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "https://openrouter.ai" {
+        return OPENROUTER_API_BASE.to_string();
+    }
+    if lower == "https://opencode.ai/inference/go" {
+        return OPENCODE_GO_API_BASE.to_string();
+    }
+    if lower == "https://opencode.ai/inference" {
+        return OPENCODE_CONSOLE_API_BASE.to_string();
+    }
+    if lower == "https://opencode.ai/inference/go/v1" {
+        return OPENCODE_GO_API_BASE.to_string();
+    }
+    if lower == "https://opencode.ai/inference/v1" {
+        return OPENCODE_CONSOLE_API_BASE.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Environment variable candidates for the provider (and endpoint host, when
+/// the base URL identifies OpenRouter/OpenCode), in deterministic order.
+pub(crate) fn env_key_candidates(
+    provider: LlmProvider,
+    api_base: Option<&str>,
+) -> Vec<&'static str> {
+    match provider {
+        LlmProvider::Gemini => vec!["GEMINI_API_KEY", "ONYX_API_KEY"],
+        LlmProvider::Anthropic => vec!["ANTHROPIC_API_KEY", "ONYX_API_KEY"],
+        LlmProvider::OpenAi => {
+            let host = api_base
+                .map(|raw| {
+                    let normalized = normalize_api_base(provider, raw);
+                    api_base_host(&normalized).to_string()
+                })
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if host == "openrouter.ai" {
+                vec!["OPENROUTER_API_KEY", "ONYX_API_KEY"]
+            } else if host == "opencode.ai" {
+                vec!["OPENCODE_API_KEY", "ONYX_API_KEY"]
+            } else {
+                vec!["OPENAI_API_KEY", "ONYX_API_KEY"]
+            }
+        }
+    }
+}
+
+pub(crate) fn env_key_for_base(provider: LlmProvider, api_base: Option<&str>) -> Option<String> {
+    env_key_candidates(provider, api_base)
+        .iter()
+        .find_map(|name| env::var(*name).ok())
+        .filter(|k| !k.trim().is_empty())
+}
+
+pub(crate) fn key_env_hint(provider: LlmProvider, api_base: Option<&str>) -> &'static str {
+    env_key_candidates(provider, api_base)
+        .first()
+        .copied()
+        .unwrap_or("ONYX_API_KEY")
+}
 
 /// Proveedor LLM soportado por el harness (arranque y hot-swap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +265,10 @@ fn is_official_provider_host(provider: LlmProvider, host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     match provider {
         LlmProvider::Gemini => lower == "generativelanguage.googleapis.com",
-        LlmProvider::OpenAi => lower == "api.openai.com",
+        LlmProvider::OpenAi => matches!(
+            lower.as_str(),
+            "api.openai.com" | "openrouter.ai" | "opencode.ai"
+        ),
         LlmProvider::Anthropic => lower == "api.anthropic.com",
     }
 }
@@ -206,7 +286,8 @@ pub(crate) fn validate_api_base(
     has_api_key: bool,
     allow_custom_auth_host: bool,
 ) -> Result<String, String> {
-    let trimmed = raw_url.trim().trim_end_matches('/');
+    let normalized = normalize_api_base(provider, raw_url);
+    let trimmed = normalized.as_str();
     if trimmed.is_empty() {
         return Err("--api-base must not be empty".to_string());
     }
@@ -273,7 +354,7 @@ pub(crate) fn validate_api_base(
         ));
     }
 
-    Ok(trimmed.to_string())
+    Ok(normalized)
 }
 
 /// Snapshot **inmutable** del objetivo LLM activo, tomado en el momento del
@@ -317,6 +398,103 @@ pub(crate) struct LlmProfilePublicEntry {
     pub(crate) unavailable_reason: Option<String>,
 }
 
+/// Non-secret last-used LLM target persisted in `~/.onyx/llm_state.json` so the
+/// selector pre-fills the user's last choice across `chat`/`serve` runs. The
+/// API key is never stored (only the optional env var name hint).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RememberedLlmSelection {
+    pub(crate) profile_id: Option<String>,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) effort: Option<String>,
+    pub(crate) api_base: Option<String>,
+    pub(crate) api_key_env: Option<String>,
+}
+
+/// Public part of [`RememberedLlmSelection`] (never exposes `api_key_env`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct LlmRememberedPublic {
+    pub(crate) profile_id: Option<String>,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) effort: Option<String>,
+    pub(crate) api_base: Option<String>,
+}
+
+impl From<&RememberedLlmSelection> for LlmRememberedPublic {
+    fn from(r: &RememberedLlmSelection) -> Self {
+        Self {
+            profile_id: r.profile_id.clone(),
+            provider: r.provider.clone(),
+            model: r.model.clone(),
+            effort: r.effort.clone(),
+            api_base: r.api_base.clone(),
+        }
+    }
+}
+
+pub(crate) fn user_llm_state_path() -> Option<PathBuf> {
+    if let Some(raw) = env::var_os("ONYX_LLM_STATE_PATH") {
+        let p = PathBuf::from(raw);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    // Unit tests must never read/write the real user home state unless they
+    // explicitly opt in via `ONYX_LLM_STATE_PATH`.
+    if cfg!(test) {
+        return None;
+    }
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".onyx").join("llm_state.json"))
+}
+
+pub(crate) fn load_remembered_llm() -> Option<RememberedLlmSelection> {
+    let path = user_llm_state_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: RememberedLlmSelection = serde_json::from_str(&raw).ok()?;
+    if parsed.provider.trim().is_empty() && parsed.model.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+pub(crate) fn save_remembered_llm_to_path(
+    path: &Path,
+    sel: &RememberedLlmSelection,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+        }
+    }
+    let body = serde_json::to_string_pretty(sel)
+        .map_err(|e| format!("failed to serialize LLM state: {e}"))?;
+    fs::write(path, body).map_err(|e| format!("failed to write `{}`: {e}", path.display()))
+}
+
+pub(crate) fn save_remembered_llm(sel: &RememberedLlmSelection) -> Result<(), String> {
+    // Do not touch the real user profile from unit tests unless an explicit
+    // `ONYX_LLM_STATE_PATH` is provided.
+    if cfg!(test) && env::var_os("ONYX_LLM_STATE_PATH").is_none() {
+        return Ok(());
+    }
+    let Some(path) = user_llm_state_path() else {
+        return Ok(());
+    };
+    save_remembered_llm_to_path(&path, sel)
+}
+
+pub(crate) fn clear_remembered_llm() {
+    if cfg!(test) && env::var_os("ONYX_LLM_STATE_PATH").is_none() {
+        return;
+    }
+    if let Some(path) = user_llm_state_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Snapshot público de [`LlmProfileHandle`] para TUI/Web: **nunca** contiene
 /// `api_key` ni `api_key_env`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,6 +509,7 @@ pub(crate) struct LlmProfilesPublicState {
     pub(crate) is_local_endpoint: bool,
     pub(crate) profiles: Vec<LlmProfilePublicEntry>,
     pub(crate) available_providers: Vec<String>,
+    pub(crate) remembered: Option<LlmRememberedPublic>,
 }
 
 /// Petición de configuración interactiva de sesión (Web PWA / TUI).
@@ -377,6 +556,8 @@ struct LlmProfileEntry {
     pricing: Option<ModelPricing>,
     /// Base URL ya validada con [`validate_api_base`] en el registro.
     api_base: Option<String>,
+    /// Optional env-var name for the key (never exposed in public snapshots).
+    api_key_env: Option<String>,
     key_source: LlmKeySource,
     available: bool,
     unavailable_reason: Option<String>,
@@ -401,6 +582,8 @@ struct LlmRegistryState {
     configured: bool,
     entries: Vec<LlmProfileEntry>,
     active: LlmActiveState,
+    /// Last non-secret selection remembered across runs.
+    remembered: Option<RememberedLlmSelection>,
     /// API key del arranque CLI (para volver a `"default"` sin leer env).
     startup_key: String,
     allow_custom_auth_host: bool,
@@ -487,6 +670,7 @@ impl LlmProfileHandle {
                 api_key: String::new(),
                 api_base: None,
             },
+            remembered: load_remembered_llm(),
             startup_key: String::new(),
             allow_custom_auth_host,
             project_instructions: Arc::new(project_instructions),
@@ -508,10 +692,15 @@ impl LlmProfileHandle {
             .effort
             .as_deref()
             .and_then(|e| ReasoningEffort::parse(e).ok());
+        let is_local_base = provider == LlmProvider::OpenAi
+            && p.api_base.as_deref().is_some_and(|raw| {
+                let normalized = normalize_api_base(provider, raw);
+                is_loopback_host(api_base_host(&normalized))
+            });
         let key_source = match &p.api_key_env {
             Some(name) => LlmKeySource::Explicit(name.clone()),
             None => LlmKeySource::Fallback {
-                optional: provider == LlmProvider::OpenAi && p.api_base.is_some(),
+                optional: is_local_base,
             },
         };
         let key_present = match &key_source {
@@ -521,7 +710,7 @@ impl LlmProfileHandle {
                 env::var(name).ok().is_some_and(|k| !k.trim().is_empty())
             }
             LlmKeySource::Fallback { optional } => {
-                Self::env_key_for(provider).is_some() || *optional
+                env_key_for_base(provider, p.api_base.as_deref()).is_some() || *optional
             }
         };
         let (mut available, mut unavailable_reason, api_base) = if replay_mode {
@@ -553,7 +742,7 @@ impl LlmProfileHandle {
                 _ => Some(format!(
                     "no API key for provider `{}`: set `{}` or `ONYX_API_KEY` (or an explicit `api_key_env` on the profile)",
                     provider.as_str(),
-                    provider.api_key_env()
+                    key_env_hint(provider, p.api_base.as_deref())
                 )),
             };
         }
@@ -566,6 +755,7 @@ impl LlmProfileHandle {
             context_tokens: p.context_tokens,
             pricing: ModelPricing::from_profile(p.price_in, p.price_cached_in, p.price_out),
             api_base,
+            api_key_env: p.api_key_env.clone(),
             key_source,
             available,
             unavailable_reason,
@@ -587,6 +777,7 @@ impl LlmProfileHandle {
             context_tokens: cfg.context_tokens,
             pricing: cfg.pricing,
             api_base: cfg.api_base.clone(),
+            api_key_env: None,
             key_source: LlmKeySource::Startup,
             available: true,
             unavailable_reason: None,
@@ -645,6 +836,11 @@ impl LlmProfileHandle {
                 api_key: cfg.api_key.clone(),
                 api_base: cfg.api_base.clone(),
             },
+            remembered: if replay_mode {
+                None
+            } else {
+                load_remembered_llm()
+            },
             startup_key: cfg.api_key.clone(),
             allow_custom_auth_host,
             project_instructions: Arc::new(cfg.project_instructions.clone()),
@@ -662,6 +858,27 @@ impl LlmProfileHandle {
 
     fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    fn remember_active_state(st: &mut LlmRegistryState, api_key_env: Option<String>) {
+        let env_hint = api_key_env.or_else(|| {
+            st.remembered.as_ref().and_then(|prev| {
+                (prev.provider == st.active.provider.as_str()
+                    && prev.api_base == st.active.api_base)
+                    .then(|| prev.api_key_env.clone())
+                    .flatten()
+            })
+        });
+        let sel = RememberedLlmSelection {
+            profile_id: Some(st.active.profile_id.clone()),
+            provider: st.active.provider.as_str().to_string(),
+            model: st.active.model.clone(),
+            effort: st.active.effort.map(|e| e.as_str().to_string()),
+            api_base: st.active.api_base.clone(),
+            api_key_env: env_hint,
+        };
+        let _ = save_remembered_llm(&sel);
+        st.remembered = Some(sel);
     }
 
     /// `true` si algún cambio en caliente ha ocurrido desde el último
@@ -687,15 +904,17 @@ impl LlmProfileHandle {
                         entry.id
                     )
                 }),
-            LlmKeySource::Fallback { optional } => match Self::env_key_for(entry.provider) {
-                Some(k) => Ok(k),
-                None if *optional => Ok(String::new()),
-                None => Err(format!(
-                    "no API key for provider `{}`: set `{}` or `ONYX_API_KEY` (or an explicit `api_key_env` on the profile)",
-                    entry.provider.as_str(),
-                    entry.provider.api_key_env()
-                )),
-            },
+            LlmKeySource::Fallback { optional } => {
+                match env_key_for_base(entry.provider, entry.api_base.as_deref()) {
+                    Some(k) => Ok(k),
+                    None if *optional => Ok(String::new()),
+                    None => Err(format!(
+                        "no API key for provider `{}`: set `{}` or `ONYX_API_KEY` (or an explicit `api_key_env` on the profile)",
+                        entry.provider.as_str(),
+                        key_env_hint(entry.provider, entry.api_base.as_deref())
+                    )),
+                }
+            }
         }
     }
 
@@ -797,6 +1016,7 @@ impl LlmProfileHandle {
         } else {
             Self::resolve_entry_key(entry, &st.startup_key)?
         };
+        let entry_api_key_env = entry.api_key_env.clone();
         let next_active = LlmActiveState {
             profile_id: entry.id.clone(),
             provider: entry.provider,
@@ -811,6 +1031,7 @@ impl LlmProfileHandle {
         };
         st.active = next_active;
         st.configured = true;
+        Self::remember_active_state(&mut st, entry_api_key_env);
         self.mark_dirty();
         Ok(self.target_from(&st))
     }
@@ -847,6 +1068,14 @@ impl LlmProfileHandle {
         let mut st = self.state.lock().unwrap();
         let allow_custom = st.allow_custom_auth_host || req.allow_custom_auth_host;
 
+        let normalized_base = raw_base
+            .as_deref()
+            .map(|raw| normalize_api_base(req.provider, raw));
+        let local_base = req.provider == LlmProvider::OpenAi
+            && normalized_base
+                .as_deref()
+                .is_some_and(|base| is_loopback_host(api_base_host(base)));
+        let same_endpoint = normalized_base == st.active.api_base;
         let api_key = if let Some(k) = raw_key {
             k
         } else if let Some(env_name) = &raw_key_env {
@@ -861,22 +1090,23 @@ impl LlmProfileHandle {
                 })?
         } else if st.configured
             && st.active.provider == req.provider
+            && same_endpoint
             && !st.active.api_key.trim().is_empty()
         {
             st.active.api_key.clone()
-        } else if let Some(k) = Self::env_key_for(req.provider) {
+        } else if let Some(k) = env_key_for_base(req.provider, normalized_base.as_deref()) {
             k
-        } else if req.provider == LlmProvider::OpenAi && raw_base.is_some() {
+        } else if local_base {
             String::new()
         } else {
             return Err(format!(
                 "no API key for provider `{}`: provide a session API key (kept in RAM only) or set `{}` / `ONYX_API_KEY`",
                 req.provider.as_str(),
-                req.provider.api_key_env()
+                key_env_hint(req.provider, normalized_base.as_deref())
             ));
         };
 
-        let api_base = match raw_base {
+        let api_base = match normalized_base {
             Some(raw) => Some(validate_api_base(
                 req.provider,
                 &raw,
@@ -913,6 +1143,7 @@ impl LlmProfileHandle {
             api_key,
             api_base,
         };
+        Self::remember_active_state(&mut st, raw_key_env);
         self.mark_dirty();
         Ok(self.target_from(&st))
     }
@@ -944,6 +1175,10 @@ impl LlmProfileHandle {
         if st.entries.len() != before {
             if st.active.profile_id == id {
                 st.active.profile_id = "custom".to_string();
+            }
+            if st.remembered.as_ref().and_then(|r| r.profile_id.as_deref()) == Some(id) {
+                st.remembered = None;
+                clear_remembered_llm();
             }
             self.mark_dirty();
         }
@@ -977,6 +1212,7 @@ impl LlmProfileHandle {
             } else {
                 Self::resolve_entry_key(entry, &st.startup_key)?
             };
+            let entry_api_key_env = entry.api_key_env.clone();
             st.active = LlmActiveState {
                 profile_id: entry.id.clone(),
                 provider,
@@ -989,6 +1225,7 @@ impl LlmProfileHandle {
                 api_key,
                 api_base: entry.api_base.clone(),
             };
+            Self::remember_active_state(&mut st, entry_api_key_env);
         } else {
             let (api_key, base) = if st.replay_mode {
                 // 0 llamadas HTTP en replay: sin credenciales del entorno.
@@ -1029,6 +1266,7 @@ impl LlmProfileHandle {
                 api_key,
                 api_base,
             };
+            Self::remember_active_state(&mut st, None);
         }
         st.configured = true;
         self.mark_dirty();
@@ -1060,6 +1298,7 @@ impl LlmProfileHandle {
             st.active.context_tokens = None;
             st.active.pricing = None;
         }
+        Self::remember_active_state(&mut st, None);
         self.mark_dirty();
         Ok(self.target_from(&st))
     }
@@ -1076,6 +1315,7 @@ impl LlmProfileHandle {
         if !matches_preset {
             st.active.profile_id = "custom".to_string();
         }
+        Self::remember_active_state(&mut st, None);
         self.mark_dirty();
         self.target_from(&st)
     }
@@ -1152,6 +1392,7 @@ impl LlmProfileHandle {
             is_local_endpoint,
             profiles,
             available_providers,
+            remembered: st.remembered.as_ref().map(LlmRememberedPublic::from),
         }
     }
 }
@@ -1179,6 +1420,16 @@ pub(crate) fn validate_env_var_name(name: &str) -> Result<(), String> {
 pub(crate) fn user_global_config_path() -> Option<PathBuf> {
     let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".onyx").join("config.toml"))
+}
+
+/// Reads an existing profile block from a config file so save/update keeps
+/// optional metadata not exposed by a compact form (harness, limits, prices).
+pub(crate) fn existing_profile_metadata(path: &Path, id: &str) -> Option<LlmProfileConfig> {
+    let raw = fs::read_to_string(path).ok()?;
+    onyx_workspace::parse_llm_profiles_toml(&raw)
+        .ok()?
+        .into_iter()
+        .find(|p| p.id == id)
 }
 
 fn validate_profile_metadata(profile: &LlmProfileConfig) -> Result<(), String> {
@@ -1969,5 +2220,105 @@ mod tests {
         let back = handle.switch_profile("default").unwrap();
         assert_eq!(back.harness, LlmHarness::Classic);
         restore_test_env(key_env, saved);
+    }
+
+    #[test]
+    fn normalizes_opencode_and_openrouter_bases_and_resolves_env_hints() {
+        assert_eq!(
+            normalize_api_base(LlmProvider::OpenAi, "https://opencode.ai/inference/go"),
+            OPENCODE_GO_API_BASE
+        );
+        assert_eq!(
+            normalize_api_base(LlmProvider::OpenAi, "https://opencode.ai/inference"),
+            OPENCODE_CONSOLE_API_BASE
+        );
+        assert_eq!(
+            normalize_api_base(LlmProvider::OpenAi, "https://openrouter.ai"),
+            OPENROUTER_API_BASE
+        );
+        assert_eq!(
+            env_key_candidates(LlmProvider::OpenAi, Some(OPENROUTER_API_BASE)),
+            vec!["OPENROUTER_API_KEY", "ONYX_API_KEY"]
+        );
+        assert_eq!(
+            env_key_candidates(LlmProvider::OpenAi, Some(OPENCODE_GO_API_BASE)),
+            vec!["OPENCODE_API_KEY", "ONYX_API_KEY"]
+        );
+    }
+
+    #[test]
+    fn remembered_selection_round_trips_without_secrets_and_is_exposed_publicly() {
+        let dir = env::temp_dir().join(format!(
+            "openonyx_llm_state_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("llm_state.json");
+        let sel = RememberedLlmSelection {
+            profile_id: Some("custom".to_string()),
+            provider: "openai".to_string(),
+            model: "kimi-k3".to_string(),
+            effort: Some("high".to_string()),
+            api_base: Some(OPENCODE_GO_API_BASE.to_string()),
+            api_key_env: Some("OPENCODE_API_KEY".to_string()),
+        };
+        save_remembered_llm_to_path(&path, &sel).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("kimi-k3"), "{raw}");
+        assert!(!raw.contains("sk-"), "state must not contain key material");
+        let parsed: RememberedLlmSelection = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, sel);
+        let public = LlmRememberedPublic::from(&parsed);
+        assert_eq!(public.model, "kimi-k3");
+        assert!(
+            !serde_json::to_string(&public)
+                .unwrap()
+                .contains("OPENCODE_API_KEY"),
+            "public remembered selection must not leak env var names"
+        );
+
+        // Handle remembers successful configurations and exposes the public part.
+        let handle = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        assert!(!handle.is_configured());
+        let target = handle
+            .configure_session_target(SessionLlmSetup {
+                provider: LlmProvider::OpenAi,
+                model: "kimi-k3".to_string(),
+                effort: Some(ReasoningEffort::High),
+                thinking_budget: None,
+                api_base: Some("https://opencode.ai/inference/go".to_string()),
+                api_key: Some("oc_sk_test_key".to_string()),
+                api_key_env: Some("OPENCODE_API_KEY".to_string()),
+                allow_custom_auth_host: false,
+                profile_id: None,
+            })
+            .unwrap();
+        assert_eq!(target.model, "kimi-k3");
+        assert_eq!(target.api_base.as_deref(), Some(OPENCODE_GO_API_BASE));
+        let snap = handle.public_snapshot();
+        let remembered = snap.remembered.clone().expect("remembered selection");
+        assert_eq!(remembered.provider, "openai");
+        assert_eq!(remembered.model, "kimi-k3");
+        assert_eq!(remembered.api_base.as_deref(), Some(OPENCODE_GO_API_BASE));
+        assert!(
+            !format!("{snap:?}").contains("oc_sk_test_key"),
+            "public snapshot must never contain the session key"
+        );
+
+        // Local Ollama profile can start without a key.
+        let mut local = profile_cfg("local", "openai", "qwen2.5-coder:14b", None, None);
+        local.api_base = Some("http://127.0.0.1:11434/v1".to_string());
+        let startup = startup_cfg(LlmProvider::Gemini, DEFAULT_GEMINI_MODEL, None);
+        let h = LlmProfileHandle::new(&startup, &[local], false);
+        assert_eq!(
+            h.switch_profile("local").unwrap().model,
+            "qwen2.5-coder:14b"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

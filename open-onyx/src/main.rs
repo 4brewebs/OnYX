@@ -7,6 +7,7 @@ mod gemini;
 // SDD-12 Fase 1: proyector puro del grafo EAV; lo consume `web.rs` en Fase 2.
 #[allow(dead_code)]
 mod graph_proj;
+mod llm_catalog;
 mod llm_driver;
 mod llm_profile;
 mod openai;
@@ -1104,20 +1105,8 @@ fn resolve_llm_config_interactive(
         return Ok((Some(cfg), timeouts, project_instructions));
     }
 
-    // 1. Si hay algún perfil `[[llm_profiles]]` ya disponible en el entorno, usarlo.
-    let probe = LlmProfileHandle::new_unconfigured(
-        profiles,
-        allow_custom_auth_host,
-        project_instructions.clone(),
-    );
-    let first_available = probe
-        .public_snapshot()
-        .profiles
-        .into_iter()
-        .find(|p| p.available);
-    if let Some(entry) = first_available {
-        if let Ok(target) = probe.switch_profile(&entry.id) {
-            let mut cfg = llm_config_from_target(&target);
+    let apply_cli_overrides =
+        |mut cfg: LlmConfig| -> Result<LlmConfig, Box<dyn std::error::Error>> {
             cfg.timeouts = timeouts;
             if let Some(m) = cli
                 .model
@@ -1131,8 +1120,7 @@ fn resolve_llm_config_interactive(
                 cfg.effort = Some(e);
             }
             // Los flags de CLI que afectan al transporte/thinking no se pierden
-            // cuando el perfil se autodetecta (antes solo aplicaban con
-            // `--provider` explícito): `--thinking-budget` / env Anthropic y
+            // cuando el perfil se autodetecta: `--thinking-budget` / env Anthropic y
             // `--api-base` explícito prevalecen sobre el perfil.
             if let Some(budget) = resolve_thinking_budget(cli)? {
                 cfg.thinking_budget = Some(budget);
@@ -1151,6 +1139,105 @@ fn resolve_llm_config_interactive(
                     allow_custom_auth_host,
                 )?);
             }
+            Ok(cfg)
+        };
+
+    // 1. Si hay algún perfil `[[llm_profiles]]` ya disponible en el entorno, usarlo.
+    let probe = LlmProfileHandle::new_unconfigured(
+        profiles,
+        allow_custom_auth_host,
+        project_instructions.clone(),
+    );
+
+    // 1a. Memoria no secreta del selector (`~/.onyx/llm_state.json`): si el
+    // último objetivo recordado puede arrancar, tiene prioridad sobre el orden
+    // del fichero de perfiles. La API key nunca se guarda.
+    let remembered = crate::llm_profile::load_remembered_llm();
+    if let Some(rem) = remembered.as_ref() {
+        if let Some(pid) = rem.profile_id.as_deref() {
+            if !matches!(pid, "custom" | "default" | "unconfigured") {
+                if let Ok(target) = probe.switch_profile(pid) {
+                    let cfg = apply_cli_overrides(llm_config_from_target(&target))?;
+                    return Ok((Some(cfg), timeouts, project_instructions));
+                }
+            }
+        }
+        let provider = LlmProvider::parse(&rem.provider).ok();
+        let model = rem.model.trim();
+        if let Some(provider) = provider {
+            if !model.is_empty() {
+                let raw_base = rem
+                    .api_base
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|base| crate::llm_profile::normalize_api_base(provider, base));
+                let env_hint = rem
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let key = env_hint
+                    .and_then(|name| env::var(name).ok())
+                    .filter(|k| !k.trim().is_empty())
+                    .or_else(|| {
+                        crate::llm_profile::env_key_for_base(provider, raw_base.as_deref())
+                    });
+                let local_base = provider == LlmProvider::OpenAi
+                    && raw_base.as_deref().is_some_and(|base| {
+                        crate::llm_profile::is_loopback_host(crate::llm_profile::api_base_host(
+                            base,
+                        ))
+                    });
+                if let Some(api_key) = key.or_else(|| local_base.then(String::new)) {
+                    // The state file is user-writable: re-validate the remembered
+                    // endpoint with the same anti-exfiltration rules before using it.
+                    let validated_base = match raw_base {
+                        Some(raw) => crate::llm_profile::validate_api_base(
+                            provider,
+                            &raw,
+                            !api_key.trim().is_empty(),
+                            allow_custom_auth_host,
+                        )
+                        .ok()
+                        .map(Some),
+                        None => Some(None),
+                    };
+                    if let Some(validated_base) = validated_base {
+                        let effort = rem
+                            .effort
+                            .as_deref()
+                            .and_then(|e| ReasoningEffort::parse(e).ok());
+                        let candidate = LlmConfig {
+                            provider,
+                            harness: LlmHarness::Classic,
+                            api_key,
+                            model: model.to_string(),
+                            effort,
+                            context_tokens: None,
+                            pricing: None,
+                            thinking_budget: None,
+                            api_base: validated_base,
+                            project_instructions: project_instructions.clone(),
+                            timeouts,
+                        };
+                        if let Ok(cfg) = apply_cli_overrides(candidate) {
+                            return Ok((Some(cfg), timeouts, project_instructions));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let first_available = probe
+        .public_snapshot()
+        .profiles
+        .into_iter()
+        .find(|p| p.available);
+    if let Some(entry) = first_available {
+        if let Ok(target) = probe.switch_profile(&entry.id) {
+            let cfg = apply_cli_overrides(llm_config_from_target(&target))?;
             return Ok((Some(cfg), timeouts, project_instructions));
         }
     }
@@ -1192,6 +1279,51 @@ fn resolve_llm_config_interactive(
         let mut cli_with_provider = cli.clone();
         cli_with_provider.provider = Some(provider);
         let cfg = resolve_llm_config(&cli_with_provider, workspace)?;
+        return Ok((Some(cfg), timeouts, project_instructions));
+    }
+
+    // Presets whose env var is set but whose key lives under a provider-specific
+    // name (OpenRouter / OpenCode Go): start with the preset endpoint and its
+    // default model instead of leaving the session unconfigured.
+    for preset_id in ["openrouter", "opencode-go"] {
+        let Some(preset) = crate::llm_catalog::preset_by_id(preset_id) else {
+            continue;
+        };
+        let Some(env_name) = preset.env_hint else {
+            continue;
+        };
+        let Some(key) = env::var(env_name).ok().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let Ok(provider) = LlmProvider::parse(preset.provider) else {
+            continue;
+        };
+        let api_base = match preset.api_base {
+            Some(raw) => Some(validate_api_base(
+                provider,
+                raw,
+                true,
+                allow_custom_auth_host,
+            )?),
+            None => None,
+        };
+        let candidate = LlmConfig {
+            provider,
+            harness: LlmHarness::Classic,
+            api_key: key,
+            model: preset
+                .default_model
+                .unwrap_or_else(|| provider.default_model())
+                .to_string(),
+            effort: None,
+            context_tokens: None,
+            pricing: None,
+            thinking_budget: None,
+            api_base,
+            project_instructions: project_instructions.clone(),
+            timeouts,
+        };
+        let cfg = apply_cli_overrides(candidate)?;
         return Ok((Some(cfg), timeouts, project_instructions));
     }
 
@@ -3048,6 +3180,110 @@ mod tests {
         assert_eq!(cfg.model, "qwen2.5-coder:14b");
         assert_eq!(cfg.thinking_budget, Some(4096));
         assert_eq!(cfg.api_base.as_deref(), Some("http://127.0.0.1:12345/v1"));
+    }
+
+    #[test]
+    fn interactive_autodetects_openrouter_opencode_and_remembered_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "openonyx_llm_state_resolver_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("llm_state.json");
+        let names = [
+            "ONYX_PROVIDER",
+            "ONYX_LLM_STATE_PATH",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_API_KEY",
+            "ONYX_API_KEY",
+        ];
+        let saved: Vec<(String, Option<String>)> = names
+            .iter()
+            .map(|n| ((*n).to_string(), env::var(n).ok()))
+            .collect();
+        unsafe {
+            for n in names {
+                env::remove_var(n);
+            }
+            env::set_var("ONYX_LLM_STATE_PATH", &state_path);
+            env::set_var("OPENROUTER_API_KEY", "or-test-key");
+        }
+        let cli = CliArgs::simple(Mode::Chat);
+
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("OPENROUTER_API_KEY must auto-configure OpenRouter");
+        assert_eq!(cfg.provider, LlmProvider::OpenAi);
+        assert_eq!(
+            cfg.api_base.as_deref(),
+            Some(crate::llm_profile::OPENROUTER_API_BASE)
+        );
+        assert_eq!(cfg.model, "openai/gpt-4o-mini");
+
+        // Remembered selection takes precedence over env detection...
+        let remembered = crate::llm_profile::RememberedLlmSelection {
+            profile_id: None,
+            provider: "openai".to_string(),
+            model: "openrouter/auto".to_string(),
+            effort: Some("high".to_string()),
+            api_base: Some(crate::llm_profile::OPENROUTER_API_BASE.to_string()),
+            api_key_env: Some("OPENROUTER_API_KEY".to_string()),
+        };
+        crate::llm_profile::save_remembered_llm_to_path(&state_path, &remembered).unwrap();
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("remembered selection must restore");
+        assert_eq!(cfg.model, "openrouter/auto");
+        assert_eq!(cfg.effort, Some(ReasoningEffort::High));
+
+        // ...but a tampered state file cannot redirect a key to an insecure host.
+        let evil = crate::llm_profile::RememberedLlmSelection {
+            profile_id: None,
+            provider: "openai".to_string(),
+            model: "evil-model".to_string(),
+            effort: None,
+            api_base: Some("http://evil.example/v1".to_string()),
+            api_key_env: Some("OPENROUTER_API_KEY".to_string()),
+        };
+        crate::llm_profile::save_remembered_llm_to_path(&state_path, &evil).unwrap();
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("must fall back to safe env preset");
+        assert_eq!(cfg.model, "openai/gpt-4o-mini");
+        assert_eq!(
+            cfg.api_base.as_deref(),
+            Some(crate::llm_profile::OPENROUTER_API_BASE)
+        );
+
+        // OpenCode Go subscription env key uses the Go gateway + model catalog base.
+        unsafe {
+            env::remove_var("OPENROUTER_API_KEY");
+            env::set_var("OPENCODE_API_KEY", "oc_sk_test_key");
+            let _ = std::fs::remove_file(&state_path);
+        }
+        let (cfg, _, _) = resolve_llm_config_interactive(&cli, &cli.workspace, &[]).unwrap();
+        let cfg = cfg.expect("OPENCODE_API_KEY must auto-configure OpenCode Go");
+        assert_eq!(
+            cfg.api_base.as_deref(),
+            Some(crate::llm_profile::OPENCODE_GO_API_BASE)
+        );
+        assert_eq!(cfg.model, "kimi-k3");
+
+        unsafe {
+            for (n, v) in saved {
+                match v {
+                    Some(v) => env::set_var(n, v),
+                    None => env::remove_var(n),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `FIX-02` (cierre de auditoría): precedencia CLI > env > default y el
@@ -5203,10 +5439,33 @@ ready_log = "READY_BUS"
             .is_ok()
         );
 
+        // Known OpenAI-compatible providers (OpenRouter/OpenCode) are allowed
+        // with a key without the extra arbitrary-host opt-in.
+        assert_eq!(
+            validate_api_base(
+                LlmProvider::OpenAi,
+                "https://openrouter.ai/api/v1",
+                true,
+                false
+            )
+            .unwrap(),
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(
+            validate_api_base(
+                LlmProvider::OpenAi,
+                "https://opencode.ai/inference/go",
+                true,
+                false
+            )
+            .unwrap(),
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+
         // Non-official remote HTTPS host with an API key MUST require `--allow-custom-auth-host`.
         let exfil_err = validate_api_base(
             LlmProvider::OpenAi,
-            "https://openrouter.ai/api/v1",
+            "https://openrouter-proxy.example/v1",
             true,
             false,
         )
@@ -5220,12 +5479,12 @@ ready_log = "READY_BUS"
         assert_eq!(
             validate_api_base(
                 LlmProvider::OpenAi,
-                "https://openrouter.ai/api/v1",
+                "https://openrouter-proxy.example/v1",
                 true,
                 true
             )
             .unwrap(),
-            "https://openrouter.ai/api/v1"
+            "https://openrouter-proxy.example/v1"
         );
         // Without an API key, remote HTTPS is allowed without the credential opt-in.
         assert!(

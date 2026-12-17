@@ -72,6 +72,10 @@
     llmAllowCustomHost: document.getElementById('llm-allow-custom-host'),
     llmProfileIdInput: document.getElementById('llm-profile-id-input'),
     llmApiKeyEnvInput: document.getElementById('llm-api-key-env-input'),
+    llmFetchModels: document.getElementById('llm-fetch-models'),
+    llmModelOptions: document.getElementById('llm-model-options'),
+    llmEnvReady: document.getElementById('llm-env-ready'),
+    llmPresetNotes: document.getElementById('llm-preset-notes'),
     llmModalStatus: document.getElementById('llm-modal-status'),
     modeBtn: document.getElementById('mode-btn'),
     sandboxPill: document.getElementById('sandbox-pill'),
@@ -1440,7 +1444,151 @@
   // Session API keys go strictly to POST /api/v1/llm/config (RAM only, never
   // through /api/v1/command, never persisted to disk, never returned in state).
   let llmProfilesKey = '';
+  let llmPresetsKey = '';
   let llmAutoOpenedOnce = false;
+  let llmFetchedModels = [];
+
+  const DEFAULT_LLM_PRESETS = [
+    { id: 'gemini', label: 'Gemini (Google AI Studio)', provider: 'gemini', api_base: null, default_model: 'gemini-2.5-pro', env_hint: 'GEMINI_API_KEY', requires_key: true, list_models: true, notes: 'API key from Google AI Studio (not a Google One subscription).' },
+    { id: 'openai', label: 'OpenAI API', provider: 'openai', api_base: null, default_model: 'gpt-4o', env_hint: 'OPENAI_API_KEY', requires_key: true, list_models: true, notes: 'Official OpenAI API endpoint.' },
+    { id: 'anthropic', label: 'Anthropic API', provider: 'anthropic', api_base: null, default_model: 'claude-sonnet-4-5', env_hint: 'ANTHROPIC_API_KEY', requires_key: true, list_models: true, notes: 'Native Anthropic Messages API key.' },
+    { id: 'openrouter', label: 'OpenRouter', provider: 'openai', api_base: 'https://openrouter.ai/api/v1', default_model: 'openai/gpt-4o-mini', env_hint: 'OPENROUTER_API_KEY', requires_key: true, list_models: true, notes: 'OpenAI-compatible gateway; fetch the catalog after entering your OpenRouter key.' },
+    { id: 'opencode-go', label: 'OpenCode Go (subscription)', provider: 'openai', api_base: 'https://opencode.ai/inference/go/openai/v1', default_model: 'kimi-k3', env_hint: 'OPENCODE_API_KEY', requires_key: true, list_models: true, notes: 'Console personal key (oc_sk_...) from a workspace with an active Go plan; lists the Go model catalog.' },
+    { id: 'opencode-console', label: 'OpenCode Console (pay-as-you-go)', provider: 'openai', api_base: 'https://opencode.ai/inference/openai/v1', default_model: 'gpt-5.3-codex', env_hint: 'OPENCODE_API_KEY', requires_key: true, list_models: true, notes: 'OpenCode Console gateway with workspace credits.' },
+    { id: 'ollama', label: 'Ollama (local)', provider: 'openai', api_base: 'http://127.0.0.1:11434/v1', default_model: 'qwen2.5-coder:14b', env_hint: null, requires_key: false, list_models: true, notes: 'Local Ollama server; no API key required.' },
+    { id: 'custom-openai', label: 'OpenAI-compatible (custom endpoint)', provider: 'openai', api_base: null, default_model: 'gpt-4o', env_hint: null, requires_key: false, list_models: true, notes: 'Any OpenAI-compatible endpoint (vLLM, LM Studio, proxy). Remote non-official hosts require custom-host opt-in.' },
+  ];
+
+  function llmPresetsOf(s) {
+    return s && Array.isArray(s.llm_presets) && s.llm_presets.length
+      ? s.llm_presets
+      : DEFAULT_LLM_PRESETS;
+  }
+
+  function llmPresetById(s, id) {
+    return llmPresetsOf(s).find((p) => p.id === id) || null;
+  }
+
+  function llmSelectedPreset(s) {
+    const selected = dom.llmProviderSelect ? dom.llmProviderSelect.value : '';
+    return llmPresetById(s, selected);
+  }
+
+  function llmPresetFor(s, provider, apiBase) {
+    const target = (apiBase || '').trim().replace(/\/+$/, '');
+    const normalized = (b) => {
+      const v = (b || '').trim().replace(/\/+$/, '');
+      if (v === 'https://opencode.ai/inference/go' || v === 'https://opencode.ai/inference/go/v1') {
+        return 'https://opencode.ai/inference/go/openai/v1';
+      }
+      if (v === 'https://opencode.ai/inference' || v === 'https://opencode.ai/inference/v1') {
+        return 'https://opencode.ai/inference/openai/v1';
+      }
+      if (v === 'https://openrouter.ai') return 'https://openrouter.ai/api/v1';
+      return v;
+    };
+    const defaultBases = {
+      gemini: 'https://generativelanguage.googleapis.com/v1beta',
+      openai: 'https://api.openai.com/v1',
+      anthropic: 'https://api.anthropic.com/v1',
+    };
+    let wantBase = normalized(target);
+    if (wantBase && defaultBases[provider] && wantBase === defaultBases[provider]) {
+      wantBase = '';
+    }
+    const byBase = llmPresetsOf(s).find(
+      (p) => p.provider === provider && normalized(p.api_base) === wantBase &&
+        (wantBase || p.id === provider || p.id === 'custom-openai')
+    );
+    if (byBase) return byBase;
+    if (provider === 'openai' && wantBase) {
+      return llmPresetsOf(s).find((p) => p.id === 'custom-openai') || null;
+    }
+    return (
+      llmPresetsOf(s).find((p) => p.provider === provider && !p.api_base) ||
+      llmPresetsOf(s).find((p) => p.provider === provider) ||
+      null
+    );
+  }
+
+  function llmPresetsKeyOf(s) {
+    return llmPresetsOf(s)
+      .map((p) => `${p.id}|${p.label}|${p.provider}|${p.api_base || ''}|${p.default_model || ''}|${p.env_hint || ''}|${p.available ? 1 : 0}`)
+      .join(';');
+  }
+
+  function syncLlmPresetSelect(s, preferredId) {
+    if (!dom.llmProviderSelect) return;
+    const presets = llmPresetsOf(s);
+    const current = preferredId || dom.llmProviderSelect.value;
+    dom.llmProviderSelect.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'Select provider or preset…';
+    dom.llmProviderSelect.append(placeholder);
+    for (const p of presets) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent =
+        `${p.label}${p.provider !== p.id ? ` · ${p.provider}` : ''}${p.available ? ' · env ready' : ''}`;
+      dom.llmProviderSelect.append(opt);
+    }
+    const pick = presets.some((p) => p.id === current) ? current : '';
+    dom.llmProviderSelect.value = pick;
+    llmPresetsKey = llmPresetsKeyOf(s);
+  }
+
+  function clearLlmFetchedModels() {
+    llmFetchedModels = [];
+    if (dom.llmModelOptions) dom.llmModelOptions.replaceChildren();
+  }
+
+  function syncLlmPresetNotes(s) {
+    const p = llmSelectedPreset(s);
+    if (dom.llmPresetNotes) {
+      dom.llmPresetNotes.textContent = p
+        ? `${p.notes || ''}${p.env_hint ? ` Env var: ${p.env_hint}.` : ''}`
+        : '';
+    }
+    if (dom.llmApiKeyInput && p) {
+      dom.llmApiKeyInput.placeholder = p.requires_key
+        ? (p.env_hint ? `Leave empty to use ${p.env_hint}, or enter a session key (RAM only)` : 'Enter a session key (RAM only)')
+        : 'Leave empty (no key needed for local endpoints)';
+    }
+    if (dom.llmApiKeyEnvInput && p) {
+      dom.llmApiKeyEnvInput.placeholder =
+        p.env_hint
+          ? `${p.env_hint} (leave empty to auto-detect)`
+          : 'e.g. OPENAI_API_KEY (name only, optional)';
+    }
+  }
+
+  function applyLlmPresetToForm(s, preset, presetChanged) {
+    if (!preset) {
+      syncLlmPresetNotes(s);
+      return;
+    }
+    dom.llmProviderSelect.value = preset.id;
+    if (presetChanged) {
+      if (dom.llmApiBaseInput) dom.llmApiBaseInput.value = preset.api_base || '';
+      if (dom.llmModelInput) dom.llmModelInput.value = preset.default_model || '';
+      if (dom.llmApiKeyEnvInput) dom.llmApiKeyEnvInput.value = '';
+      if (dom.llmAllowCustomHost) dom.llmAllowCustomHost.checked = false;
+      if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+      clearLlmFetchedModels();
+    }
+    syncLlmPresetNotes(s);
+  }
+
+  async function refreshStateFromServer() {
+    try {
+      const res = await fetch('/api/v1/state', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const next = await res.json();
+      state = next;
+      renderState(next);
+    } catch (_) {}
+  }
 
   function llmProfilesKeyOf(s) {
     const p = Array.isArray(s.profiles) ? s.profiles : [];
@@ -1469,7 +1617,26 @@
     return data;
   }
 
+  function renderLlmEnvReady(s) {
+    if (!dom.llmEnvReady) return;
+    const presets = llmPresetsOf(s);
+    const ready = presets.filter((p) => p.available && p.env_hint);
+    if (ready.length) {
+      dom.llmEnvReady.textContent =
+        `Environment ready: ${ready.map((p) => `${p.id} (${p.env_hint})`).join(', ')}. ` +
+        'Select a preset or a registered profile, then Apply.';
+    } else if (Array.isArray(s.available_providers) && s.available_providers.length) {
+      dom.llmEnvReady.textContent =
+        `Providers available in this environment: ${s.available_providers.join(', ')}. ` +
+        'Leave the session key empty to use their environment variables.';
+    } else {
+      dom.llmEnvReady.textContent =
+        'No provider API keys detected in the environment. Enter a RAM-only session key, or choose Ollama (local).';
+    }
+  }
+
   function renderLlmProfiles(s) {
+    renderLlmEnvReady(s);
     const key = llmProfilesKeyOf(s);
     if (key === llmProfilesKey) return;
     llmProfilesKey = key;
@@ -1480,7 +1647,7 @@
       empty.className = 'dialog-sub';
       empty.textContent =
         s.llm_configured === false
-          ? 'No profiles registered yet. Configure a provider below or save a reusable profile.'
+          ? 'No profiles registered yet. Pick a provider preset below or save a reusable profile.'
           : 'No registered profiles — using the active session target.';
       dom.llmProfileList.append(empty);
       return;
@@ -1495,7 +1662,7 @@
       if (p.id === s.profile_id && s.llm_configured !== false) btn.classList.add('is-focused');
       const title = document.createElement('span');
       title.className = 'agent-row-title';
-      title.textContent = p.id + (p.available ? '' : ' (needs key)');
+      title.textContent = p.id + (p.available ? ' · ready' : ' · needs key');
       const meta = document.createElement('span');
       meta.className = 'agent-row-goal';
       meta.textContent =
@@ -1504,20 +1671,27 @@
       if (!p.available) {
         btn.title = (p.unavailable_reason || 'Needs API key') + ' — click to load into form';
         btn.addEventListener('click', () => {
-          dom.llmProviderSelect.value = p.provider || '';
-          dom.llmModelInput.value = p.model || '';
-          dom.llmEffortSelect.value = p.effort || 'auto';
+          const preset = llmPresetFor(s, p.provider, p.api_base);
+          syncLlmPresetSelect(s, preset ? preset.id : p.provider);
+          if (preset) applyLlmPresetToForm(s, preset, false);
+          if (dom.llmModelInput) dom.llmModelInput.value = p.model || '';
+          if (dom.llmEffortSelect) dom.llmEffortSelect.value = p.effort || 'auto';
           if (dom.llmApiBaseInput) dom.llmApiBaseInput.value = p.api_base || '';
           if (dom.llmProfileIdInput) dom.llmProfileIdInput.value = p.id || '';
+          if (dom.llmApiKeyEnvInput) dom.llmApiKeyEnvInput.value = '';
+          if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+          clearLlmFetchedModels();
+          syncLlmPresetNotes(s);
           dom.llmModalStatus.textContent =
-            'Loaded profile into form. Enter a session API key (RAM only) and click Apply.';
+            'Loaded profile into form. Enter a session API key (RAM only) or set its env var, then click Apply.';
           if (dom.llmApiKeyInput) dom.llmApiKeyInput.focus();
         });
       } else {
         btn.addEventListener('click', () => {
           dom.llmModalStatus.textContent = '';
           postLlmConfig({ action: 'select_profile', profile_id: p.id })
-            .then(() => {
+            .then(async () => {
+              await refreshStateFromServer();
               if (dom.llmModal.open) dom.llmModal.close();
             })
             .catch((err) => {
@@ -1536,8 +1710,10 @@
         delBtn.textContent = '✕';
         delBtn.addEventListener('click', () => {
           postLlmConfig({ action: 'delete_profile', profile_id: p.id })
-            .then(() => {
+            .then(async () => {
+              llmProfilesKey = '';
               dom.llmModalStatus.textContent = `Removed profile ${p.id}.`;
+              await refreshStateFromServer();
             })
             .catch((err) => {
               dom.llmModalStatus.textContent = err.message;
@@ -1551,24 +1727,50 @@
 
   function syncLlmProviderAvailability() {
     // All providers remain selectable so users can supply a RAM-only session key or local endpoint.
+    if (!dom.llmProviderSelect) return;
     for (const opt of dom.llmProviderSelect.options) {
       opt.disabled = false;
     }
   }
 
   function populateLlmModalInputs(s) {
-    dom.llmProviderSelect.value = s.llm_configured === false ? '' : (s.provider || '');
-    dom.llmEffortSelect.value = s.effort || 'auto';
-    dom.llmModelInput.value = s.llm_configured === false ? '' : (s.model || '');
-    if (dom.llmApiBaseInput) dom.llmApiBaseInput.value = s.llm_api_base || '';
+    const isConfigured = s.llm_configured !== false;
+    const remembered = !isConfigured && s.llm_remembered ? s.llm_remembered : null;
+    const provider = isConfigured ? (s.provider || '') : (remembered ? remembered.provider || '' : '');
+    const model = isConfigured ? (s.model || '') : (remembered ? remembered.model || '' : '');
+    const base = isConfigured ? (s.llm_api_base || '') : (remembered ? remembered.api_base || '' : '');
+    const effort = isConfigured ? (s.effort || 'auto') : (remembered ? remembered.effort || 'auto' : 'auto');
+    const preset = provider ? llmPresetFor(s, provider, base) : null;
+    syncLlmPresetSelect(s, preset ? preset.id : '');
+    dom.llmEffortSelect.value = effort;
+    dom.llmModelInput.value = model;
+    if (dom.llmApiBaseInput) dom.llmApiBaseInput.value = base;
     if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
     if (dom.llmAllowCustomHost) dom.llmAllowCustomHost.checked = false;
+    if (dom.llmProfileIdInput) {
+      dom.llmProfileIdInput.value =
+        remembered && remembered.profile_id && !['custom', 'default', 'unconfigured'].includes(remembered.profile_id)
+          ? remembered.profile_id
+          : isConfigured && s.profile_id && !['custom', 'default'].includes(s.profile_id)
+            ? s.profile_id
+            : '';
+    }
+    if (dom.llmApiKeyEnvInput) dom.llmApiKeyEnvInput.value = '';
+    clearLlmFetchedModels();
+    if (preset) {
+      if (!dom.llmModelInput.value && preset.default_model) dom.llmModelInput.value = preset.default_model;
+      if (!dom.llmApiBaseInput.value && preset.api_base) dom.llmApiBaseInput.value = preset.api_base;
+      syncLlmPresetNotes(s);
+    } else {
+      syncLlmPresetNotes(s);
+    }
   }
 
   function openLlmSetupModal(returnEl) {
     const s = state || { llm_configured: false, profiles: [] };
     closePopover(dom.sessionMenu, false);
     llmProfilesKey = '';
+    llmPresetsKey = '';
     dom.llmModalStatus.textContent = '';
     dom.llmModalApply.disabled = false;
     openModalFrom(dom.llmModal, returnEl || dom.sessionBtn);
@@ -1597,6 +1799,10 @@
       if (dom.llmUnconfiguredBanner) dom.llmUnconfiguredBanner.classList.add('hidden');
     }
     if (!dom.llmModal.open) return;
+    if (dom.llmProviderSelect && llmPresetsKey !== llmPresetsKeyOf(s)) {
+      syncLlmPresetSelect(s, dom.llmProviderSelect.value);
+      syncLlmPresetNotes(s);
+    }
     renderLlmProfiles(s);
     syncLlmProviderAvailability();
   }
@@ -1609,13 +1815,71 @@
   dom.llmModalCancel.addEventListener('click', () => dom.llmModal.close());
   dom.llmModal.addEventListener('close', () => {
     llmProfilesKey = '';
+    llmPresetsKey = '';
     if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+    clearLlmFetchedModels();
+    dom.llmModalStatus.textContent = '';
   });
 
+  if (dom.llmProviderSelect) {
+    dom.llmProviderSelect.addEventListener('change', () => {
+      const s = state || { llm_configured: false, profiles: [] };
+      const preset = llmSelectedPreset(s);
+      applyLlmPresetToForm(s, preset, true);
+      if (dom.llmProfileIdInput) dom.llmProfileIdInput.value = '';
+      dom.llmModalStatus.textContent = '';
+    });
+  }
+
+  if (dom.llmFetchModels) {
+    dom.llmFetchModels.addEventListener('click', async () => {
+      const s = state || { llm_configured: false, profiles: [] };
+      const preset = llmSelectedPreset(s);
+      const provider = preset ? preset.provider : dom.llmProviderSelect.value.trim();
+      if (!provider) {
+        dom.llmModalStatus.textContent = 'Select a provider or preset first.';
+        if (dom.llmProviderSelect) dom.llmProviderSelect.focus();
+        return;
+      }
+      dom.llmFetchModels.disabled = true;
+      dom.llmModalStatus.textContent = 'Fetching models…';
+      try {
+        const data = await postLlmConfig({
+          action: 'list_models',
+          provider,
+          api_base: dom.llmApiBaseInput ? dom.llmApiBaseInput.value.trim() : '',
+          api_key: dom.llmApiKeyInput ? dom.llmApiKeyInput.value : '',
+          api_key_env: dom.llmApiKeyEnvInput ? dom.llmApiKeyEnvInput.value.trim() : '',
+          allow_custom_auth_host: Boolean(dom.llmAllowCustomHost && dom.llmAllowCustomHost.checked),
+        });
+        clearLlmFetchedModels();
+        llmFetchedModels = Array.isArray(data.models) ? data.models : [];
+        if (dom.llmModelOptions) {
+          for (const m of llmFetchedModels) {
+            const opt = document.createElement('option');
+            opt.value = m.id;
+            opt.label = m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id;
+            dom.llmModelOptions.append(opt);
+          }
+        }
+        if (!dom.llmModelInput.value.trim() && llmFetchedModels.length) {
+          dom.llmModelInput.value = llmFetchedModels[0].id;
+        }
+        dom.llmModalStatus.textContent = `Loaded ${llmFetchedModels.length} model(s). Pick one in Model or type to filter.`;
+      } catch (err) {
+        dom.llmModalStatus.textContent = err.message;
+      } finally {
+        dom.llmFetchModels.disabled = false;
+      }
+    });
+  }
+
   dom.llmModalApply.addEventListener('click', () => {
-    const provider = dom.llmProviderSelect.value.trim();
+    const s = state || { llm_configured: false, profiles: [] };
+    const preset = llmSelectedPreset(s);
+    const provider = preset ? preset.provider : dom.llmProviderSelect.value.trim();
     if (!provider) {
-      dom.llmModalStatus.textContent = 'Please select a provider first.';
+      dom.llmModalStatus.textContent = 'Please select a provider or preset first.';
       dom.llmProviderSelect.focus();
       return;
     }
@@ -1629,11 +1893,15 @@
       api_key_env: dom.llmApiKeyEnvInput ? dom.llmApiKeyEnvInput.value.trim() : '',
       allow_custom_auth_host: Boolean(dom.llmAllowCustomHost && dom.llmAllowCustomHost.checked),
     };
+    if (dom.llmProfileIdInput && dom.llmProfileIdInput.value.trim()) {
+      payload.profile_id = dom.llmProfileIdInput.value.trim().toLowerCase();
+    }
     dom.llmModalApply.disabled = true;
     dom.llmModalStatus.textContent = '';
     postLlmConfig(payload)
-      .then(() => {
+      .then(async () => {
         if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+        await refreshStateFromServer();
         if (dom.llmModal.open) dom.llmModal.close();
       })
       .catch((err) => {
@@ -1646,10 +1914,12 @@
 
   if (dom.llmModalSaveProfile) {
     dom.llmModalSaveProfile.addEventListener('click', () => {
-      const provider = dom.llmProviderSelect.value.trim();
+      const s = state || { llm_configured: false, profiles: [] };
+      const preset = llmSelectedPreset(s);
+      const provider = preset ? preset.provider : dom.llmProviderSelect.value.trim();
       const profileId = dom.llmProfileIdInput ? dom.llmProfileIdInput.value.trim() : '';
       if (!provider) {
-        dom.llmModalStatus.textContent = 'Select a provider before saving a profile.';
+        dom.llmModalStatus.textContent = 'Select a provider or preset before saving a profile.';
         dom.llmProviderSelect.focus();
         return;
       }
@@ -1672,9 +1942,11 @@
       dom.llmModalSaveProfile.disabled = true;
       dom.llmModalStatus.textContent = '';
       postLlmConfig(payload)
-        .then(() => {
+        .then(async () => {
           if (dom.llmApiKeyInput) dom.llmApiKeyInput.value = '';
+          llmProfilesKey = '';
           dom.llmModalStatus.textContent = `Saved profile "${profileId}" metadata to ~/.onyx/config.toml (API key was NOT saved).`;
+          await refreshStateFromServer();
         })
         .catch((err) => {
           dom.llmModalStatus.textContent = err.message;

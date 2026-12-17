@@ -134,8 +134,11 @@ The report has one row per variant with `solve_rate` (`solved/runs`), `tokens_pe
 | `ONYX_PROVIDER` | All | Default provider (`gemini` \| `openai` \| `anthropic`). |
 | `GEMINI_API_KEY` | Gemini | Google AI Studio API key (fallback: `ONYX_API_KEY`). |
 | `OPENAI_API_KEY` | OpenAI | API key for `--provider openai` (fallback: `ONYX_API_KEY`; optional with local `--api-base`). |
+| `OPENROUTER_API_KEY` | OpenRouter | OpenRouter API key for presets/profiles with `api_base = "https://openrouter.ai/api/v1"` (fallback: `ONYX_API_KEY`; auto-detected by `chat`/`serve`). |
+| `OPENCODE_API_KEY` | OpenCode | OpenCode Console personal API key (`oc_sk_...`) for OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) or Console pay-as-you-go presets (fallback: `ONYX_API_KEY`; auto-detected by `chat`/`serve`). |
 | `ANTHROPIC_API_KEY` | Anthropic | API key for `--provider anthropic` (fallback: `ONYX_API_KEY`). |
 | `ONYX_API_KEY` | All | Shared fallback key if provider-specific key is unset. |
+| `ONYX_LLM_STATE_PATH` | Both | Override the non-secret remembered-selection file (`~/.onyx/llm_state.json`); never contains API keys. |
 | `ONYX_MODEL` | All | Default model override (fallbacks: `ONYX_GEMINI_MODEL`, `OPENAI_MODEL`, `ANTHROPIC_MODEL`). |
 | `ONYX_EFFORT` | All | Default reasoning effort (`low` \| `medium` \| `high`; fallbacks: `GEMINI_THINKING_LEVEL`, `OPENAI_REASONING_EFFORT`; on Anthropic, `ANTHROPIC_THINKING_BUDGET` governs thinking). |
 | `ONYX_AUTO_SAVE` | Both | Enable `--auto-save` by default (`1` \| `true` \| `yes` \| `on`) storing sessions in `.onyx/vault/`. |
@@ -150,7 +153,9 @@ The report has one row per variant with `solve_rate` (`solved/runs`), `tokens_pe
 | `ANTHROPIC_API_BASE` | Anthropic | Custom Anthropic API base URL (default: `https://api.anthropic.com`). |
 | `ANTHROPIC_THINKING_BUDGET` | Anthropic | Extended-thinking budget in tokens (`0` = off, or `1024..=60000`); takes precedence over the `--effort`-derived budget. |
 
-> **LLM, driver & MCP config in `config.toml`:** beyond flags and environment variables, `.onyx/config.toml` accepts `[[llm_profiles]]` (chapter 03, section 2.6), `[[external_drivers]]` (chapter 03, section 2.7), and `[mcp.servers.<name>]` (chapter 03, section 2.8) blocks. A profile's key resolves in the order `api_key_env` → the provider's standard variable → `ONYX_API_KEY`.
+> **LLM, driver & MCP config in `config.toml`:** beyond flags and environment variables, `.onyx/config.toml` accepts `[[llm_profiles]]` (chapter 03, section 2.6), `[[external_drivers]]` (chapter 03, section 2.7), and `[mcp.servers.<name>]` (chapter 03, section 2.8) blocks. A profile's key resolves in the order `api_key_env` → the endpoint-aware standard variable (`OPENROUTER_API_KEY` for `openrouter.ai`, `OPENCODE_API_KEY` for `opencode.ai`, otherwise the provider variable) → `ONYX_API_KEY`. Local loopback OpenAI endpoints are keyless unless a session key or explicit env var is supplied.
+>
+> **Fast presets in TUI/PWA:** `/llm` or the Web LLM modal offer OpenRouter, OpenCode Go (`oc_sk_...` Console key, sent with `x-opencode-session`), OpenCode Console, Ollama and custom OpenAI-compatible presets. Use **Fetch models** (PWA) or **Ctrl+L** (TUI) to list models; the last non-secret target is remembered in `~/.onyx/llm_state.json`. OAuth for consumer subscriptions (Google One AI Pro, Grok, ...) is not a drop-in API-key replacement; use the provider's API-key console or a supported gateway.
 
 ---
 

@@ -611,9 +611,20 @@ fn post_openai_json(
         .timeout_connect(timeouts.connect)
         .timeout_read(timeouts.read)
         .build();
-    let mut req = http.post(url);
+    let mut req = http.post(url).set(
+        "User-Agent",
+        &format!("openonyx/{}", env!("CARGO_PKG_VERSION")),
+    );
     if !api_key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {api_key}"));
+    }
+    // OpenCode Go requires a stable session header so routing/prompt-cache may
+    // associate consecutive requests of an agent conversation.
+    if crate::llm_profile::api_base_host(url).eq_ignore_ascii_case("opencode.ai") {
+        req = req.set(
+            "x-opencode-session",
+            &format!("ses_onyx_{}_{}", std::process::id(), agent.0),
+        );
     }
     match req.send_json(body.clone()) {
         Ok(r) => Ok(r),

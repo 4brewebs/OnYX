@@ -1,4 +1,4 @@
-(function () {
+(async function () {
   'use strict';
 
   var checks = globalThis.OnyxTestChecks;
@@ -234,6 +234,153 @@
     assert(document.getElementById('llm-api-base-input') !== null, '#llm-api-base-input present');
     assert(document.getElementById('llm-modal-save-profile') !== null, '#llm-modal-save-profile present');
     document.getElementById('llm-modal').close();
+    // Let the asynchronous dialog `close` event run before reopening in test 10.
+    await new Promise(function (r) { setTimeout(r, 0); });
+
+    // 10. Provider presets, remembered selection, model discovery, and state refresh.
+    var presetList = [
+      { id: 'openai', label: 'OpenAI API', provider: 'openai', api_base: null, default_model: 'gpt-4o', env_hint: 'OPENAI_API_KEY', requires_key: true, list_models: true, notes: 'OpenAI', available: false },
+      { id: 'openrouter', label: 'OpenRouter', provider: 'openai', api_base: 'https://openrouter.ai/api/v1', default_model: 'openai/gpt-4o-mini', env_hint: 'OPENROUTER_API_KEY', requires_key: true, list_models: true, notes: 'OpenRouter gateway', available: true },
+      { id: 'opencode-go', label: 'OpenCode Go (subscription)', provider: 'openai', api_base: 'https://opencode.ai/inference/go/openai/v1', default_model: 'kimi-k3', env_hint: 'OPENCODE_API_KEY', requires_key: true, list_models: true, notes: 'Go gateway', available: false },
+      { id: 'ollama', label: 'Ollama (local)', provider: 'openai', api_base: 'http://127.0.0.1:11434/v1', default_model: 'qwen2.5-coder:14b', env_hint: null, requires_key: false, list_models: true, notes: 'Local', available: true },
+    ];
+    app.renderState(makeBaseState({
+      llm_configured: false,
+      provider: '',
+      model: '',
+      profiles: [],
+      llm_presets: presetList,
+      llm_remembered: {
+        profile_id: 'custom',
+        provider: 'openai',
+        model: 'kimi-k3',
+        effort: 'high',
+        api_base: 'https://opencode.ai/inference/go/openai/v1',
+      },
+    }));
+    document.getElementById('llm-setup-open-btn').click();
+    var providerSel = document.getElementById('llm-provider-select');
+    var modelInput = document.getElementById('llm-model-input');
+    var baseInput = document.getElementById('llm-api-base-input');
+    var keyInput = document.getElementById('llm-api-key-input');
+    var envInput = document.getElementById('llm-api-key-env-input');
+    var fetchBtn = document.getElementById('llm-fetch-models');
+    var optionsEl = document.getElementById('llm-model-options');
+    assert(providerSel.value === 'opencode-go', 'remembered OpenCode Go preset selected, got ' + providerSel.value);
+    assert(modelInput.value === 'kimi-k3', 'remembered model prefilled, got ' + modelInput.value);
+    assert(baseInput.value === 'https://opencode.ai/inference/go/openai/v1', 'remembered base prefilled, got ' + baseInput.value);
+    assert(document.getElementById('llm-effort-select').value === 'high', 'remembered effort prefilled');
+    assert(fetchBtn !== null && optionsEl !== null, 'Fetch models button + datalist present');
+    assert(
+      document.getElementById('llm-env-ready').textContent.indexOf('openrouter') !== -1,
+      'env-ready hint lists env-backed presets'
+    );
+    providerSel.value = 'openrouter';
+    providerSel.dispatchEvent(new Event('change'));
+    assert(baseInput.value === 'https://openrouter.ai/api/v1', 'OpenRouter preset fills base');
+    assert(modelInput.value === 'openai/gpt-4o-mini', 'OpenRouter preset fills default model');
+    assert(envInput.value === '', 'preset env hint is not forced as an explicit env override');
+    var presetNotes = document.getElementById('llm-preset-notes').textContent;
+    assert(presetNotes.indexOf('OpenRouter') !== -1, 'preset notes shown');
+    assert(presetNotes.indexOf('OPENROUTER_API_KEY') !== -1, 'preset notes mention env var');
+    keyInput.value = 'sk-old-session-key';
+    providerSel.value = 'ollama';
+    providerSel.dispatchEvent(new Event('change'));
+    assert(keyInput.value === '', 'switching preset clears typed session key');
+    assert(baseInput.value === 'http://127.0.0.1:11434/v1', 'Ollama preset fills local base');
+    assert(envInput.value === '', 'Ollama preset has no env requirement');
+
+    // Mock fetch for model listing + apply + state refresh.
+    var originalFetch = globalThis.fetch;
+    var calls = [];
+    var nextState = makeBaseState({
+      llm_configured: true,
+      profile_id: 'custom',
+      provider: 'openai',
+      model: 'openrouter/auto',
+      effort: 'auto',
+      llm_api_base: 'https://openrouter.ai/api/v1',
+      llm_has_key: true,
+      profiles: [],
+      llm_presets: presetList,
+    });
+    globalThis.fetch = function (url, opts) {
+      var u = String(url);
+      var body = opts && opts.body ? JSON.parse(opts.body) : null;
+      calls.push({ url: u, body: body });
+      if (u === '/api/v1/llm/config' && body && body.action === 'list_models') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: function () {
+            return Promise.resolve({
+              ok: true,
+              models: [
+                { id: 'openrouter/auto', name: 'Auto Router' },
+                { id: 'openai/gpt-4o-mini', name: 'GPT-4o mini' },
+              ],
+            });
+          },
+        });
+      }
+      if (u === '/api/v1/llm/config' && body && body.action === 'configure') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: function () { return Promise.resolve({ ok: true }); },
+        });
+      }
+      if (u === '/api/v1/state') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: function () { return Promise.resolve(nextState); },
+        });
+      }
+      return Promise.reject(new Error('unexpected fetch ' + u));
+    };
+    try {
+      providerSel.value = 'openrouter';
+      providerSel.dispatchEvent(new Event('change'));
+      keyInput.value = 'sk-ram-openrouter';
+      modelInput.value = '';
+      fetchBtn.click();
+      await new Promise(function (r) { setTimeout(r, 0); });
+      var listCall = calls.find(function (c) { return c.body && c.body.action === 'list_models'; });
+      assert(Boolean(listCall), 'Fetch models POSTs action=list_models');
+      assert(listCall && listCall.body.provider === 'openai', 'list_models uses preset provider');
+      assert(listCall && listCall.body.api_base === 'https://openrouter.ai/api/v1', 'list_models sends preset base');
+      assert(listCall && listCall.body.api_key === 'sk-ram-openrouter', 'list_models sends RAM session key');
+      assert(
+        optionsEl.options.length === 2,
+        'datalist populated with fetched models, got ' + optionsEl.options.length +
+          ' calls=' + JSON.stringify(calls) +
+          ' status=' + document.getElementById('llm-modal-status').textContent
+      );
+      assert(modelInput.value === 'openrouter/auto', 'fetch models fills empty model field, got ' + modelInput.value);
+      assert(
+        document.getElementById('llm-modal-status').textContent.indexOf('Loaded 2') !== -1,
+        'fetch status reports model count, got ' + document.getElementById('llm-modal-status').textContent
+      );
+      document.getElementById('llm-modal-apply').click();
+      await new Promise(function (r) { setTimeout(r, 0); });
+      var applyCall = calls.find(function (c) { return c.body && c.body.action === 'configure'; });
+      assert(Boolean(applyCall), 'Apply POSTs action=configure');
+      assert(applyCall && applyCall.body.provider === 'openai', 'configure sends preset provider');
+      assert(applyCall && applyCall.body.api_base === 'https://openrouter.ai/api/v1', 'configure sends preset base');
+      assert(
+        applyCall && applyCall.body.api_key === 'sk-ram-openrouter',
+        'configure sends RAM key; body=' + JSON.stringify(applyCall && applyCall.body)
+      );
+      assert(calls.some(function (c) { return c.url === '/api/v1/state'; }), 'PWA refreshes state after apply');
+      assert(document.getElementById('llm-modal').open === false, 'modal closes after apply');
+      assert(
+        document.getElementById('llm-config-value').textContent.indexOf('openai/openrouter/auto') !== -1,
+        'LLM header refreshed from server state, got ' + document.getElementById('llm-config-value').textContent
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   } catch (err) {
     failures.push('exception: ' + String(err && err.stack ? err.stack : err));
   }

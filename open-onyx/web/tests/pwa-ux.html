@@ -402,20 +402,18 @@
         <button id="llm-modal-close" type="button" class="icon-btn" aria-label="Close">✕</button>
       </div>
       <p class="dialog-sub">
-        Configure any provider, endpoint, or profile for this session. API keys stay strictly in session RAM — never written to disk, ticks, transcripts, or snapshots.
+        Pick a registered profile or a provider preset, fetch its models, and apply it for this session. The last non-secret choice is remembered next time; API keys stay strictly in session RAM — never written to disk, ticks, transcripts, or snapshots.
       </p>
       <div>
-        <p class="field-label" id="llm-profiles-label">Registered profiles</p>
+        <p class="field-label" id="llm-profiles-label">Quick start — registered profiles &amp; detected environment</p>
         <div id="llm-profile-list" class="agent-list" role="group" aria-labelledby="llm-profiles-label"></div>
+        <p id="llm-env-ready" class="llm-hint"></p>
       </div>
       <div class="llm-fields">
         <div class="llm-field">
-          <label class="field-label" for="llm-provider-select">Provider</label>
+          <label class="field-label" for="llm-provider-select">Provider / Preset</label>
           <select id="llm-provider-select" class="text-input">
-            <option value="">Select provider…</option>
-            <option value="gemini">gemini</option>
-            <option value="openai">openai (or compatible local)</option>
-            <option value="anthropic">anthropic</option>
+            <option value="">Select provider or preset…</option>
           </select>
         </div>
         <div class="llm-field">
@@ -429,14 +427,19 @@
         </div>
         <div class="llm-field llm-field-wide">
           <label class="field-label" for="llm-model-input">Model</label>
-          <input
-            id="llm-model-input"
-            class="text-input"
-            type="text"
-            placeholder="e.g. gpt-4.1-mini, gemini-2.5-pro, claude-sonnet-4-5"
-            spellcheck="false"
-            autocomplete="off"
-          >
+          <div class="llm-model-row">
+            <input
+              id="llm-model-input"
+              class="text-input"
+              type="text"
+              list="llm-model-options"
+              placeholder="Type or click Fetch models to choose from the provider catalog"
+              spellcheck="false"
+              autocomplete="off"
+            >
+            <button id="llm-fetch-models" type="button" class="btn btn-ghost">Fetch models</button>
+          </div>
+          <datalist id="llm-model-options"></datalist>
         </div>
         <div class="llm-field llm-field-wide">
           <label class="field-label" for="llm-api-base-input">Endpoint / API Base (optional)</label>
@@ -460,9 +463,10 @@
             autocomplete="off"
           >
         </div>
+        <p id="llm-preset-notes" class="llm-hint llm-field-wide"></p>
         <label class="llm-checkbox-row llm-field-wide">
           <input id="llm-allow-custom-host" type="checkbox">
-          <span>Allow sending API key to a custom remote endpoint</span>
+          <span>Allow sending API key to a custom remote endpoint (not needed for official/known presets)</span>
         </label>
       </div>
       <details id="llm-save-profile-details" class="llm-save-details">

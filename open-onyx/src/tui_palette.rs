@@ -481,6 +481,7 @@ mod tests {
                 },
             ],
             available_providers: vec!["gemini".to_string()],
+            remembered: None,
         }
     }
 

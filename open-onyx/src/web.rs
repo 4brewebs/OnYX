@@ -37,7 +37,8 @@ use crate::gemini::StreamPreviewHandle;
 use crate::graph_proj::{CachedGraphProjection, project_graph};
 use crate::llm_profile::{
     LlmProfileHandle, LlmProvider, SessionLlmSetup, delete_profile_metadata_from_path,
-    save_profile_metadata_to_path, user_global_config_path, validate_api_base,
+    existing_profile_metadata, save_profile_metadata_to_path, user_global_config_path,
+    validate_api_base,
 };
 use crate::pack::SharedPackStore;
 use crate::session::UiIdlePump;
@@ -496,6 +497,31 @@ pub struct WebLlmProfileSnapshot {
     pub unavailable_reason: Option<String>,
 }
 
+/// Provider preset shown by the LLM setup manager (no secrets).
+#[derive(Clone, Debug, Serialize)]
+pub struct WebLlmPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub provider: &'static str,
+    pub api_base: Option<&'static str>,
+    pub default_model: Option<&'static str>,
+    pub env_hint: Option<&'static str>,
+    pub requires_key: bool,
+    pub list_models: bool,
+    pub notes: &'static str,
+    pub available: bool,
+}
+
+/// Last non-secret LLM target remembered across sessions (never contains keys).
+#[derive(Clone, Debug, Serialize)]
+pub struct WebLlmRemembered {
+    pub profile_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub api_base: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct WebSubagentSnapshot {
     pub job_id: String,
@@ -549,6 +575,10 @@ pub struct WebStateSnapshot {
     pub llm_has_key: bool,
     pub profiles: Vec<WebLlmProfileSnapshot>,
     pub available_providers: Vec<String>,
+    /// Provider presets (OpenRouter, OpenCode Go, Ollama, custom OpenAI-compatible, ...).
+    pub llm_presets: Vec<WebLlmPreset>,
+    /// Last non-secret selection remembered across `chat`/`serve` runs.
+    pub llm_remembered: Option<WebLlmRemembered>,
     pub vault_label: Option<String>,
     pub focused_agent_id: Option<u64>,
     pub agents: Vec<WebAgentSnapshot>,
@@ -2341,6 +2371,35 @@ impl WebRuntimeInner {
             .iter()
             .rfind(|a| a.is_root)
             .and_then(|root| compute_last_run(&root.memory, &verify_cmds, !untrusted));
+        let llm_presets: Vec<WebLlmPreset> = crate::llm_catalog::presets()
+            .iter()
+            .map(|p| WebLlmPreset {
+                id: p.id,
+                label: p.label,
+                provider: p.provider,
+                api_base: p.api_base,
+                default_model: p.default_model,
+                env_hint: p.env_hint,
+                requires_key: p.requires_key,
+                list_models: p.list_models,
+                notes: p.notes,
+                available: crate::llm_catalog::preset_available(p),
+            })
+            .collect();
+        let llm_remembered = llm
+            .as_ref()
+            .and_then(|s| s.remembered.clone())
+            .or_else(|| {
+                crate::llm_profile::load_remembered_llm()
+                    .map(|r| crate::llm_profile::LlmRememberedPublic::from(&r))
+            })
+            .map(|r| WebLlmRemembered {
+                profile_id: r.profile_id,
+                provider: r.provider,
+                model: r.model,
+                effort: r.effort,
+                api_base: r.api_base,
+            });
         let snap = WebStateSnapshot {
             schema: "onyx.web.state.v1",
             version: next_version,
@@ -2358,6 +2417,8 @@ impl WebRuntimeInner {
             llm_has_key,
             profiles,
             available_providers,
+            llm_presets,
+            llm_remembered,
             vault_label: self.active_session_label(),
             focused_agent_id: guard.focused_agent_id,
             agents,
@@ -3867,6 +3928,36 @@ fn dispatch_http_request<W: Write>(
             };
 
             let result: Result<serde_json::Value, String> = match parsed.action.trim() {
+                "list_models" => {
+                    let raw_prov = parsed.provider.as_deref().unwrap_or("");
+                    match LlmProvider::parse(raw_prov) {
+                        Err(e) => Err(e),
+                        Ok(provider) => {
+                            let api_key = parsed
+                                .api_key
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    parsed
+                                        .api_key_env
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .and_then(|name| std::env::var(name).ok())
+                                        .filter(|k| !k.trim().is_empty())
+                                });
+                            crate::llm_catalog::list_models(
+                                provider,
+                                parsed.api_base.as_deref(),
+                                api_key.as_deref(),
+                                parsed.allow_custom_auth_host,
+                            )
+                            .map(|models| serde_json::json!({ "ok": true, "models": models }))
+                        }
+                    }
+                }
                 "select_profile" => {
                     let id = parsed.profile_id.as_deref().unwrap_or("").trim();
                     if id.is_empty() {
@@ -3981,6 +4072,10 @@ fn dispatch_http_request<W: Write>(
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
                                         .map(str::to_string);
+                                    let config_path = user_global_config_path();
+                                    let existing = config_path
+                                        .as_deref()
+                                        .and_then(|p| existing_profile_metadata(p, &id));
                                     let prof = onyx_workspace::LlmProfileConfig {
                                         id: id.clone(),
                                         provider: provider.as_str().to_string(),
@@ -3988,13 +4083,20 @@ fn dispatch_http_request<W: Write>(
                                         effort: effort_opt.clone(),
                                         api_base: api_base.clone(),
                                         api_key_env: api_key_env.clone(),
-                                        harness: "classic".to_string(),
-                                        context_tokens: None,
-                                        price_in: None,
-                                        price_cached_in: None,
-                                        price_out: None,
+                                        harness: existing
+                                            .as_ref()
+                                            .map(|e| e.harness.clone())
+                                            .unwrap_or_else(|| "classic".to_string()),
+                                        context_tokens: existing
+                                            .as_ref()
+                                            .and_then(|e| e.context_tokens),
+                                        price_in: existing.as_ref().and_then(|e| e.price_in),
+                                        price_cached_in: existing
+                                            .as_ref()
+                                            .and_then(|e| e.price_cached_in),
+                                        price_out: existing.as_ref().and_then(|e| e.price_out),
                                     };
-                                    match user_global_config_path() {
+                                    match config_path {
                                         None => Err(
                                             "cannot determine home directory for `~/.onyx/config.toml`"
                                                 .to_string(),
@@ -4053,7 +4155,7 @@ fn dispatch_http_request<W: Write>(
                     }
                 }
                 other => Err(format!(
-                    "unknown action `{other}` (expected `configure`, `select_profile`, `save_profile`, or `delete_profile`)"
+                    "unknown action `{other}` (expected `configure`, `select_profile`, `save_profile`, `delete_profile`, or `list_models`)"
                 )),
             };
 
@@ -7773,5 +7875,66 @@ mod tests {
             !st1.contains("api_key_env"),
             "state must never leak api_key_env"
         );
+        assert!(
+            st1.contains("\"llm_presets\":["),
+            "state must expose provider presets: {st1}"
+        );
+        assert!(
+            st1.contains("\"llm_remembered\":"),
+            "state must expose the remembered non-secret selection: {st1}"
+        );
+        assert!(
+            st1.contains("\"id\":\"opencode-go\""),
+            "OpenCode Go preset must be exposed: {st1}"
+        );
+
+        // Model listing action works against a loopback OpenAI-compatible server
+        // (keyless) and never echoes the session key.
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("GET /v1/models "), "{req}");
+            let body = r#"{"data":[{"id":"qwen2.5-coder:14b"},{"id":"llama3:8b"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let list_body = format!(
+            r#"{{"action":"list_models","provider":"openai","api_base":"http://{addr}/v1"}}"#
+        );
+        let (list_res, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "POST /api/v1/llm/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{list_body}",
+                list_body.len()
+            ),
+        );
+        assert!(list_res.starts_with("HTTP/1.1 200 OK"), "{list_res}");
+        assert!(list_res.contains("qwen2.5-coder:14b"), "{list_res}");
+        assert!(list_res.contains("llama3:8b"), "{list_res}");
+        assert!(!list_res.contains("sk-ram-secret-999"), "{list_res}");
+        server.join().unwrap();
+
+        // Known official OpenAI-compatible presets (OpenRouter/OpenCode) do not
+        // require the arbitrary custom-host opt-in when configured with a key.
+        let or_body = r#"{"action":"configure","provider":"openai","model":"openai/gpt-4o-mini","api_base":"https://openrouter.ai/api/v1","api_key":"or-ram-key-123"}"#;
+        let (or_res, _) = in_memory_exchange(
+            &hub,
+            &format!(
+                "POST /api/v1/llm/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{or_body}",
+                or_body.len()
+            ),
+        );
+        assert!(or_res.starts_with("HTTP/1.1 200 OK"), "{or_res}");
+        assert!(!or_res.contains("or-ram-key-123"), "{or_res}");
     }
 }

@@ -49,8 +49,8 @@ use crate::context::{
 };
 use crate::gemini::StreamPreviewHandle;
 use crate::llm_profile::{
-    LlmProfileHandle, LlmProvider, SessionLlmSetup, save_profile_metadata_to_path,
-    user_global_config_path, validate_api_base,
+    LlmProfileHandle, LlmProvider, SessionLlmSetup, existing_profile_metadata,
+    save_profile_metadata_to_path, user_global_config_path, validate_api_base,
 };
 use crate::pack::SharedPackStore;
 use crate::subagent::{
@@ -2400,37 +2400,206 @@ impl TuiInner {
             open: true,
             ..LlmSetupModalState::default()
         };
+        // Provider presets + configured profiles form the top "quick choices"
+        // list (←/→ cycles them and pre-fills the form).
+        let presets = crate::llm_catalog::presets();
+        for preset in presets {
+            let env_ready = crate::llm_catalog::preset_available(preset);
+            if env_ready && preset.env_hint.is_some() {
+                st.detected_hints.push(format!(
+                    "{} ({})",
+                    preset.label,
+                    preset.env_hint.unwrap_or("")
+                ));
+            }
+            st.quick_choices.push(QuickChoice {
+                label: format!(
+                    "Preset: {}{}",
+                    preset.label,
+                    if env_ready { " [env ready]" } else { "" }
+                ),
+                profile_id: None,
+                preset_id: Some(preset.id),
+                available: env_ready,
+                provider: preset.provider.to_string(),
+                model: preset.default_model.unwrap_or("").to_string(),
+                effort: None,
+                api_base: preset.api_base.unwrap_or("").to_string(),
+            });
+        }
         if let Some(h) = &self.llm_profile {
             let snap = h.public_snapshot();
-            if snap.configured {
-                st.provider_idx = match snap.provider.as_str() {
-                    "gemini" => 0,
-                    "openai" => 1,
-                    "anthropic" => 2,
-                    _ => 1,
-                };
-                st.model = snap.model;
-                st.api_base = snap.api_base.unwrap_or_default();
-                st.effort_idx = match snap.effort.as_str() {
-                    "low" => 1,
-                    "medium" => 2,
-                    "high" => 3,
-                    _ => 0,
-                };
-            }
-            st.profile_summaries = snap
+            // Registered profiles come first so Enter on them applies without typing a key.
+            let mut profile_choices: Vec<QuickChoice> = snap
                 .profiles
-                .into_iter()
-                .map(|p| {
-                    format!(
-                        "{}: {}/{}{}",
+                .iter()
+                .map(|p| QuickChoice {
+                    label: format!(
+                        "Profile: {} ({}/{}){}",
                         p.id,
                         p.provider,
                         p.model,
-                        if p.available { "" } else { " (needs key)" }
-                    )
+                        if p.available { "" } else { " [needs key]" }
+                    ),
+                    profile_id: Some(p.id.clone()),
+                    preset_id: None,
+                    available: p.available,
+                    provider: p.provider.clone(),
+                    model: p.model.clone(),
+                    effort: Some(p.effort.clone()),
+                    api_base: p.api_base.clone().unwrap_or_default(),
                 })
                 .collect();
+            profile_choices.extend(st.quick_choices);
+            st.quick_choices = profile_choices;
+
+            let remembered_profile_id = if snap.configured {
+                None
+            } else {
+                snap.remembered
+                    .as_ref()
+                    .and_then(|r| r.profile_id.as_deref())
+                    .filter(|id| !matches!(*id, "custom" | "default" | "unconfigured"))
+                    .filter(|id| snap.profiles.iter().any(|p| p.id == *id))
+                    .map(str::to_string)
+            };
+            let active_profile_id = if snap.configured
+                && !matches!(
+                    snap.active_profile_id.as_str(),
+                    "default" | "custom" | "unconfigured"
+                ) {
+                Some(snap.active_profile_id.clone())
+            } else {
+                remembered_profile_id.clone()
+            };
+            let prefill_provider = if snap.configured {
+                snap.provider.clone()
+            } else if let Some(rem) = &snap.remembered {
+                rem.provider.clone()
+            } else {
+                String::new()
+            };
+            let prefill_model = if snap.configured {
+                snap.model.clone()
+            } else {
+                snap.remembered
+                    .as_ref()
+                    .map(|r| r.model.clone())
+                    .unwrap_or_default()
+            };
+            let prefill_base = if snap.configured {
+                snap.api_base.clone().unwrap_or_default()
+            } else {
+                snap.remembered
+                    .as_ref()
+                    .and_then(|r| r.api_base.clone())
+                    .unwrap_or_default()
+            };
+            let prefill_effort = if snap.configured {
+                snap.effort.clone()
+            } else {
+                snap.remembered
+                    .as_ref()
+                    .and_then(|r| r.effort.clone())
+                    .unwrap_or_default()
+            };
+            st.provider_idx = provider_index_from_str(&prefill_provider);
+            st.model = prefill_model;
+            st.api_base = prefill_base;
+            st.effort_idx = effort_index_from_str(&prefill_effort);
+            if let Some(pid) = &active_profile_id {
+                st.profile_id = pid.clone();
+            }
+
+            // Select the matching quick choice:
+            // 1) active/remembered registered profile; 2) preset matching endpoint;
+            // 3) first env-ready preset; 4) first entry.
+            let mut selected_idx = active_profile_id.as_deref().and_then(|pid| {
+                st.quick_choices
+                    .iter()
+                    .position(|q| q.profile_id.as_deref() == Some(pid))
+            });
+            if selected_idx.is_none() {
+                let provider = LlmProvider::parse(&prefill_provider).ok();
+                let want_base = {
+                    let t = st.api_base.trim();
+                    (!t.is_empty()).then_some(t)
+                };
+                let mut preset =
+                    provider.and_then(|p| crate::llm_catalog::preset_for(p, want_base));
+                if preset.is_none() && provider == Some(LlmProvider::OpenAi) && want_base.is_some()
+                {
+                    preset = crate::llm_catalog::preset_by_id("custom-openai");
+                }
+                if let Some(preset) = preset {
+                    selected_idx = st
+                        .quick_choices
+                        .iter()
+                        .position(|q| q.preset_id == Some(preset.id));
+                    st.profile_id.clear();
+                }
+            }
+            if selected_idx.is_none() {
+                selected_idx = st
+                    .quick_choices
+                    .iter()
+                    .position(|q| q.preset_id.is_some() && q.available)
+                    .or_else(|| st.quick_choices.iter().position(|q| q.preset_id.is_some()))
+                    .or_else(|| (!st.quick_choices.is_empty()).then_some(0));
+            }
+            st.quick_idx = selected_idx.unwrap_or(0);
+
+            // Restore remembered non-secret fields (overrides preset defaults).
+            if let Some(rem) = &snap.remembered {
+                if !snap.configured {
+                    if !rem.model.trim().is_empty() {
+                        st.model = rem.model.clone();
+                    }
+                    if let Some(base) = &rem.api_base {
+                        st.api_base = base.clone();
+                    }
+                    if let Some(eff) = &rem.effort {
+                        st.effort_idx = effort_index_from_str(eff);
+                    }
+                }
+            }
+            // Align form fields with the selected profile/preset.
+            if let Some(q) = st.quick_choices.get(st.quick_idx).cloned() {
+                if q.profile_id.is_some() {
+                    let use_profile = snap.configured || q.available || active_profile_id.is_some();
+                    if use_profile {
+                        apply_quick_to_state(&mut st, &q);
+                        if !snap.configured {
+                            if let Some(rem) = &snap.remembered {
+                                if rem.profile_id.as_deref() == q.profile_id.as_deref() {
+                                    if !rem.model.trim().is_empty() {
+                                        st.model = rem.model.clone();
+                                    }
+                                    if let Some(base) = &rem.api_base {
+                                        st.api_base = base.clone();
+                                    }
+                                    if let Some(eff) = &rem.effort {
+                                        st.effort_idx = effort_index_from_str(eff);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(pid) = &active_profile_id {
+                            st.profile_id = pid.clone();
+                        }
+                    }
+                } else if let Some(pid) = q.preset_id {
+                    if let Some(preset) = crate::llm_catalog::preset_by_id(pid) {
+                        st.provider_idx = provider_index_from_str(preset.provider);
+                        if st.model.trim().is_empty() {
+                            st.model = preset.default_model.unwrap_or("").to_string();
+                        }
+                        if st.api_base.trim().is_empty() {
+                            st.api_base = preset.api_base.unwrap_or("").to_string();
+                        }
+                    }
+                }
+            }
         }
         self.llm_setup = st;
     }
@@ -2439,6 +2608,8 @@ impl TuiInner {
         const NUM_FIELDS: usize = 8;
         let is_ctrl_s =
             modifiers.contains(KeyModifiers::CONTROL) && matches!(code, CtKeyCode::Char('s' | 'S'));
+        let is_ctrl_l =
+            modifiers.contains(KeyModifiers::CONTROL) && matches!(code, CtKeyCode::Char('l' | 'L'));
 
         match code {
             CtKeyCode::Esc => {
@@ -2456,13 +2627,39 @@ impl TuiInner {
                 };
             }
             CtKeyCode::Left => match self.llm_setup.field {
-                0 => self.llm_setup.provider_idx = (self.llm_setup.provider_idx + 2) % 3,
+                0 => {
+                    let len = self.llm_setup.quick_choices.len();
+                    if len > 0 {
+                        self.llm_setup.quick_idx = (self.llm_setup.quick_idx + len - 1) % len;
+                        let q = self.llm_setup.quick_choices[self.llm_setup.quick_idx].clone();
+                        apply_quick_to_state(&mut self.llm_setup, &q);
+                    }
+                }
+                1 if !self.llm_setup.models.is_empty() => {
+                    let len = self.llm_setup.models.len();
+                    self.llm_setup.model_idx = (self.llm_setup.model_idx + len - 1) % len;
+                    self.llm_setup.model =
+                        self.llm_setup.models[self.llm_setup.model_idx].id.clone();
+                }
                 4 => self.llm_setup.effort_idx = (self.llm_setup.effort_idx + 3) % 4,
                 5 => self.llm_setup.allow_custom_host = !self.llm_setup.allow_custom_host,
                 _ => {}
             },
             CtKeyCode::Right => match self.llm_setup.field {
-                0 => self.llm_setup.provider_idx = (self.llm_setup.provider_idx + 1) % 3,
+                0 => {
+                    let len = self.llm_setup.quick_choices.len();
+                    if len > 0 {
+                        self.llm_setup.quick_idx = (self.llm_setup.quick_idx + 1) % len;
+                        let q = self.llm_setup.quick_choices[self.llm_setup.quick_idx].clone();
+                        apply_quick_to_state(&mut self.llm_setup, &q);
+                    }
+                }
+                1 if !self.llm_setup.models.is_empty() => {
+                    let len = self.llm_setup.models.len();
+                    self.llm_setup.model_idx = (self.llm_setup.model_idx + 1) % len;
+                    self.llm_setup.model =
+                        self.llm_setup.models[self.llm_setup.model_idx].id.clone();
+                }
                 4 => self.llm_setup.effort_idx = (self.llm_setup.effort_idx + 1) % 4,
                 5 => self.llm_setup.allow_custom_host = !self.llm_setup.allow_custom_host,
                 _ => {}
@@ -2476,9 +2673,15 @@ impl TuiInner {
             _ if is_ctrl_s => {
                 self.apply_llm_setup(true);
             }
+            _ if is_ctrl_l => {
+                self.fetch_llm_models();
+            }
             CtKeyCode::Backspace => {
                 if let Some(buf) = self.llm_setup.active_text_mut() {
                     buf.pop();
+                }
+                if self.llm_setup.field == 1 {
+                    self.llm_setup.models.clear();
                 }
             }
             CtKeyCode::Char(c)
@@ -2488,8 +2691,69 @@ impl TuiInner {
                 if let Some(buf) = self.llm_setup.active_text_mut() {
                     buf.push(c);
                 }
+                if self.llm_setup.field == 1 {
+                    self.llm_setup.models.clear();
+                }
             }
             _ => {}
+        }
+    }
+
+    fn fetch_llm_models(&mut self) {
+        let provider = match self.llm_setup.provider_idx {
+            0 => LlmProvider::Gemini,
+            1 => LlmProvider::OpenAi,
+            _ => LlmProvider::Anthropic,
+        };
+        let api_base = {
+            let t = self.llm_setup.api_base.trim();
+            (!t.is_empty()).then_some(t)
+        };
+        let api_key = {
+            let t = self.llm_setup.api_key.trim();
+            (!t.is_empty()).then_some(t)
+        };
+        let env_key = {
+            let name = self.llm_setup.api_key_env.trim();
+            if name.is_empty() {
+                None
+            } else {
+                std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+            }
+        };
+        let key = api_key.or(env_key.as_deref());
+        self.llm_setup.error = None;
+        match crate::llm_catalog::list_models(
+            provider,
+            api_base,
+            key,
+            self.llm_setup.allow_custom_host,
+        ) {
+            Ok(models) => {
+                if models.is_empty() {
+                    self.llm_setup.error = Some("The provider returned no models.".to_string());
+                    return;
+                }
+                let current = self.llm_setup.model.trim().to_ascii_lowercase();
+                match models
+                    .iter()
+                    .position(|m| m.id.to_ascii_lowercase() == current)
+                {
+                    Some(idx) => self.llm_setup.model_idx = idx,
+                    None => {
+                        self.llm_setup.model_idx = 0;
+                        self.llm_setup.model = models[0].id.clone();
+                    }
+                }
+                self.llm_setup.status = Some(format!(
+                    "Loaded {} model(s); use ←/→ on Model to pick one.",
+                    models.len()
+                ));
+                self.llm_setup.models = models;
+            }
+            Err(e) => {
+                self.llm_setup.error = Some(e);
+            }
         }
     }
 
@@ -2498,6 +2762,42 @@ impl TuiInner {
             self.llm_setup.error = Some("LLM profile handle unavailable.".to_string());
             return;
         };
+        // Direct fast-path: Enter on an available registered profile applies it
+        // without requiring a key in the form (env/CLI key is resolved by the handle).
+        if !save_profile {
+            if let Some(q) = self
+                .llm_setup
+                .quick_choices
+                .get(self.llm_setup.quick_idx)
+                .cloned()
+            {
+                if let Some(pid) = q.profile_id.as_deref() {
+                    if q.available
+                        && self.llm_setup.api_key.trim().is_empty()
+                        && self.llm_setup.model.trim() == q.model
+                        && self.llm_setup.api_base.trim() == q.api_base
+                    {
+                        match handle.switch_profile(pid) {
+                            Ok(target) => {
+                                self.apply_llm_target_to_ui(&target);
+                                self.llm_setup.api_key.clear();
+                                self.llm_setup.error = None;
+                                self.llm_setup.open = false;
+                                self.set_status_hint(format!(
+                                    "Session LLM active: {} (profile `{}`)",
+                                    target.model, target.profile_id
+                                ));
+                                return;
+                            }
+                            Err(e) => {
+                                self.llm_setup.error = Some(e);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let provider = match self.llm_setup.provider_idx {
             0 => LlmProvider::Gemini,
             1 => LlmProvider::OpenAi,
@@ -2561,6 +2861,12 @@ impl TuiInner {
                 },
                 None => None,
             };
+            let Some(path) = user_global_config_path() else {
+                self.llm_setup.error =
+                    Some("Cannot resolve home directory for `~/.onyx/config.toml`.".to_string());
+                return;
+            };
+            let existing = existing_profile_metadata(&path, &profile_id);
             let prof = onyx_workspace::LlmProfileConfig {
                 id: profile_id.clone(),
                 provider: provider.as_str().to_string(),
@@ -2568,16 +2874,14 @@ impl TuiInner {
                 effort: effort.map(|e| e.as_str().to_string()),
                 api_base: validated_base,
                 api_key_env: api_key_env.clone(),
-                harness: "classic".to_string(),
-                context_tokens: None,
-                price_in: None,
-                price_cached_in: None,
-                price_out: None,
-            };
-            let Some(path) = user_global_config_path() else {
-                self.llm_setup.error =
-                    Some("Cannot resolve home directory for `~/.onyx/config.toml`.".to_string());
-                return;
+                harness: existing
+                    .as_ref()
+                    .map(|e| e.harness.clone())
+                    .unwrap_or_else(|| "classic".to_string()),
+                context_tokens: existing.as_ref().and_then(|e| e.context_tokens),
+                price_in: existing.as_ref().and_then(|e| e.price_in),
+                price_cached_in: existing.as_ref().and_then(|e| e.price_cached_in),
+                price_out: existing.as_ref().and_then(|e| e.price_out),
             };
             if let Err(e) = save_profile_metadata_to_path(&path, &prof) {
                 self.llm_setup.error = Some(e);
@@ -2609,12 +2913,7 @@ impl TuiInner {
             profile_id: profile_id_opt,
         }) {
             Ok(target) => {
-                self.telemetry.set_active_model_with_limits(
-                    &target.model,
-                    target.is_local_endpoint,
-                    target.context_tokens,
-                    target.pricing,
-                );
+                self.apply_llm_target_to_ui(&target);
                 self.llm_setup.api_key.clear();
                 self.llm_setup.error = None;
                 self.llm_setup.open = false;
@@ -2629,6 +2928,27 @@ impl TuiInner {
             }
         }
     }
+
+    fn apply_llm_target_to_ui(&mut self, target: &crate::llm_profile::ResolvedLlmTarget) {
+        self.telemetry.set_active_model_with_limits(
+            &target.model,
+            target.is_local_endpoint,
+            target.context_tokens,
+            target.pricing,
+        );
+    }
+}
+
+#[derive(Clone)]
+struct QuickChoice {
+    label: String,
+    profile_id: Option<String>,
+    preset_id: Option<&'static str>,
+    available: bool,
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    api_base: String,
 }
 
 #[derive(Clone, Default)]
@@ -2636,6 +2956,8 @@ struct LlmSetupModalState {
     open: bool,
     field: usize,
     provider_idx: usize, // 0=gemini, 1=openai, 2=anthropic
+    quick_idx: usize,
+    quick_choices: Vec<QuickChoice>,
     model: String,
     api_base: String,
     api_key: String,   // RAM-only input buffer; cleared immediately on close/apply
@@ -2643,7 +2965,10 @@ struct LlmSetupModalState {
     allow_custom_host: bool,
     profile_id: String,
     api_key_env: String,
-    profile_summaries: Vec<String>,
+    detected_hints: Vec<String>,
+    models: Vec<crate::llm_catalog::ModelInfo>,
+    model_idx: usize,
+    status: Option<String>,
     error: Option<String>,
 }
 
@@ -2660,9 +2985,42 @@ impl LlmSetupModalState {
     }
 }
 
+fn provider_index_from_str(raw: &str) -> usize {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" => 0,
+        "openai" => 1,
+        "anthropic" => 2,
+        _ => 1,
+    }
+}
+
+fn effort_index_from_str(raw: &str) -> usize {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        _ => 0,
+    }
+}
+
+fn apply_quick_to_state(st: &mut LlmSetupModalState, q: &QuickChoice) {
+    st.provider_idx = provider_index_from_str(&q.provider);
+    st.model = q.model.clone();
+    st.api_base = q.api_base.clone();
+    st.effort_idx = effort_index_from_str(q.effort.as_deref().unwrap_or("auto"));
+    st.api_key_env.clear();
+    st.profile_id = q.profile_id.clone().unwrap_or_default();
+    // Never carry a typed session key across a provider/endpoint switch.
+    st.api_key.clear();
+    st.models.clear();
+    st.model_idx = 0;
+    st.status = None;
+    st.error = None;
+}
+
 fn render_llm_setup_modal(f: &mut ratatui::Frame<'_>, area: Rect, st: &LlmSetupModalState) {
-    let w = area.width.saturating_sub(6).min(78);
-    let h = area.height.saturating_sub(4).min(22);
+    let w = area.width.saturating_sub(6).min(86);
+    let h = area.height.saturating_sub(2).min(28);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let popup = Rect {
@@ -2673,7 +3031,7 @@ fn render_llm_setup_modal(f: &mut ratatui::Frame<'_>, area: Rect, st: &LlmSetupM
     };
     f.render_widget(Clear, popup);
 
-    let providers = ["gemini", "openai (or local)", "anthropic"];
+    let providers = ["gemini", "openai", "anthropic"];
     let efforts = ["auto", "low", "medium", "high"];
     let masked_key = if st.api_key.is_empty() {
         "(empty — uses env var or local endpoint)".to_string()
@@ -2697,6 +3055,13 @@ fn render_llm_setup_modal(f: &mut ratatui::Frame<'_>, area: Rect, st: &LlmSetupM
         ])
     };
 
+    let active_choice = st.quick_choices.get(st.quick_idx);
+    let quick_label = active_choice
+        .map(|q| q.label.clone())
+        .unwrap_or_else(|| "(no profiles/presets)".to_string());
+    let selected_preset = active_choice
+        .and_then(|q| q.preset_id)
+        .and_then(crate::llm_catalog::preset_by_id);
     let mut lines = vec![
         Line::from(Span::styled(
             "RAM only — API keys are NEVER written to disk, ticks, or transcripts.",
@@ -2705,16 +3070,26 @@ fn render_llm_setup_modal(f: &mut ratatui::Frame<'_>, area: Rect, st: &LlmSetupM
         Line::from(""),
         row(
             0,
-            "Provider [←/→]",
-            providers[st.provider_idx % 3].to_string(),
+            "Profile / Preset [←/→]",
+            format!(
+                "{quick_label} · provider:{}",
+                providers[st.provider_idx % 3]
+            ),
         ),
         row(
             1,
             "Model",
             if st.model.is_empty() {
-                "(default for provider)".to_string()
-            } else {
+                "(fetch with Ctrl+L or type a model id)".to_string()
+            } else if st.models.is_empty() {
                 st.model.clone()
+            } else {
+                format!(
+                    "{} ({}/{})",
+                    st.model,
+                    st.model_idx.saturating_add(1),
+                    st.models.len()
+                )
             },
         ),
         row(
@@ -2756,10 +3131,35 @@ fn render_llm_setup_modal(f: &mut ratatui::Frame<'_>, area: Rect, st: &LlmSetupM
             },
         ),
     ];
-
-    if !st.profile_summaries.is_empty() {
+    if let Some(preset) = selected_preset {
+        let env_note = preset
+            .env_hint
+            .map(|name| format!(" · env: {name}"))
+            .unwrap_or_default();
         lines.push(Line::from(Span::styled(
-            format!("Registered: {}", st.profile_summaries.join(" · ")),
+            format!("Preset note: {}{env_note}", preset.notes),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if !st.models.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Fetched models (←/→ on Model): {} · {} · ...",
+                st.models[0].id,
+                st.models.get(1).map(|m| m.id.as_str()).unwrap_or("-")
+            ),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    if !st.detected_hints.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("Env detected: {}", st.detected_hints.join(" · ")),
+            Style::default().fg(Color::Green),
+        )));
+    }
+    if let Some(status) = &st.status {
+        lines.push(Line::from(Span::styled(
+            status.clone(),
             Style::default().fg(Color::Cyan),
         )));
     }
@@ -2770,7 +3170,7 @@ fn render_llm_setup_modal(f: &mut ratatui::Frame<'_>, area: Rect, st: &LlmSetupM
         )));
     }
     lines.push(Line::from(Span::styled(
-        "Tab/↑↓: move · ←/→: cycle · Enter: apply to session · Ctrl+S: save profile · Esc: close",
+        "Tab/↑↓ move · ←/→ cycle/select · Ctrl+L list models · Enter apply · Ctrl+S save · Esc close",
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -3454,6 +3854,93 @@ mod tests {
             resolve_live_llm_header(None, "static-model", Some(ReasoningEffort::Low));
         assert_eq!(model, "static-model");
         assert_eq!(effort, Some(ReasoningEffort::Low));
+    }
+
+    #[test]
+    fn llm_setup_modal_lists_profiles_and_presets_and_applies_them() {
+        use crate::llm_profile::LlmProfileHandle;
+        use onyx_soul_agents::AgentHost;
+
+        let host = AgentHost::builder(1).build().unwrap();
+
+        // 1) Local profile from `[[llm_profiles]]`: modal lists it and fast-path applies it.
+        let profiles = vec![onyx_workspace::LlmProfileConfig {
+            id: "local-ollama".to_string(),
+            provider: "openai".to_string(),
+            model: "qwen2.5-coder:14b".to_string(),
+            effort: Some("low".to_string()),
+            api_base: Some("http://127.0.0.1:11434/v1".to_string()),
+            api_key_env: None,
+            harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
+        }];
+        let handle = LlmProfileHandle::new_unconfigured(&profiles, false, String::new());
+        let driver = TuiDriver::new(host.vocab())
+            .unwrap()
+            .with_llm_profile(handle.clone());
+        {
+            let mut inner = driver.inner.borrow_mut();
+            assert!(
+                inner.llm_setup.open,
+                "unconfigured TUI opens the /llm modal"
+            );
+            let preset_ids: Vec<&str> = inner
+                .llm_setup
+                .quick_choices
+                .iter()
+                .filter_map(|q| q.preset_id)
+                .collect();
+            assert!(preset_ids.contains(&"openrouter"));
+            assert!(preset_ids.contains(&"opencode-go"));
+            assert!(preset_ids.contains(&"ollama"));
+            let idx = inner
+                .llm_setup
+                .quick_choices
+                .iter()
+                .position(|q| q.profile_id.as_deref() == Some("local-ollama"))
+                .expect("configured profile must be listed");
+            inner.llm_setup.quick_idx = idx;
+            let q = inner.llm_setup.quick_choices[idx].clone();
+            apply_quick_to_state(&mut inner.llm_setup, &q);
+            inner.llm_setup.api_key = "typed-key-must-clear".to_string();
+            apply_quick_to_state(&mut inner.llm_setup, &q);
+            assert!(inner.llm_setup.api_key.is_empty());
+            inner.apply_llm_setup(false);
+            assert!(!inner.llm_setup.open);
+        }
+        let snap = handle.public_snapshot();
+        assert!(snap.configured);
+        assert_eq!(snap.active_profile_id, "local-ollama");
+        assert_eq!(snap.model, "qwen2.5-coder:14b");
+
+        // 2) Preset fast path without a profile: Ollama local needs no key and remembers the target.
+        let handle2 = LlmProfileHandle::new_unconfigured(&[], false, String::new());
+        let driver2 = TuiDriver::new(host.vocab())
+            .unwrap()
+            .with_llm_profile(handle2.clone());
+        {
+            let mut inner = driver2.inner.borrow_mut();
+            let idx = inner
+                .llm_setup
+                .quick_choices
+                .iter()
+                .position(|q| q.preset_id == Some("ollama"))
+                .expect("ollama preset listed");
+            inner.llm_setup.quick_idx = idx;
+            let q = inner.llm_setup.quick_choices[idx].clone();
+            apply_quick_to_state(&mut inner.llm_setup, &q);
+            inner.apply_llm_setup(false);
+            assert!(!inner.llm_setup.open);
+        }
+        let snap2 = handle2.public_snapshot();
+        assert!(snap2.configured);
+        assert_eq!(snap2.provider, "openai");
+        assert_eq!(snap2.model, "qwen2.5-coder:14b");
+        assert_eq!(snap2.api_base.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        assert!(snap2.remembered.is_some());
     }
 
     #[test]
