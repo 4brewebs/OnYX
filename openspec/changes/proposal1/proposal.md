@@ -1,6 +1,6 @@
 # Proposal: proposal1 (FreeHand-derived harness improvements)
 
-**Owner:** Lince (soul-agents, open-onyx adapter). **Release:** after 0.2.1, not scheduled. **Status:** proposal; not approved for implementation. **Source:** review of [microsoft/FreeHand](https://github.com/microsoft/FreeHand) at `1ac2ba4` (2026-12-07) by Lince and Colorado; ideas only, no code is ported (FreeHand is Python, MIT).
+**Owner:** Lince (soul-agents, open-onyx adapter). **Release:** 0.2.1. **Status:** implemented and included in the 0.2.1 release. **Source:** review of [microsoft/FreeHand](https://github.com/microsoft/FreeHand) at `1ac2ba4` (2026-12-07) by Lince and Colorado; ideas only, no code is ported (FreeHand is Python, MIT).
 
 ## Why
 

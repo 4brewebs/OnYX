@@ -1,6 +1,6 @@
 # Proposal: proposal2 (getting more out of small models)
 
-**Owner:** Lince (open-onyx adapter, bench). **Release:** after 0.2.1, not scheduled. **Status:** proposal; not approved for implementation. **Source:** code review by Lince and Colorado on 2026-12-07, prompted by the question of whether token use is really under control.
+**Owner:** Lince (open-onyx adapter, bench). **Release:** 0.2.1. **Status:** implemented and included in the 0.2.1 release (including the `harden-harness-release-blockers` follow-up). **Source:** code review by Lince and Colorado on 2026-12-07, prompted by the question of whether token use is really under control.
 
 ## Why
 
