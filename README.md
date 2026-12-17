@@ -90,12 +90,6 @@ The timeline is the product:
 
 ```bash
 cargo install open-onyx
-# 0.2.1 is a pre-release: crates.io still ships 0.2.0. To try 0.2.1, build from source:
-#   git clone https://github.com/4brewebs/OnYX && cd OnYX && git switch release/0.2.1
-#   cargo run --release -p open-onyx -- serve        # build and start the Web PWA
-#   cargo build --release -p open-onyx               # or build, then: ./target/release/openonyx serve
-#   cargo install --path open-onyx --locked          # or install the binary from this checkout
-#   openonyx --version                               # -> openOnyx 0.2.1
 
 export GEMINI_API_KEY="..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
@@ -111,12 +105,6 @@ openonyx chat --auto-save
 
 ```powershell
 cargo install open-onyx
-# 0.2.1 is a pre-release: crates.io still ships 0.2.0. To try 0.2.1, build from source:
-#   git clone https://github.com/4brewebs/OnYX; cd OnYX; git switch release/0.2.1
-#   cargo run --release -p open-onyx -- serve        # build and start the Web PWA
-#   cargo build --release -p open-onyx               # or build, then: .\target\release\openonyx.exe serve
-#   cargo install --path open-onyx --locked          # or install the binary from this checkout
-#   openonyx --version                               # -> openOnyx 0.2.1
 
 $env:GEMINI_API_KEY = "..."     # Google AI Studio
 # --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
