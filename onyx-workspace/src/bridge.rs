@@ -732,7 +732,18 @@ impl PlatformDriver for WorkspaceToolBridge {
         // (`deny > ask > allow`) y escalado monótono *Scent-Heated Approval* (`Allow -> Ask`)
         // antes de delegar la interacción humana al driver interno.
         let current_mode = self.current_mode(graph);
-        for view in pending_approvals(graph, &self.vocab) {
+        let pending_approval_views = pending_approvals(graph, &self.vocab);
+        // `FIX-01`: poda `handled_approvals` al conjunto pendiente actual (paridad con
+        // `RecordingBridge`): evita crecimiento ilimitado y permite reutilizar `(agent, request)`
+        // tras un restore aunque el caller no haya cableado `with_restore_epoch`.
+        let active_approval_keys: BTreeSet<(u64, u64)> = pending_approval_views
+            .iter()
+            .filter(|v| v.pending_approval.is_some())
+            .map(|v| (v.agent.0, v.request))
+            .collect();
+        self.handled_approvals
+            .retain(|key| active_approval_keys.contains(key));
+        for view in pending_approval_views {
             let Some(pending) = &view.pending_approval else {
                 continue;
             };
@@ -898,7 +909,22 @@ impl PlatformDriver for WorkspaceToolBridge {
         if let Some(inner) = self.inner.as_mut() {
             inner.present(graph, surfaces);
         }
-        for (agent, request, pending) in pending_tool_calls(graph, &self.vocab) {
+        let pending_calls = pending_tool_calls(graph, &self.vocab);
+        // `FIX-01`: poda `dispatched` al conjunto pendiente actual (paridad con
+        // `RecordingBridge`): una clave que dejó de estar pendiente en el grafo (porque se
+        // consumió su respuesta o porque hubo un restore) sale del conjunto aunque el caller
+        // no haya inyectado `restore_epoch`.
+        let active_call_keys: BTreeSet<(u64, u64)> = pending_calls
+            .iter()
+            .filter(|(_, _, pending)| {
+                pending.tool != "spawn_agent"
+                    && !is_async_subagent_tool(&pending.tool)
+                    && !is_host_timeline_tool(&pending.tool)
+            })
+            .map(|(agent, request, _)| (agent.0, *request))
+            .collect();
+        self.dispatched.retain(|key| active_call_keys.contains(key));
+        for (agent, request, pending) in pending_calls {
             if pending.tool == "spawn_agent"
                 || is_async_subagent_tool(&pending.tool)
                 || is_host_timeline_tool(&pending.tool)

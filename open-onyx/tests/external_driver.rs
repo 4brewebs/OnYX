@@ -487,7 +487,6 @@ fn timeout_kills_harness_and_same_group_descendants() {
 /// Tras un timeout no se propone nada parcial y el worktree se descarta.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "BUG: FIX-82 tras timeout del harness externo, capture_subagent_commit recoge lo escrito a medias (touched_files=[partial.txt]) y el worktree queda montado: solo se omite la captura si cancelled (open-onyx/src/subagent.rs:1485-1503)"]
 fn timeout_proposes_nothing_partial_and_discards_worktree() {
     let sc = Scenario::new("ext_partial");
     sc.harness(HANG);
@@ -751,7 +750,6 @@ fn swallowed_completion() -> Option<(String, String)> {
 /// job perdido. Con el producto corregido el test tarda ~40 s y pasa.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-99 SubagentManager::status (llamado desde publish_snapshot, web.rs:1252, y desde /subagents, command.rs:1199) drena y descarta las finalizaciones (`let _ = self.poll_completions()`, subagent.rs:766-784): si ocurre entre el envío del worker y el poll del driver, el root nunca recibe «[subagent … finished]» y la propuesta no se ingiere (subagent.rs:725-756, :1794)"]
 fn state_publication_must_not_swallow_the_completion_notification() {
     for attempt in 1..=40 {
         if let Some((id, st)) = swallowed_completion() {
@@ -767,7 +765,6 @@ fn state_publication_must_not_swallow_the_completion_notification() {
 /// línea temporal rebobinada.
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-85 la finalización tardía de un job externo lanzado antes de /rewind se inyecta en el grafo rebobinado (notificación «[subagent … finished]» y propuesta) aunque ese spawn ya no existe: SubagentManager no sabe del rewind (open-onyx/src/subagent.rs:1788-1815; session.rs:406-466)"]
 fn late_completion_after_rewind_is_not_applied() {
     let sc = Scenario::new("ext_late");
     sc.harness("sleep 4; echo late > touched.txt; echo done > \"$CTRL/finished\"");
