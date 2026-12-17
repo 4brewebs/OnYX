@@ -4,7 +4,7 @@
 //! - Captura el *working tree* real de `root` (incluyendo cambios sin commitear) mediante
 //!   [`capture_git_tree_checkpoint`] + `git commit-tree` efímero sin tocar `HEAD` ni `.git/index`.
 //! - La salida del *worktree* en [`WorktreeManager::create_worktree`] usa el mismo Git
-//!   endurecido que el checkpoint ([`git_cmd`], FIX-102): config global/sistema excluida y
+//!   endurecido que el checkpoint (`git_cmd`, FIX-102): config global/sistema excluida y
 //!   hooks neutralizados. Así los bytes en disco del *worktree* coinciden con los blobs
 //!   capturados (el instalador de Git en Windows fija `core.autocrlf=true` en la config de
 //!   sistema; un checkout con esa config convertiría EOL y la reconciliación 3-way vería
