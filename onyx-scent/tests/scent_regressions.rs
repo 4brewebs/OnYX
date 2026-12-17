@@ -1,7 +1,7 @@
 //! Regresiones de `onyx-scent` (hallazgos de Colorado, `harness-scent.md`; numeración de
 //! Lince en `SDD-fixes.md`, FIX-68…FIX-81). Solo API pública del crate.
 //!
-//! - Cada bug reproducible va con `#[ignore = "BUG: FIX-NN …"]` y, al lado, un control verde.
+//! - Cada bug tiene su test de regresión activo (ya no `#[ignore]`) y, al lado, un control verde.
 //! - FIX-68 aborta el proceso (stack overflow → SIGABRT): el caso se ejecuta en un proceso
 //!   hijo relanzando este mismo binario de test (`current_exe`), nunca en un hilo.
 //! - FIX-72 (el binario `scent` no se compila en CI) y FIX-78 viven en `scent_cli.rs`, bajo
@@ -120,7 +120,6 @@ fn moderate_nesting_indexes_without_abort_in_child_process() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-68 visit/visit_children recursivos desbordan la pila con ~20 000 paréntesis anidados en un .rs y abortan el proceso entero (SIGABRT) (onyx-scent/src/lang.rs:182-198, :224)"]
 fn deep_nesting_does_not_abort_the_process() {
     for depth in [20_000, 100_000] {
         let (ok, stderr) = run_deep_child(depth);
@@ -147,7 +146,6 @@ fn utf8_workspace_indexes_every_file() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-69 un .rs con contenido no UTF-8 tumba el índice entero con Err(Parse) y se pierde good.rs (onyx-scent/src/index.rs:290-293)"]
 fn non_utf8_content_does_not_drop_the_rest_of_the_index() {
     let dir = TempDir::new("utf8_bad_content");
     fs::write(dir.path().join("good.rs"), "pub fn good_symbol() {}\n").unwrap();
@@ -160,7 +158,6 @@ fn non_utf8_content_does_not_drop_the_rest_of_the_index() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-69 un nombre de fichero no UTF-8 se normaliza con to_string_lossy y el join posterior no existe: Err(Io) tumba el índice entero (onyx-scent/src/index.rs:879, :237)"]
 fn non_utf8_file_name_does_not_drop_the_rest_of_the_index() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -200,7 +197,6 @@ fn toon_roundtrip_preserves_pipes_newlines_and_backslashes() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-70 decode_toon no invierte render_toon: un subject con # inicial se toma por comentario y los campos se recortan con trim (onyx-scent/src/toon.rs:109, :120-123)"]
 fn toon_roundtrip_preserves_leading_hash_and_spaces() {
     let rows = vec![row("#dir/a.rs::f", "  fn f()  ")];
     let out = render_toon(&rows, ToonPageOptions::default());
@@ -221,7 +217,6 @@ fn cache_is_written_under_regular_onyx_dir() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "BUG: FIX-71 si .onyx es un symlink fuera de la raíz, save_cache crea scent.idx y .gitignore fuera del workspace (onyx-scent/src/index.rs:133-138; cache.rs:32-52)"]
 fn symlinked_onyx_dir_does_not_write_outside_root() {
     let dir = TempDir::new("onyx_symlink");
     let ws = dir.path().join("ws");
@@ -270,7 +265,6 @@ fn cache_payload_is_stable_except_saved_at_field() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-73 saved_at_secs se escribe en el .idx y nunca se lee: dos guardados del mismo índice no son byte a byte iguales (onyx-scent/src/cache.rs:58-65, :130)"]
 fn cache_payload_is_byte_identical_for_identical_index() {
     let (a, b) = two_saves("idx_raw");
     assert!(a == b, "two saves of the same index differ");
@@ -316,7 +310,6 @@ fn heat_decays_with_in_range_decay() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-74 decay_bp fuera del rango documentado 0..=10_000 no se valida: con 60000 el vecino queda a la misma temperatura que el epicentro (onyx-scent/src/distiller.rs:12)"]
 fn out_of_range_decay_does_not_equalize_heat() {
     let (epi, nb) = neighbor_vs_epicenter(&DistillerConfig {
         iterations: 3,
@@ -334,7 +327,6 @@ fn distill_on_well_formed_arena_does_not_panic() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-75 una arista con source_id/target_id fuera de nodes provoca index out of bounds en distill_heat (onyx-scent/src/distiller.rs:73, :78)"]
 fn dangling_edge_does_not_panic() {
     let (_dir, idx, epi) = call_pair();
     let mut arena = ScentArena::new();
@@ -370,7 +362,6 @@ fn toon_paginates_small_rows_within_max_bytes() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-76 la primera fila TOON se emite aunque supere max_bytes (emitted > 0): 100 kB con max_bytes=512 (onyx-scent/src/toon.rs:70)"]
 fn first_toon_row_respects_max_bytes() {
     let rows = vec![row("s", &"x".repeat(100_000))];
     let out = render_toon(
@@ -431,7 +422,6 @@ fn typescript_class_heritage_yields_type_references() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-77 visit_java no emite raw_type_refs: extends/implements no generan referencias (onyx-scent/src/lang.rs:571-657)"]
 fn java_class_heritage_yields_type_references() {
     let rows = references_of(
         &[
@@ -451,7 +441,6 @@ fn java_class_heritage_yields_type_references() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-77 visit_python no emite raw_type_refs: las clases base no generan referencias (onyx-scent/src/lang.rs:466-570)"]
 fn python_class_bases_yield_type_references() {
     let rows = references_of(
         &[
@@ -483,7 +472,6 @@ fn root_target_and_node_modules_are_ignored() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-79 IGNORED_DIRS se aplica por nombre de componente a cualquier profundidad: src/target/mod.rs o pkg/node_modules no se indexan (onyx-scent/src/index.rs:834; decisión de diseño pendiente, SDD-fixes §7)"]
 fn nested_dirs_named_target_or_node_modules_are_indexed() {
     let dir = TempDir::new("ignored_nested");
     fs::create_dir_all(dir.path().join("src/target")).unwrap();
@@ -547,7 +535,6 @@ fn tampered_cache_with_stale_checksum_is_rejected() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-80 una caché .idx falsificada con checksum blake3 recalculado (sin clave) y stat coincidente se acepta sin rehash e inyecta símbolos inexistentes (onyx-scent/src/index.rs:259-261; cache.rs:118-125; decisión de diseño §7)"]
 fn forged_cache_with_valid_checksum_does_not_inject_symbols() {
     let (dir, mut bytes) = workspace_with_cache();
     assert!(replace_all(&mut bytes, b"real_fn", b"evil_fn") > 0);

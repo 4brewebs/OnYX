@@ -114,7 +114,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out = index.impact_toon(
                 &target,
                 &DistillerConfig {
-                    iterations: max_hops,
+                    // Mismo acotado 1..=6 que `scent_impact` del tool de workspace.
+                    iterations: max_hops.clamp(1, 6),
                     ..DistillerConfig::default()
                 },
                 opts,

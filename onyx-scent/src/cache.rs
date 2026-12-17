@@ -3,21 +3,34 @@
 //! Formato binario `ONYXSCI1`:
 //!
 //! ```text
-//! magic "ONYXSCI1" | format_version u32 LE | saved_at_secs u64 LE | entry_count u32 LE
+//! magic "ONYXSCI1" | format_version u32 LE | saved_at_secs u64 LE (siempre 0) | entry_count u32 LE
 //! entradas ordenadas por rel_path:
 //!   rel_path (u32 len + UTF-8) | lang u8 | file_len u64 | mtime_secs u64 | mtime_nanos u32
 //!   | blake3_hash [u8;32] | entities Vec | raw_calls Vec | raw_type_refs Vec
-//! checksum blake3 (32 B) sobre TODO lo anterior
+//! MAC blake3 keyed (32 B) sobre TODO lo anterior
 //! ```
 //!
-//! Cualquier anomalía (archivo ausente, truncado, magic/versión distinta, checksum
+//! `saved_at_secs` se mantiene en el layout por compatibilidad pero se escribe como `0`:
+//! dos guardados del mismo índice producen bytes idénticos. El checksum es un MAC
+//! `blake3::keyed_hash` con una clave local por usuario (`~/.onyx/scent.key`, override
+//! `ONYX_SCENT_KEY_FILE`): una caché falsificada dentro del workspace cuyo checksum se
+//! recalcule con `blake3::hash` sin clave se rechaza.
+//!
+//! Cualquier anomalía (archivo ausente, truncado, magic/versión distinta, MAC
 //! inválido) se ignora silenciosamente: el índice se reconstruye limpio y la tool nunca
 //! falla por causa de la caché.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Variable de entorno opcional para sobreescribir la clave local del MAC de la caché
+/// (útil en tests/CI herméticos; por defecto `~/.onyx/scent.key`).
+pub(crate) const SCENT_KEY_FILE_ENV: &str = "ONYX_SCENT_KEY_FILE";
 
 use crate::lang::{ParsedEntity, ParsedFile, RawCall, RawTypeRef};
 use crate::ontology::{EntityKind, RelationKind, ScentError, SupportedLang};
@@ -31,6 +44,10 @@ pub(crate) const CACHE_FILE_NAME: &str = "scent.idx";
 /// ignoran (una caché no escribible degrada el índice a memoria, nunca falla la tool).
 pub(crate) fn ensure_scent_gitignore(cache_dir: &Path) {
     let gitignore = cache_dir.join(".gitignore");
+    // Nunca escribir a través de un symlink: `.gitignore` podría apuntar fuera del workspace.
+    if fs::symlink_metadata(&gitignore).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     let required = ["scent.idx", "scent.idx.tmp*"];
     let existing = fs::read_to_string(&gitignore).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
@@ -52,17 +69,87 @@ pub(crate) fn ensure_scent_gitignore(cache_dir: &Path) {
     let _ = fs::write(&gitignore, out);
 }
 
-/// Serializa las entradas (ordenadas por `rel_path` gracias al `BTreeMap`) en el payload
-/// `ONYXSCI1` completo, incluyendo el checksum `blake3` final.
-pub(crate) fn serialize_cache(entries: &BTreeMap<String, ParsedFile>) -> Vec<u8> {
-    let saved_at_secs = SystemTime::now()
+/// Ruta de la clave local del MAC (`ONYX_SCENT_KEY_FILE` o `~/.onyx/scent.key`).
+fn cache_key_path() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os(SCENT_KEY_FILE_ENV) {
+        if !raw.is_empty() {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".onyx").join("scent.key"))
+}
+
+/// Clave de 32 bytes del MAC de la caché, fijada una vez por proceso. Si no se puede
+/// leer/crear el archivo local se usa una clave efímera de proceso (fail-closed: cachés
+/// de otro proceso no validan y se reconstruyen).
+fn cache_key() -> [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    *KEY.get_or_init(|| load_or_create_cache_key().unwrap_or_else(generate_ephemeral_key))
+}
+
+fn load_or_create_cache_key() -> Option<[u8; 32]> {
+    let path = cache_key_path()?;
+    if let Some(key) = read_key_file(&path) {
+        return Some(key);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let key = generate_ephemeral_key();
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            if file.write_all(&key).is_ok() {
+                return Some(key);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return read_key_file(&path);
+        }
+        Err(_) => {}
+    }
+    None
+}
+
+fn read_key_file(path: &Path) -> Option<[u8; 32]> {
+    let bytes = fs::read(path).ok()?;
+    bytes.try_into().ok()
+}
+
+fn generate_ephemeral_key() -> [u8; 32] {
+    let state = RandomState::new();
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let mut key = [0u8; 32];
+    for (i, chunk) in key.chunks_mut(8).enumerate() {
+        let mut h = state.build_hasher();
+        h.write_u64(i as u64);
+        h.write_u64(pid);
+        h.write_u128(nanos);
+        chunk.copy_from_slice(&h.finish().to_le_bytes());
+    }
+    key
+}
+
+/// Serializa las entradas (ordenadas por `rel_path` gracias al `BTreeMap`) en el payload
+/// `ONYXSCI1` completo, incluyendo el MAC `blake3` keyed final. Determinista: el campo
+/// `saved_at_secs` se escribe siempre como `0`.
+pub(crate) fn serialize_cache(entries: &BTreeMap<String, ParsedFile>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(entries.len() * 256 + 64);
     out.extend_from_slice(CACHE_MAGIC);
     out.extend_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&saved_at_secs.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
 
     for (rel_path, parsed) in entries {
@@ -101,7 +188,7 @@ pub(crate) fn serialize_cache(entries: &BTreeMap<String, ParsedFile>) -> Vec<u8>
         }
     }
 
-    let checksum = blake3::hash(&out);
+    let checksum = blake3::keyed_hash(&cache_key(), &out);
     out.extend_from_slice(checksum.as_bytes());
     out
 }
@@ -122,7 +209,7 @@ pub(crate) fn deserialize_cache(bytes: &[u8]) -> Result<BTreeMap<String, ParsedF
     }
     let checksummed = &bytes[..bytes.len() - 32];
     let expected: [u8; 32] = bytes[bytes.len() - 32..].try_into().unwrap();
-    if blake3::hash(checksummed).as_bytes() != &expected {
+    if blake3::keyed_hash(&cache_key(), checksummed).as_bytes() != &expected {
         return Err(invalid(PATH, "checksum mismatch"));
     }
 

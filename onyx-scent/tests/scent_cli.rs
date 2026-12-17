@@ -81,7 +81,6 @@ fn outline_with_zero_rows_behaves_like_one_row() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-78 el CLI pasa --max-hops 0 tal cual (iterations: 0, solo epicentros) en vez de acotar 1..=6 como el tool de workspace o salir con error (onyx-scent/src/bin/scent.rs; tools.rs:1760)"]
 fn impact_with_zero_hops_is_clamped_or_rejected() {
     let ws = workspace();
     let (ok, out) = scent(&ws.0, &["impact", "--target", "core_fn", "--max-hops", "0"]);
