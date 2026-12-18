@@ -4,7 +4,9 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
-### Fixed (SDD-fixes wave — FIX-26, FIX-68..FIX-99)
+## [0.2.1] - 2026-12-17
+
+### Fixed (SDD-fixes wave - FIX-26, FIX-68..FIX-99)
 
 All regression tests for these fixes are active (no `#[ignore]`) and run in `cargo test --workspace --locked`; the `scent` CLI suite runs in CI via `cargo test -p onyx-scent --features cli`.
 
@@ -38,9 +40,21 @@ All regression tests for these fixes are active (no `#[ignore]`) and run in `car
 - **Opt-in free harness (`onyx-workspace/src/{llm_profile.rs, policy.rs, tools.rs}`, `open-onyx/src/{llm_profile.rs, gemini.rs, openai.rs, anthropic.rs, main.rs}`)**: `harness = "free"` (default `"classic"`) uses a short descriptive prompt and exposes only `shell_exec` with optional `timeout_s` clamped to `[1, max_command_timeout]` (default 600 s); `Policy::validate` rejects `command_timeout > max_command_timeout` and refuses `harness = "free"` with effective sandbox `off`.
 - Tests: `onyx-soul-agents/tests/proposal1.rs`, `onyx-workspace/tests/{context_edit.rs, proposal1.rs}`, plus meter/rollback/free-harness tests in `open-onyx`.
 
-## [0.2.1] - 2026-12-10
+### Added (proposal2 - guided harness, profile limits, token compaction, bench runs and tool errors)
 
-### Fixed (`open-onyx` & `onyx-workspace` — release 0.2.1 audit follow-ups)
+- **Per-profile model limits and explicit pricing (`onyx-workspace/src/llm_profile.rs`, `open-onyx/src/{llm_profile.rs, context.rs}`)**: optional `context_tokens`, `price_in`, `price_cached_in` and `price_out`; explicit prices override built-ins, unknown models report cost `unknown` (never `0`), and local endpoints report `0` only when explicitly configured. `doctor` and the status bar warn once when a model window is assumed.
+- **Token-based auto-compaction (`open-onyx/src/context.rs`)**: auto-compaction triggers from provider-reported input tokens against the resolved model window (80 %), while the character budget remains only for degrading old tool outputs; the `[meter]` line reports `ctx` against the real window.
+- **Bench outcome metrics (`open-onyx/src/bench.rs`)**: `--runs N` repeats live candidates sequentially and adds `solve_rate`, `tokens_per_solved_task`, `mean_turns_solved`, `min_tokens_solved` and `max_tokens_solved`; harness variants (`@classic`, `@guided`, `@free`, `@guided-until-repair`) share the same worktree-isolated task.
+- **Guided harness and runtime switching (`onyx-soul-agents/src/{harness.rs, runtime.rs, vocab.rs}`, `open-onyx/src/command.rs`)**: `harness = "guided"` enforces fixed `localise -> repair -> validate` phases with the same tool definitions as the classic loop; `/harness guided|classic|free` emits `AgentHarnessSet` and applies at the next turn boundary without losing memory or the stored phase.
+- **Short corrective tool-call errors (`onyx-soul-agents/src/runtime.rs`, `onyx-workspace/src/tools.rs`)**: unknown tools or invalid arguments return a one-line error naming the field, expected type or allowed tools so small models can retry without re-reading the schema.
+- Tests: `onyx-soul-agents/tests/runtime.rs`, `open-onyx` command/context/bench tests and `openspec/changes/proposal2/`.
+
+### Changed (release 0.2.1 prep - versions and publication metadata)
+
+- **Version bump**: `onyx-soul-agents`, `onyx-scent`, `onyx-workspace` and `open-onyx` -> `0.2.1` (all crates with changes since `v0.2.0`); `onyx-core` and `onyx-soul` stay at `0.1.0`, and the unpublished example crates stay at the workspace `0.2.0`.
+- **Release docs**: promoted the `[Unreleased]` entries into this 0.2.1 section and removed the 0.2.1 pre-release / crates.io-0.2.0 source-build notes from the EN/ES READMEs.
+
+### Fixed (`open-onyx` & `onyx-workspace` - release 0.2.1 audit follow-ups)
 
 - **Glass-Box Graph `[hidden]` respected (`open-onyx/web/graph.css`, commit `aa84625`)**: `.gb-shelf` and `.gb-list` declare `display: flex`, which overrode the user-agent `[hidden] { display: none }` rule; in Classic mode the Concept Shelf stayed visible over the graph and the empty List kept occupying space. Added the explicit `.gb-shelf[hidden], .gb-list[hidden] { display: none; }` rule and a computed-style assertion in the `graph-wave4` Level H test.
 - **Workspace diff path validation rejects Git pathspec magic (`open-onyx/src/workspace_view.rs`, commits `8d7c9f7`, `a0bf729`)**: `is_clean_rel_path` now rejects leading `:`/`!`/`^`, glob characters (`* ? [ ]`) and control characters, and `GitRunner` forces `GIT_LITERAL_PATHSPECS=1` so a changed file with a magic-looking name (e.g. `:(top).env`) cannot resolve to a hidden `.env` diff. `GitRunner` also dropped the invalid empty `-c diff.external=` override (Git treated it as an external diff command and failed on Unix) and now injects `--no-ext-diff --no-textconv` on every `diff` invocation. Covered by new `diff_rejects_bad_paths` cases and the Unix regression `diff_literal_pathspec_cannot_read_control_plane_secret`.
