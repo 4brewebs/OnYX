@@ -54,9 +54,9 @@ Cuando tu terminal tiene al menos **100 columnas de ancho**, la zona central se 
 - Si ambos están activos a la vez, la columna derecha se divide `50%` / `50%` verticalmente.
 
 ### Panel de aprobación con diff unificado (`y` / `n`)
-Cuando cualquier agente solicita una herramienta mutante (`fs_write`, `fs_edit`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) que requiere confirmación:
+Cuando cualquier agente solicita una herramienta mutante (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start`, `service_stop`, `service_exec`) que requiere confirmación:
 - El panel de aprobación identifica explícitamente al solicitante: **`[agent #id name]`** (muy útil cuando delegas trabajo a subagentes).
-- Para `fs_write` y `fs_edit` (incluyendo ediciones atómicas multi-hunk), se calcula una **vista previa de diff unificado en color** antes de escribir nada en disco.
+- Para `fs_write`, `fs_edit` (incluyendo ediciones atómicas multi-hunk) y cada entrada de `fs_batch_edit` (una única aprobación enumera todas las rutas del lote), se calcula una **vista previa de diff unificado en color** antes de escribir nada en disco.
 - Pulsa **`y`** para aprobar o **`n`** para rechazar.
 - **Solo desde `F1 Chat`**: en las vistas efímeras `F2..F5` las teclas `y`/`n` **nunca** aprueban ni deniegan; la tira de pestañas muestra el badge `[F1 Chat !APPROVAL]` para recordarte volver a `F1` a revisar el diff y la línea `# impact:`.
 
@@ -88,9 +88,10 @@ Más allá del esfuerzo, el objetivo LLM completo (proveedor, modelo, `api_base`
 
 - **Perfiles**: bloques `[[llm_profiles]]` en `.onyx/config.toml` (workspace confiado) con `id`, `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort`, `api_base` opcional y `api_key_env` opcional. **Nunca** se admiten claves literales en el archivo (detalles en el capítulo 03).
 - **Comandos slash**: `/profile [id]` lista o aplica un perfil, `/provider <gemini|openai|anthropic>`, `/model <name>` y `/effort <auto|low|medium|high>`. El cambio se aplica en la siguiente frontera de tick y queda sellado en la transcripción `ONYXTR2` (replay determinista).
+- **Arranque `unconfigured` y `/llm`**: si no hay proveedor, perfil disponible ni credenciales, `chat`/`serve` arrancan sin objetivo (0 llamadas de red) y abren el overlay local `/llm` (alias `/setup`, también en `Ctrl+K`) o el modal Web; la configuración se aplica en RAM (la API key nunca toca disco ni ticks). En `serve` se envía por `POST /api/v1/llm/config` (capítulo 07). Un `--thinking-budget`/`ANTHROPIC_THINKING_BUDGET` o `--api-base` explícito de CLI también prevalecen cuando el perfil se autodetecta.
 - **Cabecera viva**: la fila de título pasa a mostrar `provider/model (effort:...)` del objetivo actual en lugar del de arranque.
-- **Paleta `Ctrl+K`**: alternativa sin teclear — filtras perfiles, proveedores y esfuerzos y ejecutas con `Enter` (las acciones LLM pasan por el bus determinista, igual que si las tecleas; un perfil sin credenciales se muestra como `unavailable` con su motivo y no es seleccionable).
-- **Web UI (`openonyx serve`)**: el botón *LLM target* (subtítulo de la marca) abre un diálogo modal con perfil/modelo/esfuerzo y botones Apply/Cancel, sin exponer credenciales al navegador.
+- **Paleta `Ctrl+K`**: alternativa sin teclear - filtras perfiles, proveedores y esfuerzos y ejecutas con `Enter` (las acciones LLM pasan por el bus determinista, igual que si las tecleas; un perfil sin credenciales se muestra como `unavailable` con su motivo y no es seleccionable).
+- **Web UI (`openonyx serve`)**: el botón *LLM target* (subtítulo de la marca) abre el gestor centralizado `#llm-modal` (perfiles, proveedor, modelo, `api_base`, esfuerzo y API key de solo lectura en RAM), sin exponer credenciales al navegador (capítulo 07).
 
 > Las credenciales **nunca** viven en el config: cada perfil resuelve su clave por `api_key_env` (o la variable estándar del proveedor → `ONYX_API_KEY`). Un perfil sin clave o con `api_base` rechazada se lista como `unavailable` con su motivo accionable.
 
@@ -123,6 +124,7 @@ Para evitar que sesiones largas agoten la ventana de contexto o disparen el cost
 - **Tier 0 (Completo)**: las últimas 10 observaciones de herramientas se envían íntegras al modelo.
 - **Tier 1 (Resumen con coordenadas)**: observaciones antiguas de `fs_read`, `scent_outline`, `scent_impact`, `code_search`, `glob_files` y `shell_exec` se comprimen determinísticamente preservando rutas, rangos de líneas y códigos de salida, manteniendo prefijos estables para maximizar el *prompt caching*.
 - **Tier 2 (Compactación `/compact` y auto-compactación)**: al llegar al umbral automático (`80%` de presupuesto de contexto) o al invocar manualmente `/compact [focus]`, `CommandSpawnerSystem` inserta un límite `[session_summary]` verificado en la memoria del agente.
+- **Plantilla de checkpoint (`[session_summary]`)**: el resumen de Tier 2 usa siempre cinco secciones fijas y en este orden: `goal`, `decisions`, `done`, `pending` y `files`. Las secciones vacías se renderizan como `(none)` y los ítems multilínea (p. ej. `active_plan`) conservan su bloque indentado. Dentro de cada sección se mantienen etiquetas útiles (`focus`, `prior_summary`, `latest_conclusions`, `focus_matches`, `tools_used`, `pending_errors`, `recent_user_turns`, `files_modified`, `files_read`, `files_found`).
 
 ### Cómo sacar partido a `/compact [focus]`
 
@@ -249,7 +251,8 @@ Estas primitivas se **sellan en `ONYXTR2`** (`/__onyx_det_*`): el replay offline
 | `/services` | Muestra estado `@TOON v1` de servicios definidos en `sprout.toml` |
 | `/service <start\|stop\|logs> <id\|all> [tail]` | Controla servicios Sprout directamente desde la TUI |
 | `/new [goal]` | Prepara o lanza un agente raíz limpio |
-| `/profile [id]`, `/provider <gemini\|openai>`, `/model <name>`, `/effort <auto\|low\|medium\|high>` | Cambian el objetivo LLM en caliente (sección 2.1) |
+| `/llm` (alias `/setup`) | Abre el overlay local de configuración LLM: proveedor, modelo, `api_base`, esfuerzo y API key solo en RAM (capítulo 07) |
+| `/profile [id]`, `/provider <gemini\|openai\|anthropic>`, `/model <name>`, `/effort <auto\|low\|medium\|high>` | Cambian el objetivo LLM en caliente (sección 2.1) |
 | `/spawn [--driver <id>] <goal>` | Lanza un job asíncrono en worktree Git aislado (capítulo 05) |
 | `/subagents` | Lista los jobs asíncronos `[bg]` (estado, rama, archivos tocados) |
 | `/merge <job_id>` | Fusión 3-way del worktree del job (governance `Ask`/`Deny`, capítulo 03) |

@@ -1,5 +1,7 @@
 # WorldGraph
 
+> **Nota:** Para el visor web **Glass-Box Graph (`/graph`)** de `open-onyx` (modos Lanes, List y Classic, topología y stream SSE), consulta el [Capítulo 07 del manual (ES)](manual/07-espacio-de-trabajo-en-disco.md#5-visor-glass-box-graph-graph) / [Chapter 07 (EN)](manual/07-workspace-on-disk.md#5-glass-box-graph-viewer-graph).
+
 Este documento describe `WorldGraph`, el grafo del soul por defecto (`onyx-soul`). No es el contrato de otros souls. `AgentGraph`, en `onyx-soul-agents`, mantiene un índice de entrantes y un `destroy` quirúrgico del mismo estilo, con un formato de snapshot propio.
 
 ## Uso y límites

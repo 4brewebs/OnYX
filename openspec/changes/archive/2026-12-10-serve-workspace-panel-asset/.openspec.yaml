@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Embed and serve /workspace-panel.js as a public static asset loaded by a static script tag in index.html
+affected_areas:
+  - open-onyx/web
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §6.1, D-7, U7 (server part only)

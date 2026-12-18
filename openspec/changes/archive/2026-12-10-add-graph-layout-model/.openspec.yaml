@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Pure graph model: events, pairing, ordinal axis, neighbours
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §5, §8.4.2, §11.6; G-U3

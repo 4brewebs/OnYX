@@ -31,7 +31,7 @@ use crate::policy::{
 };
 use crate::sandbox::{
     ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
-    prepare_sandboxed_shell_command,
+    prepare_sandboxed_shell_command_with_cgroup,
 };
 use crate::tools::{read_pipe_capped, scrub_secrets, truncate_utf8};
 
@@ -405,17 +405,30 @@ pub fn run_verify_on_edit(
     impacted_tests: &[String],
     cancel: impl Fn() -> bool,
 ) -> Option<String> {
+    run_verify_on_edit_files(policy, &[rel_path.to_string()], impacted_tests, cancel)
+}
+
+/// Igual que [`run_verify_on_edit`] pero para varios archivos mutateados a la vez
+/// (`fs_batch_edit`): une las rutas candidatas y ejecuta cada comando una sola vez.
+pub fn run_verify_on_edit_files(
+    policy: &WorkspacePolicy,
+    rel_paths: &[String],
+    impacted_tests: &[String],
+    cancel: impl Fn() -> bool,
+) -> Option<String> {
     let cfg = &policy.verify;
     if !cfg.on_edit || cfg.rules.is_empty() {
         return None;
     }
 
-    // 1) Candidatos deterministas: el editado primero, luego los archivos de los tests
+    // 1) Candidatos deterministas: los editados primero, luego los archivos de los tests
     //    impactados (≤ 2 hops) sin duplicados.
     let mut candidates: Vec<String> = Vec::new();
-    let norm = rel_path.replace('\\', "/");
-    if !norm.is_empty() {
-        candidates.push(norm);
+    for rel_path in rel_paths {
+        let norm = rel_path.replace('\\', "/");
+        if !norm.is_empty() && !candidates.iter().any(|c| c == &norm) {
+            candidates.push(norm);
+        }
     }
     for test in impacted_tests {
         if let Some(file) = test.split("::").next() {
@@ -447,6 +460,31 @@ pub fn run_verify_on_edit(
     if matched.is_empty() {
         return None;
     }
+    run_matched_verify_rules(policy, &matched, impacted_tests, &cancel)
+}
+
+/// Runs every configured `[[verify.rules]]` command (used by the guided
+/// validate phase) regardless of `on_edit` or edited-file globs. Returns the
+/// same `[verify: PASS|FAIL|BLOCKED]` block as Verify-on-Edit, or `None` when
+/// no rules are configured.
+pub fn run_verify_all_rules(policy: &WorkspacePolicy, cancel: impl Fn() -> bool) -> Option<String> {
+    if policy.verify.rules.is_empty() {
+        return None;
+    }
+    let matched: Vec<&VerifyRule> = policy.verify.rules.iter().collect();
+    run_matched_verify_rules(policy, &matched, &[], &cancel)
+}
+
+fn run_matched_verify_rules(
+    policy: &WorkspacePolicy,
+    matched: &[&VerifyRule],
+    impacted_tests: &[String],
+    cancel: &dyn Fn() -> bool,
+) -> Option<String> {
+    if matched.is_empty() {
+        return None;
+    }
+    let cfg = &policy.verify;
 
     // 3) Ejecución fail-fast con gobernanza `[permissions].deny`.
     // Sufijo determinista `impacted_tests` (mismo en PASS y FAIL, si no está vacío).
@@ -461,7 +499,7 @@ pub fn run_verify_on_edit(
         format!(" impacted_tests: [{tests}]")
     };
     let mut succeeded: Vec<&str> = Vec::new();
-    for rule in &matched {
+    for rule in matched {
         let args_json = format!(
             r#"{{"command":{}}}"#,
             serde_json::to_string(&rule.command).unwrap_or_else(|_| "\"\"".to_string())
@@ -473,7 +511,7 @@ pub fn run_verify_on_edit(
             ));
         }
         let secs = clamp_max_secs(rule.max_secs.unwrap_or(cfg.max_secs));
-        match exec_verify_command(policy, &rule.command, Duration::from_secs(secs), &cancel) {
+        match exec_verify_command(policy, &rule.command, Duration::from_secs(secs), cancel) {
             Ok(()) => succeeded.push(rule.command.as_str()),
             Err(VerifyRunError::Exit(code, diag)) => {
                 return Some(format!(
@@ -519,9 +557,13 @@ fn exec_verify_command(
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), VerifyRunError> {
     let sandbox_tmp = ensure_sandbox_tmp_dir(&policy.root).map_err(VerifyRunError::Spawn)?;
-    let mut cmd =
-        prepare_sandboxed_shell_command(&policy.sandbox, &policy.root, &sandbox_tmp, command)
-            .map_err(VerifyRunError::Spawn)?;
+    let (mut cmd, job_cgroup) = prepare_sandboxed_shell_command_with_cgroup(
+        &policy.sandbox,
+        &policy.root,
+        &sandbox_tmp,
+        command,
+    )
+    .map_err(VerifyRunError::Spawn)?;
     cmd.current_dir(clean_process_path(&policy.root))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -530,7 +572,7 @@ fn exec_verify_command(
     let mut child: Child = cmd
         .spawn()
         .map_err(|e| VerifyRunError::Spawn(format!("failed to spawn verify command: {e}")))?;
-    let mut job = ProcessJob::assign(&child, policy.sandbox.limits());
+    let mut job = ProcessJob::assign_with_cgroup(&child, policy.sandbox.limits(), job_cgroup);
     let out_handle = read_pipe_capped(child.stdout.take(), VERIFY_DIAGNOSTIC_CAP_BYTES);
     let err_handle = read_pipe_capped(child.stderr.take(), VERIFY_DIAGNOSTIC_CAP_BYTES);
     let deadline = Instant::now() + timeout;

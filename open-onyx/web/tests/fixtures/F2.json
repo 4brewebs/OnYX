@@ -1,0 +1,8228 @@
+{
+  "schema": "onyx.graph.topology.v1",
+  "tick": 281,
+  "mode": "live",
+  "total_concepts": 500,
+  "degraded": false,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "workspace",
+      "lane": 0,
+      "label": "workspace",
+      "badges": []
+    },
+    {
+      "id": 2,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_0.rs",
+      "badges": [
+        "dirty"
+      ]
+    },
+    {
+      "id": 3,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_1.rs",
+      "badges": []
+    },
+    {
+      "id": 4,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_2.rs",
+      "badges": []
+    },
+    {
+      "id": 5,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_3.rs",
+      "badges": [
+        "dirty"
+      ]
+    },
+    {
+      "id": 6,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_4.rs",
+      "badges": []
+    },
+    {
+      "id": 7,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_5.rs",
+      "badges": []
+    },
+    {
+      "id": 8,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_6.rs",
+      "badges": [
+        "dirty"
+      ]
+    },
+    {
+      "id": 9,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_7.rs",
+      "badges": []
+    },
+    {
+      "id": 10,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_8.rs",
+      "badges": []
+    },
+    {
+      "id": 11,
+      "kind": "file",
+      "lane": 0,
+      "label": "mod_9.rs",
+      "badges": [
+        "dirty"
+      ]
+    },
+    {
+      "id": 12,
+      "kind": "tool",
+      "lane": 2,
+      "label": "fs_read",
+      "badges": []
+    },
+    {
+      "id": 13,
+      "kind": "tool",
+      "lane": 2,
+      "label": "fs_edit",
+      "badges": [
+        "requires_approval"
+      ]
+    },
+    {
+      "id": 14,
+      "kind": "tool",
+      "lane": 2,
+      "label": "fs_write",
+      "badges": [
+        "requires_approval"
+      ]
+    },
+    {
+      "id": 15,
+      "kind": "tool",
+      "lane": 2,
+      "label": "shell_exec",
+      "badges": [
+        "requires_approval"
+      ]
+    },
+    {
+      "id": 16,
+      "kind": "agent",
+      "lane": 1,
+      "label": "openonyx",
+      "state": "waiting_approval",
+      "is_root": true,
+      "badges": [
+        "approval_pending"
+      ]
+    },
+    {
+      "id": 17,
+      "kind": "agent",
+      "lane": 1,
+      "label": "worker-1",
+      "state": "running",
+      "is_root": false,
+      "badges": []
+    },
+    {
+      "id": 18,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #18",
+      "mem_kind": "user",
+      "mem_seq": 1,
+      "mem_tick": 1,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 19,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #19",
+      "mem_kind": "system",
+      "mem_seq": 2,
+      "mem_tick": 2,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 20,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #3",
+      "mem_kind": "call",
+      "mem_seq": 3,
+      "mem_tick": 3,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 21,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #21",
+      "mem_kind": "tool_error",
+      "mem_seq": 4,
+      "mem_tick": 3,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 22,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #5",
+      "mem_kind": "call",
+      "mem_seq": 5,
+      "mem_tick": 4,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 23,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #6",
+      "mem_kind": "observe",
+      "mem_seq": 6,
+      "mem_tick": 4,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 24,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #7",
+      "mem_kind": "call",
+      "mem_seq": 7,
+      "mem_tick": 5,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 25,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #8",
+      "mem_kind": "observe",
+      "mem_seq": 8,
+      "mem_tick": 5,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 26,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #9",
+      "mem_kind": "call",
+      "mem_seq": 9,
+      "mem_tick": 6,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 27,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #10",
+      "mem_kind": "observe",
+      "mem_seq": 10,
+      "mem_tick": 6,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 28,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #11",
+      "mem_kind": "call",
+      "mem_seq": 11,
+      "mem_tick": 7,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 29,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #12",
+      "mem_kind": "observe",
+      "mem_seq": 12,
+      "mem_tick": 7,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 30,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #13",
+      "mem_kind": "call",
+      "mem_seq": 13,
+      "mem_tick": 8,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 31,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #14",
+      "mem_kind": "observe",
+      "mem_seq": 14,
+      "mem_tick": 8,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 32,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #15",
+      "mem_kind": "call",
+      "mem_seq": 15,
+      "mem_tick": 9,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 33,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #16",
+      "mem_kind": "observe",
+      "mem_seq": 16,
+      "mem_tick": 9,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 34,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #17",
+      "mem_kind": "call",
+      "mem_seq": 17,
+      "mem_tick": 10,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 35,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #18",
+      "mem_kind": "observe",
+      "mem_seq": 18,
+      "mem_tick": 10,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 8
+    },
+    {
+      "id": 36,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #19",
+      "mem_kind": "call",
+      "mem_seq": 19,
+      "mem_tick": 11,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 37,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #20",
+      "mem_kind": "observe",
+      "mem_seq": 20,
+      "mem_tick": 11,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 38,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #21",
+      "mem_kind": "call",
+      "mem_seq": 21,
+      "mem_tick": 12,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 39,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #22",
+      "mem_kind": "observe",
+      "mem_seq": 22,
+      "mem_tick": 12,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 40,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #23",
+      "mem_kind": "call",
+      "mem_seq": 23,
+      "mem_tick": 38,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 41,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #24",
+      "mem_kind": "observe",
+      "mem_seq": 24,
+      "mem_tick": 38,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 42,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #25",
+      "mem_kind": "call",
+      "mem_seq": 25,
+      "mem_tick": 39,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 43,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #26",
+      "mem_kind": "observe",
+      "mem_seq": 26,
+      "mem_tick": 39,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 44,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #27",
+      "mem_kind": "call",
+      "mem_seq": 27,
+      "mem_tick": 40,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 45,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #28",
+      "mem_kind": "observe",
+      "mem_seq": 28,
+      "mem_tick": 40,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 46,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #29",
+      "mem_kind": "call",
+      "mem_seq": 29,
+      "mem_tick": 41,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 47,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #30",
+      "mem_kind": "observe",
+      "mem_seq": 30,
+      "mem_tick": 41,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 48,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #31",
+      "mem_kind": "call",
+      "mem_seq": 31,
+      "mem_tick": 42,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 49,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #32",
+      "mem_kind": "observe",
+      "mem_seq": 32,
+      "mem_tick": 42,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 40
+    },
+    {
+      "id": 50,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #33",
+      "mem_kind": "call",
+      "mem_seq": 33,
+      "mem_tick": 43,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 51,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #34",
+      "mem_kind": "observe",
+      "mem_seq": 34,
+      "mem_tick": 43,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 52,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #35",
+      "mem_kind": "call",
+      "mem_seq": 35,
+      "mem_tick": 44,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 53,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #36",
+      "mem_kind": "observe",
+      "mem_seq": 36,
+      "mem_tick": 44,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 54,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #37",
+      "mem_kind": "call",
+      "mem_seq": 37,
+      "mem_tick": 45,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 55,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #38",
+      "mem_kind": "observe",
+      "mem_seq": 38,
+      "mem_tick": 45,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 56,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #39",
+      "mem_kind": "call",
+      "mem_seq": 39,
+      "mem_tick": 46,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 57,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #40",
+      "mem_kind": "observe",
+      "mem_seq": 40,
+      "mem_tick": 46,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 58,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #41",
+      "mem_kind": "call",
+      "mem_seq": 41,
+      "mem_tick": 47,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 59,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #59",
+      "mem_kind": "tool_error",
+      "mem_seq": 42,
+      "mem_tick": 47,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 60,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #43",
+      "mem_kind": "call",
+      "mem_seq": 43,
+      "mem_tick": 48,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 61,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #44",
+      "mem_kind": "observe",
+      "mem_seq": 44,
+      "mem_tick": 48,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 62,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #45",
+      "mem_kind": "call",
+      "mem_seq": 45,
+      "mem_tick": 49,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 63,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #46",
+      "mem_kind": "observe",
+      "mem_seq": 46,
+      "mem_tick": 49,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 47
+    },
+    {
+      "id": 64,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #47",
+      "mem_kind": "call",
+      "mem_seq": 47,
+      "mem_tick": 50,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 65,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #48",
+      "mem_kind": "observe",
+      "mem_seq": 48,
+      "mem_tick": 50,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 66,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #49",
+      "mem_kind": "call",
+      "mem_seq": 49,
+      "mem_tick": 51,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 67,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #67",
+      "mem_kind": "denied",
+      "mem_seq": 50,
+      "mem_tick": 51,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 68,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #51",
+      "mem_kind": "call",
+      "mem_seq": 51,
+      "mem_tick": 52,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 69,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #52",
+      "mem_kind": "observe",
+      "mem_seq": 52,
+      "mem_tick": 52,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 70,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #53",
+      "mem_kind": "call",
+      "mem_seq": 53,
+      "mem_tick": 53,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 71,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #54",
+      "mem_kind": "observe",
+      "mem_seq": 54,
+      "mem_tick": 53,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 72,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #55",
+      "mem_kind": "call",
+      "mem_seq": 55,
+      "mem_tick": 54,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 73,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #56",
+      "mem_kind": "observe",
+      "mem_seq": 56,
+      "mem_tick": 54,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 74,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #57",
+      "mem_kind": "call",
+      "mem_seq": 57,
+      "mem_tick": 55,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 75,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #58",
+      "mem_kind": "observe",
+      "mem_seq": 58,
+      "mem_tick": 55,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 76,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #59",
+      "mem_kind": "call",
+      "mem_seq": 59,
+      "mem_tick": 56,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 77,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #60",
+      "mem_kind": "observe",
+      "mem_seq": 60,
+      "mem_tick": 56,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 54
+    },
+    {
+      "id": 78,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #61",
+      "mem_kind": "call",
+      "mem_seq": 61,
+      "mem_tick": 57,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 79,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #62",
+      "mem_kind": "observe",
+      "mem_seq": 62,
+      "mem_tick": 57,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 80,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #63",
+      "mem_kind": "call",
+      "mem_seq": 63,
+      "mem_tick": 58,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 81,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #64",
+      "mem_kind": "observe",
+      "mem_seq": 64,
+      "mem_tick": 58,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 82,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #65",
+      "mem_kind": "call",
+      "mem_seq": 65,
+      "mem_tick": 59,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 83,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #66",
+      "mem_kind": "observe",
+      "mem_seq": 66,
+      "mem_tick": 59,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 84,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #67",
+      "mem_kind": "call",
+      "mem_seq": 67,
+      "mem_tick": 60,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 85,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #68",
+      "mem_kind": "observe",
+      "mem_seq": 68,
+      "mem_tick": 60,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 86,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #69",
+      "mem_kind": "call",
+      "mem_seq": 69,
+      "mem_tick": 61,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 87,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #70",
+      "mem_kind": "observe",
+      "mem_seq": 70,
+      "mem_tick": 61,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 88,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #71",
+      "mem_kind": "call",
+      "mem_seq": 71,
+      "mem_tick": 62,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 89,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #72",
+      "mem_kind": "observe",
+      "mem_seq": 72,
+      "mem_tick": 62,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 90,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #73",
+      "mem_kind": "call",
+      "mem_seq": 73,
+      "mem_tick": 63,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 91,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #74",
+      "mem_kind": "observe",
+      "mem_seq": 74,
+      "mem_tick": 63,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 61
+    },
+    {
+      "id": 92,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #75",
+      "mem_kind": "call",
+      "mem_seq": 75,
+      "mem_tick": 64,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 93,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #76",
+      "mem_kind": "observe",
+      "mem_seq": 76,
+      "mem_tick": 64,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 94,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #77",
+      "mem_kind": "call",
+      "mem_seq": 77,
+      "mem_tick": 65,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 95,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #78",
+      "mem_kind": "observe",
+      "mem_seq": 78,
+      "mem_tick": 65,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 96,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #79",
+      "mem_kind": "call",
+      "mem_seq": 79,
+      "mem_tick": 66,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 97,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #97",
+      "mem_kind": "tool_error",
+      "mem_seq": 80,
+      "mem_tick": 66,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 98,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #81",
+      "mem_kind": "call",
+      "mem_seq": 81,
+      "mem_tick": 67,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 99,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #82",
+      "mem_kind": "observe",
+      "mem_seq": 82,
+      "mem_tick": 67,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 100,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #83",
+      "mem_kind": "call",
+      "mem_seq": 83,
+      "mem_tick": 68,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 101,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #84",
+      "mem_kind": "observe",
+      "mem_seq": 84,
+      "mem_tick": 68,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 102,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #85",
+      "mem_kind": "call",
+      "mem_seq": 85,
+      "mem_tick": 69,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 103,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #86",
+      "mem_kind": "observe",
+      "mem_seq": 86,
+      "mem_tick": 69,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 104,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #87",
+      "mem_kind": "call",
+      "mem_seq": 87,
+      "mem_tick": 70,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 105,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #88",
+      "mem_kind": "observe",
+      "mem_seq": 88,
+      "mem_tick": 70,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 68
+    },
+    {
+      "id": 106,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #89",
+      "mem_kind": "call",
+      "mem_seq": 89,
+      "mem_tick": 71,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 107,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #90",
+      "mem_kind": "observe",
+      "mem_seq": 90,
+      "mem_tick": 71,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 108,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #91",
+      "mem_kind": "call",
+      "mem_seq": 91,
+      "mem_tick": 72,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 109,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #92",
+      "mem_kind": "observe",
+      "mem_seq": 92,
+      "mem_tick": 72,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 110,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #93",
+      "mem_kind": "call",
+      "mem_seq": 93,
+      "mem_tick": 73,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 111,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #94",
+      "mem_kind": "observe",
+      "mem_seq": 94,
+      "mem_tick": 73,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 112,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #95",
+      "mem_kind": "call",
+      "mem_seq": 95,
+      "mem_tick": 74,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 113,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #113",
+      "mem_kind": "denied",
+      "mem_seq": 96,
+      "mem_tick": 74,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 114,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #97",
+      "mem_kind": "call",
+      "mem_seq": 97,
+      "mem_tick": 75,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 115,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #98",
+      "mem_kind": "observe",
+      "mem_seq": 98,
+      "mem_tick": 75,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 116,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #99",
+      "mem_kind": "call",
+      "mem_seq": 99,
+      "mem_tick": 76,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 117,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #100",
+      "mem_kind": "observe",
+      "mem_seq": 100,
+      "mem_tick": 76,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 118,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #101",
+      "mem_kind": "call",
+      "mem_seq": 101,
+      "mem_tick": 77,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 119,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #102",
+      "mem_kind": "observe",
+      "mem_seq": 102,
+      "mem_tick": 77,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 75
+    },
+    {
+      "id": 120,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #103",
+      "mem_kind": "call",
+      "mem_seq": 103,
+      "mem_tick": 78,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 121,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #104",
+      "mem_kind": "observe",
+      "mem_seq": 104,
+      "mem_tick": 78,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 122,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #105",
+      "mem_kind": "call",
+      "mem_seq": 105,
+      "mem_tick": 79,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 123,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #106",
+      "mem_kind": "observe",
+      "mem_seq": 106,
+      "mem_tick": 79,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 124,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #107",
+      "mem_kind": "call",
+      "mem_seq": 107,
+      "mem_tick": 80,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 125,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #108",
+      "mem_kind": "observe",
+      "mem_seq": 108,
+      "mem_tick": 80,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 126,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #109",
+      "mem_kind": "call",
+      "mem_seq": 109,
+      "mem_tick": 81,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 127,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #110",
+      "mem_kind": "observe",
+      "mem_seq": 110,
+      "mem_tick": 81,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 128,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #111",
+      "mem_kind": "call",
+      "mem_seq": 111,
+      "mem_tick": 82,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 129,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #112",
+      "mem_kind": "observe",
+      "mem_seq": 112,
+      "mem_tick": 82,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 130,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #113",
+      "mem_kind": "call",
+      "mem_seq": 113,
+      "mem_tick": 83,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 131,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #114",
+      "mem_kind": "observe",
+      "mem_seq": 114,
+      "mem_tick": 83,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 132,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #115",
+      "mem_kind": "call",
+      "mem_seq": 115,
+      "mem_tick": 84,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 133,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #116",
+      "mem_kind": "observe",
+      "mem_seq": 116,
+      "mem_tick": 84,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 82
+    },
+    {
+      "id": 134,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #117",
+      "mem_kind": "call",
+      "mem_seq": 117,
+      "mem_tick": 85,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 135,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #135",
+      "mem_kind": "tool_error",
+      "mem_seq": 118,
+      "mem_tick": 85,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 136,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #119",
+      "mem_kind": "call",
+      "mem_seq": 119,
+      "mem_tick": 86,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 137,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #120",
+      "mem_kind": "observe",
+      "mem_seq": 120,
+      "mem_tick": 86,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 138,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #121",
+      "mem_kind": "call",
+      "mem_seq": 121,
+      "mem_tick": 87,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 139,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #122",
+      "mem_kind": "observe",
+      "mem_seq": 122,
+      "mem_tick": 87,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 140,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #123",
+      "mem_kind": "call",
+      "mem_seq": 123,
+      "mem_tick": 88,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 141,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #124",
+      "mem_kind": "observe",
+      "mem_seq": 124,
+      "mem_tick": 88,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 142,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #125",
+      "mem_kind": "call",
+      "mem_seq": 125,
+      "mem_tick": 89,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 143,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #126",
+      "mem_kind": "observe",
+      "mem_seq": 126,
+      "mem_tick": 89,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 144,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #127",
+      "mem_kind": "call",
+      "mem_seq": 127,
+      "mem_tick": 90,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 145,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #128",
+      "mem_kind": "observe",
+      "mem_seq": 128,
+      "mem_tick": 90,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 146,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #129",
+      "mem_kind": "call",
+      "mem_seq": 129,
+      "mem_tick": 91,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 147,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #130",
+      "mem_kind": "observe",
+      "mem_seq": 130,
+      "mem_tick": 91,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 89
+    },
+    {
+      "id": 148,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #131",
+      "mem_kind": "call",
+      "mem_seq": 131,
+      "mem_tick": 92,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 149,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #132",
+      "mem_kind": "observe",
+      "mem_seq": 132,
+      "mem_tick": 92,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 150,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #133",
+      "mem_kind": "call",
+      "mem_seq": 133,
+      "mem_tick": 93,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 151,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #134",
+      "mem_kind": "observe",
+      "mem_seq": 134,
+      "mem_tick": 93,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 152,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #135",
+      "mem_kind": "call",
+      "mem_seq": 135,
+      "mem_tick": 94,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 153,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #136",
+      "mem_kind": "observe",
+      "mem_seq": 136,
+      "mem_tick": 94,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 154,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #137",
+      "mem_kind": "call",
+      "mem_seq": 137,
+      "mem_tick": 95,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 155,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #138",
+      "mem_kind": "observe",
+      "mem_seq": 138,
+      "mem_tick": 95,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 156,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #139",
+      "mem_kind": "call",
+      "mem_seq": 139,
+      "mem_tick": 96,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 157,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #140",
+      "mem_kind": "observe",
+      "mem_seq": 140,
+      "mem_tick": 96,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 158,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #141",
+      "mem_kind": "call",
+      "mem_seq": 141,
+      "mem_tick": 97,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 159,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #159",
+      "mem_kind": "denied",
+      "mem_seq": 142,
+      "mem_tick": 97,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 160,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #143",
+      "mem_kind": "call",
+      "mem_seq": 143,
+      "mem_tick": 98,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 161,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #144",
+      "mem_kind": "observe",
+      "mem_seq": 144,
+      "mem_tick": 98,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 96
+    },
+    {
+      "id": 162,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #145",
+      "mem_kind": "call",
+      "mem_seq": 145,
+      "mem_tick": 99,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 163,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #146",
+      "mem_kind": "observe",
+      "mem_seq": 146,
+      "mem_tick": 99,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 164,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #147",
+      "mem_kind": "call",
+      "mem_seq": 147,
+      "mem_tick": 100,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 165,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #148",
+      "mem_kind": "observe",
+      "mem_seq": 148,
+      "mem_tick": 100,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 166,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #149",
+      "mem_kind": "call",
+      "mem_seq": 149,
+      "mem_tick": 101,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 167,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #150",
+      "mem_kind": "observe",
+      "mem_seq": 150,
+      "mem_tick": 101,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 168,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #151",
+      "mem_kind": "call",
+      "mem_seq": 151,
+      "mem_tick": 102,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 169,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #152",
+      "mem_kind": "observe",
+      "mem_seq": 152,
+      "mem_tick": 102,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 170,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #153",
+      "mem_kind": "call",
+      "mem_seq": 153,
+      "mem_tick": 103,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 171,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #154",
+      "mem_kind": "observe",
+      "mem_seq": 154,
+      "mem_tick": 103,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 172,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #155",
+      "mem_kind": "call",
+      "mem_seq": 155,
+      "mem_tick": 104,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 173,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #173",
+      "mem_kind": "tool_error",
+      "mem_seq": 156,
+      "mem_tick": 104,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 174,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #157",
+      "mem_kind": "call",
+      "mem_seq": 157,
+      "mem_tick": 105,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 175,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #158",
+      "mem_kind": "observe",
+      "mem_seq": 158,
+      "mem_tick": 105,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 103
+    },
+    {
+      "id": 176,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #159",
+      "mem_kind": "call",
+      "mem_seq": 159,
+      "mem_tick": 106,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 177,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #160",
+      "mem_kind": "observe",
+      "mem_seq": 160,
+      "mem_tick": 106,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 178,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #161",
+      "mem_kind": "call",
+      "mem_seq": 161,
+      "mem_tick": 107,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 179,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #162",
+      "mem_kind": "observe",
+      "mem_seq": 162,
+      "mem_tick": 107,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 180,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #163",
+      "mem_kind": "call",
+      "mem_seq": 163,
+      "mem_tick": 108,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 181,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #164",
+      "mem_kind": "observe",
+      "mem_seq": 164,
+      "mem_tick": 108,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 182,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #165",
+      "mem_kind": "call",
+      "mem_seq": 165,
+      "mem_tick": 109,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 183,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #166",
+      "mem_kind": "observe",
+      "mem_seq": 166,
+      "mem_tick": 109,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 184,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #167",
+      "mem_kind": "call",
+      "mem_seq": 167,
+      "mem_tick": 110,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 185,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #168",
+      "mem_kind": "observe",
+      "mem_seq": 168,
+      "mem_tick": 110,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 186,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #169",
+      "mem_kind": "call",
+      "mem_seq": 169,
+      "mem_tick": 111,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 187,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #170",
+      "mem_kind": "observe",
+      "mem_seq": 170,
+      "mem_tick": 111,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 188,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #171",
+      "mem_kind": "call",
+      "mem_seq": 171,
+      "mem_tick": 112,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 189,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #172",
+      "mem_kind": "observe",
+      "mem_seq": 172,
+      "mem_tick": 112,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 110
+    },
+    {
+      "id": 190,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #173",
+      "mem_kind": "call",
+      "mem_seq": 173,
+      "mem_tick": 113,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 191,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #174",
+      "mem_kind": "observe",
+      "mem_seq": 174,
+      "mem_tick": 113,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 192,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #175",
+      "mem_kind": "call",
+      "mem_seq": 175,
+      "mem_tick": 114,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 193,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #176",
+      "mem_kind": "observe",
+      "mem_seq": 176,
+      "mem_tick": 114,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 194,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #177",
+      "mem_kind": "call",
+      "mem_seq": 177,
+      "mem_tick": 115,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 195,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #178",
+      "mem_kind": "observe",
+      "mem_seq": 178,
+      "mem_tick": 115,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 196,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #179",
+      "mem_kind": "call",
+      "mem_seq": 179,
+      "mem_tick": 116,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 197,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #180",
+      "mem_kind": "observe",
+      "mem_seq": 180,
+      "mem_tick": 116,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 198,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #181",
+      "mem_kind": "call",
+      "mem_seq": 181,
+      "mem_tick": 117,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 199,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #182",
+      "mem_kind": "observe",
+      "mem_seq": 182,
+      "mem_tick": 117,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 200,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #183",
+      "mem_kind": "call",
+      "mem_seq": 183,
+      "mem_tick": 118,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 201,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #184",
+      "mem_kind": "observe",
+      "mem_seq": 184,
+      "mem_tick": 118,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 202,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #185",
+      "mem_kind": "call",
+      "mem_seq": 185,
+      "mem_tick": 119,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 203,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #186",
+      "mem_kind": "observe",
+      "mem_seq": 186,
+      "mem_tick": 119,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 117
+    },
+    {
+      "id": 204,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #187",
+      "mem_kind": "call",
+      "mem_seq": 187,
+      "mem_tick": 120,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 205,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #205",
+      "mem_kind": "denied",
+      "mem_seq": 188,
+      "mem_tick": 120,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 206,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #189",
+      "mem_kind": "call",
+      "mem_seq": 189,
+      "mem_tick": 121,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 207,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #190",
+      "mem_kind": "observe",
+      "mem_seq": 190,
+      "mem_tick": 121,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 208,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #191",
+      "mem_kind": "call",
+      "mem_seq": 191,
+      "mem_tick": 122,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 209,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #192",
+      "mem_kind": "observe",
+      "mem_seq": 192,
+      "mem_tick": 122,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 210,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #193",
+      "mem_kind": "call",
+      "mem_seq": 193,
+      "mem_tick": 123,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 211,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #211",
+      "mem_kind": "tool_error",
+      "mem_seq": 194,
+      "mem_tick": 123,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 212,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #195",
+      "mem_kind": "call",
+      "mem_seq": 195,
+      "mem_tick": 124,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 213,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #196",
+      "mem_kind": "observe",
+      "mem_seq": 196,
+      "mem_tick": 124,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 214,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #197",
+      "mem_kind": "call",
+      "mem_seq": 197,
+      "mem_tick": 125,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 215,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #198",
+      "mem_kind": "observe",
+      "mem_seq": 198,
+      "mem_tick": 125,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 216,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #199",
+      "mem_kind": "call",
+      "mem_seq": 199,
+      "mem_tick": 126,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 217,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #200",
+      "mem_kind": "observe",
+      "mem_seq": 200,
+      "mem_tick": 126,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 124
+    },
+    {
+      "id": 218,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #201",
+      "mem_kind": "call",
+      "mem_seq": 201,
+      "mem_tick": 127,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 219,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #202",
+      "mem_kind": "observe",
+      "mem_seq": 202,
+      "mem_tick": 127,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 220,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #203",
+      "mem_kind": "call",
+      "mem_seq": 203,
+      "mem_tick": 128,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 221,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #204",
+      "mem_kind": "observe",
+      "mem_seq": 204,
+      "mem_tick": 128,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 222,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #205",
+      "mem_kind": "call",
+      "mem_seq": 205,
+      "mem_tick": 129,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 223,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #206",
+      "mem_kind": "observe",
+      "mem_seq": 206,
+      "mem_tick": 129,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 224,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #207",
+      "mem_kind": "call",
+      "mem_seq": 207,
+      "mem_tick": 130,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 225,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #208",
+      "mem_kind": "observe",
+      "mem_seq": 208,
+      "mem_tick": 130,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 226,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #209",
+      "mem_kind": "call",
+      "mem_seq": 209,
+      "mem_tick": 131,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 227,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #210",
+      "mem_kind": "observe",
+      "mem_seq": 210,
+      "mem_tick": 131,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 228,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #211",
+      "mem_kind": "call",
+      "mem_seq": 211,
+      "mem_tick": 132,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 229,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #212",
+      "mem_kind": "observe",
+      "mem_seq": 212,
+      "mem_tick": 132,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 230,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #213",
+      "mem_kind": "call",
+      "mem_seq": 213,
+      "mem_tick": 133,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 231,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #214",
+      "mem_kind": "observe",
+      "mem_seq": 214,
+      "mem_tick": 133,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 131
+    },
+    {
+      "id": 232,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #215",
+      "mem_kind": "call",
+      "mem_seq": 215,
+      "mem_tick": 134,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 233,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #216",
+      "mem_kind": "observe",
+      "mem_seq": 216,
+      "mem_tick": 134,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 234,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #217",
+      "mem_kind": "call",
+      "mem_seq": 217,
+      "mem_tick": 135,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 235,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #218",
+      "mem_kind": "observe",
+      "mem_seq": 218,
+      "mem_tick": 135,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 236,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #219",
+      "mem_kind": "call",
+      "mem_seq": 219,
+      "mem_tick": 136,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 237,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #220",
+      "mem_kind": "observe",
+      "mem_seq": 220,
+      "mem_tick": 136,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 238,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #221",
+      "mem_kind": "call",
+      "mem_seq": 221,
+      "mem_tick": 137,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 239,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #222",
+      "mem_kind": "observe",
+      "mem_seq": 222,
+      "mem_tick": 137,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 240,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #223",
+      "mem_kind": "call",
+      "mem_seq": 223,
+      "mem_tick": 138,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 241,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #224",
+      "mem_kind": "observe",
+      "mem_seq": 224,
+      "mem_tick": 138,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 242,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #225",
+      "mem_kind": "call",
+      "mem_seq": 225,
+      "mem_tick": 139,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 243,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #226",
+      "mem_kind": "observe",
+      "mem_seq": 226,
+      "mem_tick": 139,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 244,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #227",
+      "mem_kind": "call",
+      "mem_seq": 227,
+      "mem_tick": 140,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 245,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #228",
+      "mem_kind": "observe",
+      "mem_seq": 228,
+      "mem_tick": 140,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 138
+    },
+    {
+      "id": 246,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #229",
+      "mem_kind": "call",
+      "mem_seq": 229,
+      "mem_tick": 141,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 247,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #230",
+      "mem_kind": "observe",
+      "mem_seq": 230,
+      "mem_tick": 141,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 248,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #231",
+      "mem_kind": "call",
+      "mem_seq": 231,
+      "mem_tick": 142,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 249,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #249",
+      "mem_kind": "tool_error",
+      "mem_seq": 232,
+      "mem_tick": 142,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 250,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #233",
+      "mem_kind": "call",
+      "mem_seq": 233,
+      "mem_tick": 143,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 251,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #251",
+      "mem_kind": "denied",
+      "mem_seq": 234,
+      "mem_tick": 143,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 252,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #235",
+      "mem_kind": "call",
+      "mem_seq": 235,
+      "mem_tick": 144,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 253,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #236",
+      "mem_kind": "observe",
+      "mem_seq": 236,
+      "mem_tick": 144,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 254,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #237",
+      "mem_kind": "call",
+      "mem_seq": 237,
+      "mem_tick": 145,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 255,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #238",
+      "mem_kind": "observe",
+      "mem_seq": 238,
+      "mem_tick": 145,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 256,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #239",
+      "mem_kind": "call",
+      "mem_seq": 239,
+      "mem_tick": 146,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 257,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #240",
+      "mem_kind": "observe",
+      "mem_seq": 240,
+      "mem_tick": 146,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 258,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #241",
+      "mem_kind": "call",
+      "mem_seq": 241,
+      "mem_tick": 147,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 259,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #242",
+      "mem_kind": "observe",
+      "mem_seq": 242,
+      "mem_tick": 147,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 145
+    },
+    {
+      "id": 260,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #243",
+      "mem_kind": "call",
+      "mem_seq": 243,
+      "mem_tick": 148,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 261,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #244",
+      "mem_kind": "observe",
+      "mem_seq": 244,
+      "mem_tick": 148,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 262,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #245",
+      "mem_kind": "call",
+      "mem_seq": 245,
+      "mem_tick": 149,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 263,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #246",
+      "mem_kind": "observe",
+      "mem_seq": 246,
+      "mem_tick": 149,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 264,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #247",
+      "mem_kind": "call",
+      "mem_seq": 247,
+      "mem_tick": 150,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 265,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #248",
+      "mem_kind": "observe",
+      "mem_seq": 248,
+      "mem_tick": 150,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 266,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #249",
+      "mem_kind": "call",
+      "mem_seq": 249,
+      "mem_tick": 151,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 267,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #250",
+      "mem_kind": "observe",
+      "mem_seq": 250,
+      "mem_tick": 151,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 268,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #251",
+      "mem_kind": "call",
+      "mem_seq": 251,
+      "mem_tick": 152,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 269,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #252",
+      "mem_kind": "observe",
+      "mem_seq": 252,
+      "mem_tick": 152,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 270,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #253",
+      "mem_kind": "call",
+      "mem_seq": 253,
+      "mem_tick": 153,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 271,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #254",
+      "mem_kind": "observe",
+      "mem_seq": 254,
+      "mem_tick": 153,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 272,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #255",
+      "mem_kind": "call",
+      "mem_seq": 255,
+      "mem_tick": 154,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 273,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #256",
+      "mem_kind": "observe",
+      "mem_seq": 256,
+      "mem_tick": 154,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 152
+    },
+    {
+      "id": 274,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #257",
+      "mem_kind": "call",
+      "mem_seq": 257,
+      "mem_tick": 155,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 275,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #258",
+      "mem_kind": "observe",
+      "mem_seq": 258,
+      "mem_tick": 155,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 276,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #259",
+      "mem_kind": "call",
+      "mem_seq": 259,
+      "mem_tick": 156,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 277,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #260",
+      "mem_kind": "observe",
+      "mem_seq": 260,
+      "mem_tick": 156,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 278,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #261",
+      "mem_kind": "call",
+      "mem_seq": 261,
+      "mem_tick": 157,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 279,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #262",
+      "mem_kind": "observe",
+      "mem_seq": 262,
+      "mem_tick": 157,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 280,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #263",
+      "mem_kind": "call",
+      "mem_seq": 263,
+      "mem_tick": 158,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 281,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #264",
+      "mem_kind": "observe",
+      "mem_seq": 264,
+      "mem_tick": 158,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 282,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #265",
+      "mem_kind": "call",
+      "mem_seq": 265,
+      "mem_tick": 159,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 283,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #266",
+      "mem_kind": "observe",
+      "mem_seq": 266,
+      "mem_tick": 159,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 284,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #267",
+      "mem_kind": "call",
+      "mem_seq": 267,
+      "mem_tick": 160,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 285,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #268",
+      "mem_kind": "observe",
+      "mem_seq": 268,
+      "mem_tick": 160,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 286,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #269",
+      "mem_kind": "call",
+      "mem_seq": 269,
+      "mem_tick": 161,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 287,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #287",
+      "mem_kind": "tool_error",
+      "mem_seq": 270,
+      "mem_tick": 161,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 288,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #271",
+      "mem_kind": "call",
+      "mem_seq": 271,
+      "mem_tick": 162,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 289,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #272",
+      "mem_kind": "observe",
+      "mem_seq": 272,
+      "mem_tick": 162,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 290,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #273",
+      "mem_kind": "call",
+      "mem_seq": 273,
+      "mem_tick": 163,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 291,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #274",
+      "mem_kind": "observe",
+      "mem_seq": 274,
+      "mem_tick": 163,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 292,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #275",
+      "mem_kind": "call",
+      "mem_seq": 275,
+      "mem_tick": 164,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 293,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #276",
+      "mem_kind": "observe",
+      "mem_seq": 276,
+      "mem_tick": 164,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 294,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #277",
+      "mem_kind": "call",
+      "mem_seq": 277,
+      "mem_tick": 165,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 295,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #278",
+      "mem_kind": "observe",
+      "mem_seq": 278,
+      "mem_tick": 165,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 296,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #279",
+      "mem_kind": "call",
+      "mem_seq": 279,
+      "mem_tick": 166,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 297,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #297",
+      "mem_kind": "denied",
+      "mem_seq": 280,
+      "mem_tick": 166,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 298,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #281",
+      "mem_kind": "call",
+      "mem_seq": 281,
+      "mem_tick": 167,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 299,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #282",
+      "mem_kind": "observe",
+      "mem_seq": 282,
+      "mem_tick": 167,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 300,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #283",
+      "mem_kind": "call",
+      "mem_seq": 283,
+      "mem_tick": 168,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 301,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #284",
+      "mem_kind": "observe",
+      "mem_seq": 284,
+      "mem_tick": 168,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 166
+    },
+    {
+      "id": 302,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #285",
+      "mem_kind": "call",
+      "mem_seq": 285,
+      "mem_tick": 169,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 303,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #286",
+      "mem_kind": "observe",
+      "mem_seq": 286,
+      "mem_tick": 169,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 304,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #287",
+      "mem_kind": "call",
+      "mem_seq": 287,
+      "mem_tick": 170,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 305,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #288",
+      "mem_kind": "observe",
+      "mem_seq": 288,
+      "mem_tick": 170,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 306,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #289",
+      "mem_kind": "call",
+      "mem_seq": 289,
+      "mem_tick": 171,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 307,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #290",
+      "mem_kind": "observe",
+      "mem_seq": 290,
+      "mem_tick": 171,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 308,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #291",
+      "mem_kind": "call",
+      "mem_seq": 291,
+      "mem_tick": 172,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 309,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #292",
+      "mem_kind": "observe",
+      "mem_seq": 292,
+      "mem_tick": 172,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 310,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #293",
+      "mem_kind": "call",
+      "mem_seq": 293,
+      "mem_tick": 173,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 311,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #294",
+      "mem_kind": "observe",
+      "mem_seq": 294,
+      "mem_tick": 173,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 312,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #295",
+      "mem_kind": "call",
+      "mem_seq": 295,
+      "mem_tick": 174,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 313,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #296",
+      "mem_kind": "observe",
+      "mem_seq": 296,
+      "mem_tick": 174,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 314,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #297",
+      "mem_kind": "call",
+      "mem_seq": 297,
+      "mem_tick": 175,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 315,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #298",
+      "mem_kind": "observe",
+      "mem_seq": 298,
+      "mem_tick": 175,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 173
+    },
+    {
+      "id": 316,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #299",
+      "mem_kind": "call",
+      "mem_seq": 299,
+      "mem_tick": 176,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 317,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #300",
+      "mem_kind": "observe",
+      "mem_seq": 300,
+      "mem_tick": 176,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 318,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #301",
+      "mem_kind": "call",
+      "mem_seq": 301,
+      "mem_tick": 177,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 319,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #302",
+      "mem_kind": "observe",
+      "mem_seq": 302,
+      "mem_tick": 177,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 320,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #303",
+      "mem_kind": "call",
+      "mem_seq": 303,
+      "mem_tick": 178,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 321,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #304",
+      "mem_kind": "observe",
+      "mem_seq": 304,
+      "mem_tick": 178,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 322,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #305",
+      "mem_kind": "call",
+      "mem_seq": 305,
+      "mem_tick": 179,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 323,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #306",
+      "mem_kind": "observe",
+      "mem_seq": 306,
+      "mem_tick": 179,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 324,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #307",
+      "mem_kind": "call",
+      "mem_seq": 307,
+      "mem_tick": 180,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 325,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #325",
+      "mem_kind": "tool_error",
+      "mem_seq": 308,
+      "mem_tick": 180,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 326,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #309",
+      "mem_kind": "call",
+      "mem_seq": 309,
+      "mem_tick": 181,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 327,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #310",
+      "mem_kind": "observe",
+      "mem_seq": 310,
+      "mem_tick": 181,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 328,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #311",
+      "mem_kind": "call",
+      "mem_seq": 311,
+      "mem_tick": 182,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 329,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #312",
+      "mem_kind": "observe",
+      "mem_seq": 312,
+      "mem_tick": 182,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 180
+    },
+    {
+      "id": 330,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #313",
+      "mem_kind": "call",
+      "mem_seq": 313,
+      "mem_tick": 183,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 331,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #314",
+      "mem_kind": "observe",
+      "mem_seq": 314,
+      "mem_tick": 183,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 332,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #315",
+      "mem_kind": "call",
+      "mem_seq": 315,
+      "mem_tick": 184,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 333,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #316",
+      "mem_kind": "observe",
+      "mem_seq": 316,
+      "mem_tick": 184,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 334,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #317",
+      "mem_kind": "call",
+      "mem_seq": 317,
+      "mem_tick": 185,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 335,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #318",
+      "mem_kind": "observe",
+      "mem_seq": 318,
+      "mem_tick": 185,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 336,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #319",
+      "mem_kind": "call",
+      "mem_seq": 319,
+      "mem_tick": 186,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 337,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #320",
+      "mem_kind": "observe",
+      "mem_seq": 320,
+      "mem_tick": 186,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 338,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #321",
+      "mem_kind": "call",
+      "mem_seq": 321,
+      "mem_tick": 187,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 339,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #322",
+      "mem_kind": "observe",
+      "mem_seq": 322,
+      "mem_tick": 187,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 340,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #323",
+      "mem_kind": "call",
+      "mem_seq": 323,
+      "mem_tick": 188,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 341,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #324",
+      "mem_kind": "observe",
+      "mem_seq": 324,
+      "mem_tick": 188,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 342,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #325",
+      "mem_kind": "call",
+      "mem_seq": 325,
+      "mem_tick": 189,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 343,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #343",
+      "mem_kind": "denied",
+      "mem_seq": 326,
+      "mem_tick": 189,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 344,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #327",
+      "mem_kind": "call",
+      "mem_seq": 327,
+      "mem_tick": 190,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 345,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #328",
+      "mem_kind": "observe",
+      "mem_seq": 328,
+      "mem_tick": 190,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 346,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #329",
+      "mem_kind": "call",
+      "mem_seq": 329,
+      "mem_tick": 191,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 347,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #330",
+      "mem_kind": "observe",
+      "mem_seq": 330,
+      "mem_tick": 191,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 348,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #331",
+      "mem_kind": "call",
+      "mem_seq": 331,
+      "mem_tick": 192,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 349,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #332",
+      "mem_kind": "observe",
+      "mem_seq": 332,
+      "mem_tick": 192,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 350,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #333",
+      "mem_kind": "call",
+      "mem_seq": 333,
+      "mem_tick": 193,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 351,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #334",
+      "mem_kind": "observe",
+      "mem_seq": 334,
+      "mem_tick": 193,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 352,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #335",
+      "mem_kind": "call",
+      "mem_seq": 335,
+      "mem_tick": 194,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 353,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #336",
+      "mem_kind": "observe",
+      "mem_seq": 336,
+      "mem_tick": 194,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 354,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #337",
+      "mem_kind": "call",
+      "mem_seq": 337,
+      "mem_tick": 195,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 355,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #338",
+      "mem_kind": "observe",
+      "mem_seq": 338,
+      "mem_tick": 195,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 356,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #339",
+      "mem_kind": "call",
+      "mem_seq": 339,
+      "mem_tick": 196,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 357,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #340",
+      "mem_kind": "observe",
+      "mem_seq": 340,
+      "mem_tick": 196,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 194
+    },
+    {
+      "id": 358,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #341",
+      "mem_kind": "call",
+      "mem_seq": 341,
+      "mem_tick": 197,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 359,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #342",
+      "mem_kind": "observe",
+      "mem_seq": 342,
+      "mem_tick": 197,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 360,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #343",
+      "mem_kind": "call",
+      "mem_seq": 343,
+      "mem_tick": 198,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 361,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #344",
+      "mem_kind": "observe",
+      "mem_seq": 344,
+      "mem_tick": 198,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 362,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #345",
+      "mem_kind": "call",
+      "mem_seq": 345,
+      "mem_tick": 199,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 363,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #363",
+      "mem_kind": "tool_error",
+      "mem_seq": 346,
+      "mem_tick": 199,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 364,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #347",
+      "mem_kind": "call",
+      "mem_seq": 347,
+      "mem_tick": 200,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 365,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #348",
+      "mem_kind": "observe",
+      "mem_seq": 348,
+      "mem_tick": 200,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 366,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #349",
+      "mem_kind": "call",
+      "mem_seq": 349,
+      "mem_tick": 201,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 367,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #350",
+      "mem_kind": "observe",
+      "mem_seq": 350,
+      "mem_tick": 201,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 368,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #351",
+      "mem_kind": "call",
+      "mem_seq": 351,
+      "mem_tick": 202,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 369,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #352",
+      "mem_kind": "observe",
+      "mem_seq": 352,
+      "mem_tick": 202,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 370,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #353",
+      "mem_kind": "call",
+      "mem_seq": 353,
+      "mem_tick": 203,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 371,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #354",
+      "mem_kind": "observe",
+      "mem_seq": 354,
+      "mem_tick": 203,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 201
+    },
+    {
+      "id": 372,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #355",
+      "mem_kind": "call",
+      "mem_seq": 355,
+      "mem_tick": 204,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 373,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #356",
+      "mem_kind": "observe",
+      "mem_seq": 356,
+      "mem_tick": 204,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 374,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #357",
+      "mem_kind": "call",
+      "mem_seq": 357,
+      "mem_tick": 205,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 375,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #358",
+      "mem_kind": "observe",
+      "mem_seq": 358,
+      "mem_tick": 205,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 376,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #359",
+      "mem_kind": "call",
+      "mem_seq": 359,
+      "mem_tick": 206,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 377,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #360",
+      "mem_kind": "observe",
+      "mem_seq": 360,
+      "mem_tick": 206,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 378,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #361",
+      "mem_kind": "call",
+      "mem_seq": 361,
+      "mem_tick": 207,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 379,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #362",
+      "mem_kind": "observe",
+      "mem_seq": 362,
+      "mem_tick": 207,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 380,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #363",
+      "mem_kind": "call",
+      "mem_seq": 363,
+      "mem_tick": 208,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 381,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #364",
+      "mem_kind": "observe",
+      "mem_seq": 364,
+      "mem_tick": 208,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 382,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #365",
+      "mem_kind": "call",
+      "mem_seq": 365,
+      "mem_tick": 209,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 383,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #366",
+      "mem_kind": "observe",
+      "mem_seq": 366,
+      "mem_tick": 209,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 384,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #367",
+      "mem_kind": "call",
+      "mem_seq": 367,
+      "mem_tick": 210,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 385,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #368",
+      "mem_kind": "observe",
+      "mem_seq": 368,
+      "mem_tick": 210,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 208
+    },
+    {
+      "id": 386,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #369",
+      "mem_kind": "call",
+      "mem_seq": 369,
+      "mem_tick": 211,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 387,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #370",
+      "mem_kind": "observe",
+      "mem_seq": 370,
+      "mem_tick": 211,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 388,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #371",
+      "mem_kind": "call",
+      "mem_seq": 371,
+      "mem_tick": 212,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 389,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #389",
+      "mem_kind": "denied",
+      "mem_seq": 372,
+      "mem_tick": 212,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 390,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #373",
+      "mem_kind": "call",
+      "mem_seq": 373,
+      "mem_tick": 213,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 391,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #374",
+      "mem_kind": "observe",
+      "mem_seq": 374,
+      "mem_tick": 213,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 392,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #375",
+      "mem_kind": "call",
+      "mem_seq": 375,
+      "mem_tick": 214,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 393,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #376",
+      "mem_kind": "observe",
+      "mem_seq": 376,
+      "mem_tick": 214,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 394,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #377",
+      "mem_kind": "call",
+      "mem_seq": 377,
+      "mem_tick": 215,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 395,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #378",
+      "mem_kind": "observe",
+      "mem_seq": 378,
+      "mem_tick": 215,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 396,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #379",
+      "mem_kind": "call",
+      "mem_seq": 379,
+      "mem_tick": 216,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 397,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #380",
+      "mem_kind": "observe",
+      "mem_seq": 380,
+      "mem_tick": 216,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 398,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #381",
+      "mem_kind": "call",
+      "mem_seq": 381,
+      "mem_tick": 217,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 399,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #382",
+      "mem_kind": "observe",
+      "mem_seq": 382,
+      "mem_tick": 217,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 215
+    },
+    {
+      "id": 400,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #383",
+      "mem_kind": "call",
+      "mem_seq": 383,
+      "mem_tick": 218,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 401,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #401",
+      "mem_kind": "tool_error",
+      "mem_seq": 384,
+      "mem_tick": 218,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 402,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #385",
+      "mem_kind": "call",
+      "mem_seq": 385,
+      "mem_tick": 219,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 403,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #386",
+      "mem_kind": "observe",
+      "mem_seq": 386,
+      "mem_tick": 219,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 404,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #387",
+      "mem_kind": "call",
+      "mem_seq": 387,
+      "mem_tick": 220,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 405,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #388",
+      "mem_kind": "observe",
+      "mem_seq": 388,
+      "mem_tick": 220,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 406,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #389",
+      "mem_kind": "call",
+      "mem_seq": 389,
+      "mem_tick": 221,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 407,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #390",
+      "mem_kind": "observe",
+      "mem_seq": 390,
+      "mem_tick": 221,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 408,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #391",
+      "mem_kind": "call",
+      "mem_seq": 391,
+      "mem_tick": 222,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 409,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #392",
+      "mem_kind": "observe",
+      "mem_seq": 392,
+      "mem_tick": 222,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 410,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #393",
+      "mem_kind": "call",
+      "mem_seq": 393,
+      "mem_tick": 223,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 411,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #394",
+      "mem_kind": "observe",
+      "mem_seq": 394,
+      "mem_tick": 223,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 412,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #395",
+      "mem_kind": "call",
+      "mem_seq": 395,
+      "mem_tick": 224,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 16
+    },
+    {
+      "id": 413,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #396",
+      "mem_kind": "observe",
+      "mem_seq": 396,
+      "mem_tick": 224,
+      "badges": [
+        "dedup_stub"
+      ],
+      "mem_agent": 16,
+      "dedup_since_tick": 222
+    },
+    {
+      "id": 414,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #397",
+      "mem_kind": "call",
+      "mem_seq": 397,
+      "mem_tick": 225,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 415,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #398",
+      "mem_kind": "observe",
+      "mem_seq": 398,
+      "mem_tick": 225,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 416,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #399",
+      "mem_kind": "call",
+      "mem_seq": 399,
+      "mem_tick": 226,
+      "badges": [],
+      "mem_tool": "fs_write",
+      "mem_agent": 16
+    },
+    {
+      "id": 417,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #400",
+      "mem_kind": "observe",
+      "mem_seq": 400,
+      "mem_tick": 226,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 418,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #401",
+      "mem_kind": "call",
+      "mem_seq": 401,
+      "mem_tick": 227,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 16
+    },
+    {
+      "id": 419,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #402",
+      "mem_kind": "observe",
+      "mem_seq": 402,
+      "mem_tick": 227,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 420,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #420",
+      "mem_kind": "say",
+      "mem_seq": 403,
+      "mem_tick": 228,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 421,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #421",
+      "mem_kind": "say",
+      "mem_seq": 404,
+      "mem_tick": 229,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 422,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #422",
+      "mem_kind": "say",
+      "mem_seq": 405,
+      "mem_tick": 230,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 423,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #423",
+      "mem_kind": "say",
+      "mem_seq": 406,
+      "mem_tick": 231,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 424,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #424",
+      "mem_kind": "say",
+      "mem_seq": 407,
+      "mem_tick": 232,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 425,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #425",
+      "mem_kind": "say",
+      "mem_seq": 408,
+      "mem_tick": 233,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 426,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #426",
+      "mem_kind": "say",
+      "mem_seq": 409,
+      "mem_tick": 234,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 427,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #427",
+      "mem_kind": "say",
+      "mem_seq": 410,
+      "mem_tick": 235,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 428,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #428",
+      "mem_kind": "say",
+      "mem_seq": 411,
+      "mem_tick": 236,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 429,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #429",
+      "mem_kind": "say",
+      "mem_seq": 412,
+      "mem_tick": 237,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 430,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #430",
+      "mem_kind": "say",
+      "mem_seq": 413,
+      "mem_tick": 238,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 431,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #431",
+      "mem_kind": "say",
+      "mem_seq": 414,
+      "mem_tick": 239,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 432,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #432",
+      "mem_kind": "say",
+      "mem_seq": 415,
+      "mem_tick": 240,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 433,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #433",
+      "mem_kind": "say",
+      "mem_seq": 416,
+      "mem_tick": 241,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 434,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #434",
+      "mem_kind": "say",
+      "mem_seq": 417,
+      "mem_tick": 242,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 435,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #435",
+      "mem_kind": "say",
+      "mem_seq": 418,
+      "mem_tick": 243,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 436,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #436",
+      "mem_kind": "say",
+      "mem_seq": 419,
+      "mem_tick": 244,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 437,
+      "kind": "other",
+      "lane": 2,
+      "label": "concept #437",
+      "mem_kind": "say",
+      "mem_seq": 420,
+      "mem_tick": 245,
+      "badges": [],
+      "mem_agent": 16
+    },
+    {
+      "id": 438,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #1",
+      "mem_kind": "call",
+      "mem_seq": 1,
+      "mem_tick": 246,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 439,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #2",
+      "mem_kind": "observe",
+      "mem_seq": 2,
+      "mem_tick": 246,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 440,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #3",
+      "mem_kind": "call",
+      "mem_seq": 3,
+      "mem_tick": 247,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 441,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #4",
+      "mem_kind": "observe",
+      "mem_seq": 4,
+      "mem_tick": 247,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 442,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #5",
+      "mem_kind": "call",
+      "mem_seq": 5,
+      "mem_tick": 248,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 443,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #6",
+      "mem_kind": "observe",
+      "mem_seq": 6,
+      "mem_tick": 248,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 444,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #7",
+      "mem_kind": "call",
+      "mem_seq": 7,
+      "mem_tick": 249,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 445,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #8",
+      "mem_kind": "observe",
+      "mem_seq": 8,
+      "mem_tick": 249,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 446,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #9",
+      "mem_kind": "call",
+      "mem_seq": 9,
+      "mem_tick": 250,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 447,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #10",
+      "mem_kind": "observe",
+      "mem_seq": 10,
+      "mem_tick": 250,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 448,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #11",
+      "mem_kind": "call",
+      "mem_seq": 11,
+      "mem_tick": 251,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 449,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #12",
+      "mem_kind": "observe",
+      "mem_seq": 12,
+      "mem_tick": 251,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 450,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #13",
+      "mem_kind": "call",
+      "mem_seq": 13,
+      "mem_tick": 252,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 451,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #14",
+      "mem_kind": "observe",
+      "mem_seq": 14,
+      "mem_tick": 252,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 452,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #15",
+      "mem_kind": "call",
+      "mem_seq": 15,
+      "mem_tick": 253,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 453,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #16",
+      "mem_kind": "observe",
+      "mem_seq": 16,
+      "mem_tick": 253,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 454,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #17",
+      "mem_kind": "call",
+      "mem_seq": 17,
+      "mem_tick": 254,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 455,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #18",
+      "mem_kind": "observe",
+      "mem_seq": 18,
+      "mem_tick": 254,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 456,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #19",
+      "mem_kind": "call",
+      "mem_seq": 19,
+      "mem_tick": 255,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 457,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #20",
+      "mem_kind": "observe",
+      "mem_seq": 20,
+      "mem_tick": 255,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 458,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #21",
+      "mem_kind": "call",
+      "mem_seq": 21,
+      "mem_tick": 256,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 459,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #22",
+      "mem_kind": "observe",
+      "mem_seq": 22,
+      "mem_tick": 256,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 460,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #23",
+      "mem_kind": "call",
+      "mem_seq": 23,
+      "mem_tick": 257,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 461,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #24",
+      "mem_kind": "observe",
+      "mem_seq": 24,
+      "mem_tick": 257,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 462,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #25",
+      "mem_kind": "call",
+      "mem_seq": 25,
+      "mem_tick": 258,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 463,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #26",
+      "mem_kind": "observe",
+      "mem_seq": 26,
+      "mem_tick": 258,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 464,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #27",
+      "mem_kind": "call",
+      "mem_seq": 27,
+      "mem_tick": 259,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 465,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #28",
+      "mem_kind": "observe",
+      "mem_seq": 28,
+      "mem_tick": 259,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 466,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #29",
+      "mem_kind": "call",
+      "mem_seq": 29,
+      "mem_tick": 260,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 467,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #30",
+      "mem_kind": "observe",
+      "mem_seq": 30,
+      "mem_tick": 260,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 468,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #31",
+      "mem_kind": "call",
+      "mem_seq": 31,
+      "mem_tick": 261,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 469,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #32",
+      "mem_kind": "observe",
+      "mem_seq": 32,
+      "mem_tick": 261,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 470,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #33",
+      "mem_kind": "call",
+      "mem_seq": 33,
+      "mem_tick": 262,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 471,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #34",
+      "mem_kind": "observe",
+      "mem_seq": 34,
+      "mem_tick": 262,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 472,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #35",
+      "mem_kind": "call",
+      "mem_seq": 35,
+      "mem_tick": 263,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 473,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #36",
+      "mem_kind": "observe",
+      "mem_seq": 36,
+      "mem_tick": 263,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 474,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #37",
+      "mem_kind": "call",
+      "mem_seq": 37,
+      "mem_tick": 264,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 475,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #38",
+      "mem_kind": "observe",
+      "mem_seq": 38,
+      "mem_tick": 264,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 476,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #39",
+      "mem_kind": "call",
+      "mem_seq": 39,
+      "mem_tick": 265,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 477,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #40",
+      "mem_kind": "observe",
+      "mem_seq": 40,
+      "mem_tick": 265,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 478,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #41",
+      "mem_kind": "call",
+      "mem_seq": 41,
+      "mem_tick": 266,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 479,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #42",
+      "mem_kind": "observe",
+      "mem_seq": 42,
+      "mem_tick": 266,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 480,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #43",
+      "mem_kind": "call",
+      "mem_seq": 43,
+      "mem_tick": 267,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 481,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #44",
+      "mem_kind": "observe",
+      "mem_seq": 44,
+      "mem_tick": 267,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 482,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #45",
+      "mem_kind": "call",
+      "mem_seq": 45,
+      "mem_tick": 268,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 483,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #46",
+      "mem_kind": "observe",
+      "mem_seq": 46,
+      "mem_tick": 268,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 484,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #47",
+      "mem_kind": "call",
+      "mem_seq": 47,
+      "mem_tick": 269,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 485,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #48",
+      "mem_kind": "observe",
+      "mem_seq": 48,
+      "mem_tick": 269,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 486,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #49",
+      "mem_kind": "call",
+      "mem_seq": 49,
+      "mem_tick": 270,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 487,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #50",
+      "mem_kind": "observe",
+      "mem_seq": 50,
+      "mem_tick": 270,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 488,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #51",
+      "mem_kind": "call",
+      "mem_seq": 51,
+      "mem_tick": 271,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 489,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #52",
+      "mem_kind": "observe",
+      "mem_seq": 52,
+      "mem_tick": 271,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 490,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #53",
+      "mem_kind": "call",
+      "mem_seq": 53,
+      "mem_tick": 272,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 491,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #54",
+      "mem_kind": "observe",
+      "mem_seq": 54,
+      "mem_tick": 272,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 492,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #55",
+      "mem_kind": "call",
+      "mem_seq": 55,
+      "mem_tick": 273,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 493,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #56",
+      "mem_kind": "observe",
+      "mem_seq": 56,
+      "mem_tick": 273,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 494,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #57",
+      "mem_kind": "call",
+      "mem_seq": 57,
+      "mem_tick": 274,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 495,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #58",
+      "mem_kind": "observe",
+      "mem_seq": 58,
+      "mem_tick": 274,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 496,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #59",
+      "mem_kind": "call",
+      "mem_seq": 59,
+      "mem_tick": 275,
+      "badges": [],
+      "mem_tool": "fs_read",
+      "mem_agent": 17
+    },
+    {
+      "id": 497,
+      "kind": "mem_observe",
+      "lane": 2,
+      "label": "observe #60",
+      "mem_kind": "observe",
+      "mem_seq": 60,
+      "mem_tick": 275,
+      "badges": [],
+      "mem_agent": 17
+    },
+    {
+      "id": 498,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #1",
+      "mem_kind": "call",
+      "mem_seq": 1,
+      "mem_tick": 276,
+      "badges": [],
+      "mem_tool": "fs_read"
+    },
+    {
+      "id": 499,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #421",
+      "mem_kind": "call",
+      "mem_seq": 421,
+      "mem_tick": 277,
+      "badges": [],
+      "mem_tool": "fs_edit",
+      "mem_agent": 16
+    },
+    {
+      "id": 500,
+      "kind": "mem_call",
+      "lane": 2,
+      "label": "call #61",
+      "mem_kind": "call",
+      "mem_seq": 61,
+      "mem_tick": 278,
+      "badges": [],
+      "mem_tool": "shell_exec",
+      "mem_agent": 17
+    }
+  ],
+  "edges": [
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 18
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 19
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 20
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 21
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 22
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 23
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 24
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 25
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 26
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 27
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 28
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 29
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 30
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 31
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 32
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 33
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 34
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 35
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 36
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 37
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 38
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 39
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 40
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 41
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 42
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 43
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 44
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 45
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 46
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 47
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 48
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 49
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 50
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 51
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 52
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 53
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 54
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 55
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 56
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 57
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 58
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 59
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 60
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 61
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 62
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 63
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 64
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 65
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 66
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 67
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 68
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 69
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 70
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 71
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 72
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 73
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 74
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 75
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 76
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 77
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 78
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 79
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 80
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 81
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 82
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 83
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 84
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 85
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 86
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 87
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 88
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 89
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 90
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 91
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 92
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 93
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 94
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 95
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 96
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 97
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 98
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 99
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 100
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 101
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 102
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 103
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 104
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 105
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 106
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 107
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 108
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 109
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 110
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 111
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 112
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 113
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 114
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 115
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 116
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 117
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 118
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 119
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 120
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 121
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 122
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 123
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 124
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 125
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 126
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 127
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 128
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 129
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 130
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 131
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 132
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 133
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 134
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 135
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 136
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 137
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 138
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 139
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 140
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 141
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 142
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 143
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 144
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 145
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 146
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 147
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 148
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 149
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 150
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 151
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 152
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 153
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 154
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 155
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 156
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 157
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 158
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 159
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 160
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 161
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 162
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 163
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 164
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 165
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 166
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 167
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 168
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 169
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 170
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 171
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 172
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 173
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 174
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 175
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 176
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 177
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 178
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 179
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 180
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 181
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 182
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 183
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 184
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 185
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 186
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 187
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 188
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 189
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 190
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 191
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 192
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 193
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 194
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 195
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 196
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 197
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 198
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 199
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 200
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 201
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 202
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 203
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 204
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 205
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 206
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 207
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 208
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 209
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 210
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 211
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 212
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 213
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 214
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 215
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 216
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 217
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 218
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 219
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 220
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 221
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 222
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 223
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 224
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 225
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 226
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 227
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 228
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 229
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 230
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 231
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 232
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 233
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 234
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 235
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 236
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 237
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 238
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 239
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 240
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 241
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 242
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 243
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 244
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 245
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 246
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 247
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 248
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 249
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 250
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 251
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 252
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 253
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 254
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 255
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 256
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 257
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 258
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 259
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 260
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 261
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 262
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 263
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 264
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 265
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 266
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 267
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 268
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 269
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 270
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 271
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 272
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 273
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 274
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 275
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 276
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 277
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 278
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 279
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 280
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 281
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 282
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 283
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 284
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 285
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 286
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 287
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 288
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 289
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 290
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 291
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 292
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 293
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 294
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 295
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 296
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 297
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 298
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 299
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 300
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 301
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 302
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 303
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 304
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 305
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 306
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 307
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 308
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 309
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 310
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 311
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 312
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 313
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 314
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 315
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 316
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 317
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 318
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 319
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 320
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 321
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 322
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 323
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 324
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 325
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 326
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 327
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 328
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 329
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 330
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 331
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 332
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 333
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 334
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 335
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 336
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 337
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 338
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 339
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 340
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 341
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 342
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 343
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 344
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 345
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 346
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 347
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 348
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 349
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 350
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 351
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 352
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 353
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 354
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 355
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 356
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 357
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 358
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 359
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 360
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 361
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 362
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 363
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 364
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 365
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 366
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 367
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 368
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 369
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 370
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 371
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 372
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 373
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 374
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 375
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 376
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 377
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 378
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 379
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 380
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 381
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 382
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 383
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 384
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 385
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 386
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 387
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 388
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 389
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 390
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 391
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 392
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 393
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 394
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 395
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 396
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 397
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 398
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 399
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 400
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 401
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 402
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 403
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 404
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 405
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 406
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 407
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 408
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 409
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 410
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 411
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 412
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 413
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 414
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 415
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 416
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 417
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 418
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 419
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 420
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 421
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 422
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 423
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 424
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 425
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 426
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 427
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 428
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 429
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 430
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 431
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 432
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 433
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 434
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 435
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 436
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 437
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_memory",
+      "dst": 499
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_tool",
+      "dst": 12
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_tool",
+      "dst": 13
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_tool",
+      "dst": 14
+    },
+    {
+      "src": 16,
+      "rel": "agent.has_tool",
+      "dst": 15
+    },
+    {
+      "src": 16,
+      "rel": "agent.requires_approval",
+      "dst": 13
+    },
+    {
+      "src": 16,
+      "rel": "agent.requires_approval",
+      "dst": 14
+    },
+    {
+      "src": 16,
+      "rel": "agent.requires_approval",
+      "dst": 15
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 438
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 439
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 440
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 441
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 442
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 443
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 444
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 445
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 446
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 447
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 448
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 449
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 450
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 451
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 452
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 453
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 454
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 455
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 456
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 457
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 458
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 459
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 460
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 461
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 462
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 463
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 464
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 465
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 466
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 467
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 468
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 469
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 470
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 471
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 472
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 473
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 474
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 475
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 476
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 477
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 478
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 479
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 480
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 481
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 482
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 483
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 484
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 485
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 486
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 487
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 488
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 489
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 490
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 491
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 492
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 493
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 494
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 495
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 496
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 497
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_memory",
+      "dst": 500
+    },
+    {
+      "src": 17,
+      "rel": "agent.has_tool",
+      "dst": 12
+    },
+    {
+      "src": 17,
+      "rel": "agent.parent",
+      "dst": 16
+    }
+  ]
+}

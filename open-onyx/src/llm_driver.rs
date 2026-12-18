@@ -12,30 +12,31 @@
 //! OpenAI (un solo `PendingCallQueue` Arc), de modo que una continuación de tool
 //! call se entregue por el mismo provider aunque el objetivo cambie de perfil.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
 use onyx_soul_agents::{
-    EventBus, GraphView, PlatformDriver, Reply, SurfaceBinding, Vocab, pending_requests,
+    EventBus, GraphView, MeterReport, PlatformDriver, Reply, SurfaceBinding, Verb, Vocab,
+    memory_revert_event, pending_requests,
 };
 
 use crate::anthropic::{
     AnthropicSharedState, AnthropicStreamTarget, DEFAULT_ANTHROPIC_API_BASE,
-    anthropic_messages_url, build_anthropic_request_body, effective_thinking_budget,
+    anthropic_messages_url, build_anthropic_request_body_with_harness, effective_thinking_budget,
     execute_anthropic_stream_http,
 };
-use crate::context::{SessionTelemetryHandle, TieredContextConfig};
+use crate::context::{MeterSink, SessionTelemetryHandle, TieredContextConfig, view_memory_rev};
 use crate::gemini::{
     DEFAULT_GEMINI_API_BASE, GeminiSharedState, GeminiStreamTarget, InFlightGuard,
-    PendingCallQueue, StreamPreviewHandle, build_request_body_with_context,
+    PendingCallQueue, StreamPreviewHandle, build_request_body_with_harness,
     execute_gemini_stream_http, next_queued_call,
 };
 use crate::llm_profile::{LlmProfileHandle, LlmProvider};
 use crate::openai::{
-    DEFAULT_OPENAI_API_BASE, OpenAiSharedState, OpenAiStreamTarget, build_openai_request_body,
-    execute_openai_stream_http,
+    DEFAULT_OPENAI_API_BASE, OpenAiSharedState, OpenAiStreamTarget,
+    build_openai_request_body_with_harness, execute_openai_stream_http,
 };
 use crate::time_debug::TimeDebugState;
 
@@ -61,9 +62,23 @@ pub struct DynamicLlmDriver {
     /// buffer del canal `rx` y la cola compartida de tool calls.
     restore_epoch: Option<Arc<AtomicU64>>,
     last_restore_epoch: u64,
-    rx: mpsc::Receiver<Reply>,
-    tx: mpsc::Sender<Reply>,
+    /// proposal1 D-3: memory version of each in-flight request and last version
+    /// the provider accepted per agent.
+    request_revs: HashMap<(u64, u64), i64>,
+    last_accepted_revs: HashMap<u64, i64>,
+    rx: mpsc::Receiver<WorkerEvent>,
+    tx: mpsc::Sender<WorkerEvent>,
     inner: Option<Box<dyn PlatformDriver>>,
+}
+
+enum WorkerEvent {
+    Reply(Reply),
+    Meter(MeterReport),
+}
+
+/// `true` when a provider failure is a request-shape rejection (HTTP 400/422).
+pub(crate) fn is_request_shape_failure(reason: &str) -> bool {
+    reason.contains("HTTP 400") || reason.contains("HTTP 422")
 }
 
 impl DynamicLlmDriver {
@@ -74,18 +89,25 @@ impl DynamicLlmDriver {
         has_ready: Arc<AtomicBool>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let meter_tx = tx.clone();
+        let meter_sink: MeterSink = Arc::new(move |report| {
+            let _ = meter_tx.send(WorkerEvent::Meter(report));
+        });
         // Cola de tool calls compartida entre los tres estados de provider.
         let pending_calls = PendingCallQueue::default();
         let gemini_shared = GeminiSharedState {
             pending_calls: Arc::clone(&pending_calls),
+            meter_sink: Some(Arc::clone(&meter_sink)),
             ..GeminiSharedState::default()
         };
         let openai_shared = OpenAiSharedState {
             pending_calls: Arc::clone(&pending_calls),
+            meter_sink: Some(Arc::clone(&meter_sink)),
             ..OpenAiSharedState::default()
         };
         let anthropic_shared = AnthropicSharedState {
             pending_calls,
+            meter_sink: Some(meter_sink),
             ..AnthropicSharedState::default()
         };
         Self {
@@ -101,6 +123,8 @@ impl DynamicLlmDriver {
             time_debug: None,
             restore_epoch: None,
             last_restore_epoch: 0,
+            request_revs: HashMap::new(),
+            last_accepted_revs: HashMap::new(),
             rx,
             tx,
             inner: None,
@@ -190,11 +214,37 @@ impl PlatformDriver for DynamicLlmDriver {
             inner.poll(bus);
         }
         self.has_ready.store(false, Ordering::Release);
-        while let Ok(reply) = self.rx.try_recv() {
-            if let Some(prev) = &self.stream_preview {
-                prev.clear_for(reply.agent.0, reply.request);
+        while let Ok(message) = self.rx.try_recv() {
+            match message {
+                WorkerEvent::Meter(report) => {
+                    bus.push(report.to_event());
+                }
+                WorkerEvent::Reply(reply) => {
+                    if let Some(prev) = &self.stream_preview {
+                        prev.clear_for(reply.agent.0, reply.request);
+                    }
+                    let request_rev = self
+                        .request_revs
+                        .remove(&(reply.agent.0, reply.request))
+                        .unwrap_or(0);
+                    let last_accepted = self
+                        .last_accepted_revs
+                        .get(&reply.agent.0)
+                        .copied()
+                        .unwrap_or(0);
+                    if reply.verb == Verb::Fail
+                        && is_request_shape_failure(&reply.payload)
+                        && request_rev > last_accepted
+                    {
+                        bus.push(memory_revert_event(&self.vocab, reply.agent, last_accepted));
+                        continue;
+                    }
+                    if reply.verb != Verb::Fail {
+                        self.last_accepted_revs.insert(reply.agent.0, request_rev);
+                    }
+                    bus.push(reply.to_event());
+                }
             }
-            bus.push(reply.to_event());
         }
     }
 
@@ -221,6 +271,8 @@ impl PlatformDriver for DynamicLlmDriver {
                 }
                 self.gemini_shared.clear_thought_signatures();
                 self.anthropic_shared.clear_thinking_blocks();
+                self.request_revs.clear();
+                self.last_accepted_revs.clear();
             }
         }
         if let Some(inner) = self.inner.as_mut() {
@@ -242,6 +294,7 @@ impl PlatformDriver for DynamicLlmDriver {
                 continue;
             }
             self.dispatched.insert(key);
+            self.request_revs.insert(key, view_memory_rev(&req));
             // Continuation de tool call: se entrega sin HTTP (cola compartida).
             if let Some(mut queued_reply) =
                 next_queued_call(&self.gemini_shared.pending_calls, &req)
@@ -249,7 +302,24 @@ impl PlatformDriver for DynamicLlmDriver {
                 if let Some(e) = &epoch_handle {
                     queued_reply = queued_reply.with_epoch(e.load(Ordering::Acquire));
                 }
-                if self.tx.send(queued_reply).is_ok() {
+                if self.tx.send(WorkerEvent::Reply(queued_reply)).is_ok() {
+                    self.has_ready.store(true, Ordering::Release);
+                }
+                continue;
+            }
+
+            // Si arrancó en modo interactivo `unconfigured`, respondemos sin
+            // abrir ningún socket ni hacer llamadas externas.
+            if !self.profile_handle.is_configured() {
+                let mut reply = Reply::done(
+                    req.agent,
+                    req.request,
+                    "No LLM provider is configured yet. Open Session -> LLM (Web UI) or `/llm` (TUI) to select a profile or enter a provider, model, and session API key.",
+                );
+                if let Some(e) = &epoch_handle {
+                    reply = reply.with_epoch(e.load(Ordering::Acquire));
+                }
+                if self.tx.send(WorkerEvent::Reply(reply)).is_ok() {
                     self.has_ready.store(true, Ordering::Release);
                 }
                 continue;
@@ -258,7 +328,11 @@ impl PlatformDriver for DynamicLlmDriver {
             // Congela el objetivo activo: un cambio en caliente no muta esta
             // petición (body y URL se construyen síncrono, antes de `thread::spawn`).
             let target = self.profile_handle.active_target();
-            let ctx_cfg = TieredContextConfig::for_model(&target.model);
+            let ctx_cfg = TieredContextConfig::for_model_with_limits(
+                &target.model,
+                target.context_tokens,
+                target.pricing,
+            );
             let is_local = target.is_local_endpoint;
             let model = target.model.clone();
             let api_key = target.api_key.clone();
@@ -283,6 +357,7 @@ impl PlatformDriver for DynamicLlmDriver {
                     shared.context_config = ctx_cfg;
                     shared.effort = effort;
                     shared.project_instructions = project_instructions.clone();
+                    shared.harness = target.harness;
                     shared.prune_thought_signatures_from(req.agent.0, call_index);
                     let body = {
                         let sigs = shared
@@ -290,7 +365,7 @@ impl PlatformDriver for DynamicLlmDriver {
                             .lock()
                             .map(|g| g.clone())
                             .unwrap_or_default();
-                        build_request_body_with_context(
+                        build_request_body_with_harness(
                             &req,
                             &sigs,
                             ctx_cfg,
@@ -299,6 +374,7 @@ impl PlatformDriver for DynamicLlmDriver {
                             &shared.driver_ids,
                             &shared.mcp_schemas,
                             &model,
+                            shared.harness,
                         )
                     };
                     let ready_flag = Arc::clone(&self.has_ready);
@@ -324,7 +400,7 @@ impl PlatformDriver for DynamicLlmDriver {
                             Some(e) => reply.with_epoch(e.load(Ordering::Acquire)),
                             None => reply,
                         };
-                        if tx.send(reply).is_ok() {
+                        if tx.send(WorkerEvent::Reply(reply)).is_ok() {
                             ready_flag.store(true, Ordering::Release);
                         }
                     });
@@ -339,7 +415,8 @@ impl PlatformDriver for DynamicLlmDriver {
                     shared.context_config = ctx_cfg;
                     shared.effort = effort;
                     shared.project_instructions = project_instructions.clone();
-                    let body = build_openai_request_body(
+                    shared.harness = target.harness;
+                    let body = build_openai_request_body_with_harness(
                         &req,
                         &model,
                         ctx_cfg,
@@ -348,6 +425,7 @@ impl PlatformDriver for DynamicLlmDriver {
                         true,
                         &shared.driver_ids,
                         &shared.mcp_schemas,
+                        shared.harness,
                     );
                     let ready_flag = Arc::clone(&self.has_ready);
                     let tx = self.tx.clone();
@@ -371,7 +449,7 @@ impl PlatformDriver for DynamicLlmDriver {
                             Some(e) => reply.with_epoch(e.load(Ordering::Acquire)),
                             None => reply,
                         };
-                        if tx.send(reply).is_ok() {
+                        if tx.send(WorkerEvent::Reply(reply)).is_ok() {
                             ready_flag.store(true, Ordering::Release);
                         }
                     });
@@ -386,6 +464,7 @@ impl PlatformDriver for DynamicLlmDriver {
                     shared.context_config = ctx_cfg;
                     shared.project_instructions = project_instructions.clone();
                     shared.thinking_budget = target.thinking_budget;
+                    shared.harness = target.harness;
                     let body = {
                         let thinking_blocks = shared
                             .thinking_blocks
@@ -394,7 +473,7 @@ impl PlatformDriver for DynamicLlmDriver {
                             .unwrap_or_default();
                         let thinking_budget =
                             effective_thinking_budget(shared.thinking_budget, effort);
-                        build_anthropic_request_body(
+                        build_anthropic_request_body_with_harness(
                             &req,
                             &model,
                             ctx_cfg,
@@ -404,6 +483,7 @@ impl PlatformDriver for DynamicLlmDriver {
                             &thinking_blocks,
                             thinking_budget,
                             &shared.mcp_schemas,
+                            shared.harness,
                         )
                     };
                     let ready_flag = Arc::clone(&self.has_ready);
@@ -429,7 +509,7 @@ impl PlatformDriver for DynamicLlmDriver {
                             Some(e) => reply.with_epoch(e.load(Ordering::Acquire)),
                             None => reply,
                         };
-                        if tx.send(reply).is_ok() {
+                        if tx.send(WorkerEvent::Reply(reply)).is_ok() {
                             ready_flag.store(true, Ordering::Release);
                         }
                     });
@@ -480,5 +560,203 @@ mod tests {
 
         // Sin depurador (sesiones sin `TimeDebugState`): el gate no aplica.
         assert!(llm_dispatch_allowed(&None, &dispatched, (2, 1)));
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::{Read, Write};
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).expect("read request");
+            assert!(n > 0, "client closed before headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = header
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).expect("read body");
+            assert!(n > 0, "client closed before body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+        let _ = stream.flush();
+        body
+    }
+
+    fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+        use std::io::Write;
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        let _ = stream.flush();
+    }
+
+    /// proposal1 D-3: a provider request-shape rejection (HTTP 400) after an
+    /// edit reverts memory to the last accepted revision through
+    /// `AgentMemoryRevert`, adds a note, and retries from reverted memory.
+    #[test]
+    fn provider_shape_rejection_rolls_back_edited_memory_and_retries() {
+        use crate::llm_profile::LlmTimeouts;
+        use onyx_soul_agents::{AgentHost, AgentSpec, AgentState, GraphView, Value};
+        use onyx_workspace::{WorkspacePolicy, WorkspaceToolBridge, WorkspaceTools};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let bodies_srv = Arc::clone(&bodies);
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            for idx in 0..4usize {
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for request {idx}"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("accept failed: {e}"),
+                    }
+                };
+                let mut stream = stream;
+                stream.set_nonblocking(false).unwrap();
+                let body = read_http_request(&mut stream);
+                bodies_srv.lock().unwrap().push(body);
+                match idx {
+                    0 => write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"fs_list","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}"#,
+                    ),
+                    1 => write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_2","type":"function","function":{"name":"context_edit","arguments":"{\"ops\":[{\"op\":\"replace\",\"seq\":1,\"text\":\"echo edited\"},{\"op\":\"replace\",\"seq\":2,\"text\":\"obs edited\"}]}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":20}}"#,
+                    ),
+                    2 => write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        r#"{"error":{"message":"invalid request shape"}}"#,
+                    ),
+                    _ => write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"finished"},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":30}}"#,
+                    ),
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "onyx_rollback_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let mut host = AgentHost::builder(1).build().unwrap();
+        host.spawn(
+            &AgentSpec::new("a", "goal")
+                .with_tools(["fs_list", "context_edit"])
+                .with_max_steps(20)
+                .with_timeout_ticks(2000),
+        );
+        let cfg = crate::llm_profile::LlmConfig {
+            provider: LlmProvider::OpenAi,
+            harness: crate::llm_profile::LlmHarness::Classic,
+            api_key: "test-key".to_string(),
+            model: "gpt-4o".to_string(),
+            effort: None,
+            context_tokens: None,
+            pricing: None,
+            thinking_budget: None,
+            api_base: Some(format!("http://{addr}/v1")),
+            project_instructions: String::new(),
+            timeouts: LlmTimeouts {
+                connect: Duration::from_secs(2),
+                read: Duration::from_secs(2),
+            },
+        };
+        let handle = LlmProfileHandle::new(&cfg, &[], false);
+        let ws_bridge = WorkspaceToolBridge::new(host.vocab(), WorkspaceTools::new(policy));
+        let mut driver = DynamicLlmDriver::new(
+            host.vocab(),
+            handle,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_llm_timeouts(cfg.timeouts)
+        .wrapping(ws_bridge);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            host.step(&mut driver);
+            if !host.agents().is_empty() && host.is_settled() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "agent did not settle");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let agent = host.agents()[0];
+        assert_eq!(host.agent_state(agent), Some(AgentState::Done));
+        assert_eq!(host.result(agent).as_deref(), Some("finished"));
+        let vocab = host.vocab();
+        let mem_rev = match host.graph().get(agent, vocab.mem_rev) {
+            Some(Value::Int(n)) => Some(n),
+            _ => None,
+        };
+        assert!(matches!(mem_rev, None | Some(0)), "{mem_rev:?}");
+        let mem = host.view(agent).memory;
+        assert!(
+            mem.iter().any(|(k, t)| k == "system"
+                && t.contains("edit undone")
+                && t.contains("revision 0")),
+            "{mem:?}"
+        );
+        assert!(!mem.iter().any(|(_, t)| t == "obs edited"), "{mem:?}");
+        assert!(
+            mem.iter()
+                .any(|(k, t)| k == "call" && t.starts_with("fs_list")),
+            "{mem:?}"
+        );
+        assert!(mem.iter().any(|(k, _)| k == "observe"), "{mem:?}");
+        // The rejected request was built from edited memory; the retry from
+        // reverted memory carried the undo note.
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4, "expected 4 provider requests");
+        assert!(bodies[2].contains("obs edited"), "{}", bodies[2]);
+        assert!(bodies[3].contains("edit undone"), "{}", bodies[3]);
+        // Original entries remain in the graph, hidden replacement too.
+        assert!(
+            host.graph()
+                .related(agent, vocab.rel_memory)
+                .into_iter()
+                .any(|m| host.graph().get(m, vocab.mem_text)
+                    == Some(Value::Text("obs edited".to_string())))
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

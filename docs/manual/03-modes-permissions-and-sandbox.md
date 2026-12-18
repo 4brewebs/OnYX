@@ -10,7 +10,7 @@
 
 The active mode (`ws.mode`) lives inside the EAV graph and is recorded in `ONYXTR2` transcripts so `rewind` and `replay` reproduce it faithfully.
 
-| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `shell_exec`, `service_start/stop/exec`) | Best For |
+| Mode | Read / Search / AST | Mutations (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Best For |
 | --- | --- | --- | --- |
 | **`BUILD`** *(default)* | Allowed | Allowed with approval (or per `.onyx/config.toml` rules). `fs_edit` requires prior `fs_read`. | Implementation, refactoring, running tests. |
 | **`PLAN`** | Allowed | **Unconditionally blocked** (even with `allow` rules or `--auto-approve`). | Architecture analysis, design planning, PR reviews. |
@@ -76,7 +76,8 @@ env_passthrough = ["RUST_LOG", "RUST_BACKTRACE"]
 allow_read_paths = []
 # Resource limits for child processes
 max_memory_mb = 4096
-max_pids = 128
+# Tasks (processes + threads) per job; default is max(1024, 32 * nproc), floor 1024
+# max_pids = 1024
 # OCI image when mode = "strict-container" (optional)
 # container_image = "rust:1.85-slim"
 
@@ -88,7 +89,7 @@ ask_heat_bp = 2500    # threshold for public scope:src symbols (basis points 0..
 hard_ask_bp = 8000    # hard threshold for any high-fanout symbol
 
 [verify]
-# Verify-on-Edit: after each successful fs_edit/fs_write, run the rules whose glob
+# Verify-on-Edit: after each successful fs_edit/fs_write/fs_batch_edit, run the rules whose glob
 # matches the edited file (section 2.9). Off by default.
 on_edit = true
 max_secs = 20         # default per-rule timeout (clamped 1..=120)
@@ -129,11 +130,13 @@ api_base = "http://localhost:11434/v1"
 # api_key_env = "OLLAMA_API_KEY"
 ```
 
-- **Fields:** `id` (unique), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), optional `api_base`, and optional `api_key_env`. Unknown or duplicate keys are an actionable parse error.
+- **Fields:** `id` (unique), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), optional `api_base`, optional `api_key_env`, optional `harness` (`classic` default, `guided` or `free`), optional `context_tokens` (model window), and optional `price_in` / `price_cached_in` / `price_out` (USD per million tokens; use `0` to mark a local model as free). Unknown or duplicate keys are an actionable parse error. See chapter 06 for resolution order and `/harness` runtime switching.
+- **Free harness (`harness = "free"`)**: opt-in minimal profile with a short descriptive prompt and only `shell_exec`, whose optional `timeout_s` is clamped to `[1, max_command_timeout]` (default 600 s; `command_timeout`, default 30 s, applies when absent). Only `shell_exec` may dispatch in the soul runtime (other tool calls get a recoverable one-line `tool_error`). It is refused at startup with an error naming `harness = "free"` and `off` when the effective sandbox mode is `off`, and `command_timeout > max_command_timeout` is rejected by policy validation. Because `shell_exec` is prohibited in read-only workspace modes, switching to `free` is rejected in `Plan`/`Explore` and switching to `Plan`/`Explore` is rejected while `free` is active or pending.
 - **Never literal keys:** a literal `api_key` in the block is **rejected** by the parser with an error pointing to `api_key_env` (and the message never echoes the key value). Credentials are always resolved from environment variables (`api_key_env` → the provider's standard variable → `ONYX_API_KEY`).
-- **`api_base` validated at registration:** same policy as `--api-base` (`http://` only on loopback; remote hosts require `https://`; non-official hosts require `--allow-custom-auth-host`).
+- **`api_base` validated at registration:** same policy as `--api-base` (`http://` only on loopback; remote hosts require `https://`; non-official hosts require `--allow-custom-auth-host`). Known official OpenAI-compatible hosts `openrouter.ai` and `opencode.ai` are allowed with a key without the arbitrary-host opt-in; `https://opencode.ai/inference/go` (or `/v1`) normalizes to `https://opencode.ai/inference/go/openai/v1` and `https://openrouter.ai` to `https://openrouter.ai/api/v1`. Key resolution is endpoint-aware: `OPENROUTER_API_KEY` for `openrouter.ai`, `OPENCODE_API_KEY` for `opencode.ai`, otherwise the provider variable; `ONYX_API_KEY` remains the shared fallback. Local loopback OpenAI endpoints work without a key.
 - **Trust gate:** an **untrusted** workspace ignores its `[[llm_profiles]]` blocks and shows the warning `ignored N [[llm_profiles]] block(s); run openonyx trust or /trust to approve`. With a trusted workspace, precedence is global (`~/.onyx/config.toml`) < project (merge *replace-by-id*).
 - **Availability:** a profile with no resolved key or a rejected `api_base` is listed as `unavailable` with the actionable reason (`/profile`, `Ctrl+K` palette, and the Web selector). The TUI and Web only expose metadata (`public_snapshot`): provider, model, effort, reason — **never** keys.
+- **CLI flags with an auto-detected profile:** when `chat`/`serve` start without an explicit `--provider` and an available `[[llm_profiles]]` profile is auto-selected, CLI `--thinking-budget` / `ANTHROPIC_THINKING_BUDGET` or `--api-base` still take precedence (the `api_base` is re-validated with `validate_api_base`).
 
 ---
 
@@ -196,7 +199,7 @@ url = "https://mcp.example.com/sse"
 
 ## 2.9. Verify-on-Edit (`[verify]` / `[[verify.rules]]`)
 
-*Verify-on-Edit* closes the edit → verify loop **inside the agent's turn**: after each **successful** `fs_edit`/`fs_write`, `openonyx` runs the commands whose rules match the edited file and appends the outcome to the tool's observation, so the model can fix the error before the turn ends.
+*Verify-on-Edit* closes the edit → verify loop **inside the agent's turn**: after each **successful** `fs_edit`/`fs_write`/`fs_batch_edit` (for a batch, over the union of edited ranges), `openonyx` runs the commands whose rules match the edited file and appends the outcome to the tool's observation, so the model can fix the error before the turn ends.
 
 ```toml
 [verify]
@@ -233,7 +236,7 @@ Even in `BUILD` mode with `--auto-approve`, `onyx-workspace` protects sensitive 
 - `.git/hooks/**` and `.git/config` (prevents arbitrary code injection via Git hooks).
 - `.env` and `.env.*` (prevents secret exfiltration or corruption).
 
-This check applies across `fs_write`, `fs_edit`, and write inspection on `shell_exec`.
+This check applies across `fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, and write inspection on `shell_exec`.
 
 ### Governance of the `subagent_merge` Delta (3-way merge)
 
@@ -276,6 +279,17 @@ Before spawning any child process:
 2. Strips **all** secret-bearing variables (`*_API_KEY`, `*_TOKEN`, `AWS_*`, etc.), ensuring `shell_exec` cannot read your `GEMINI_API_KEY` or `OPENAI_API_KEY`.
 3. Redirects `TMP`/`TEMP`/`TMPDIR` to a session-scoped temp directory.
 4. Scrubs all captured output through `scrub_secrets` before returning to the LLM or recording to transcripts.
+
+### Task Limit (`max_pids`): Unit, Default & Mechanisms (`FIX-100`)
+- **Unit:** `max_pids` limits **tasks (processes + threads)**, not just process PIDs.
+- **Default:** `max(1024, 32 × nproc)` (where `nproc = std::thread::available_parallelism()`, falling back to `1024` if unreadable). An explicit `max_pids` in `.onyx/config.toml` wins for per-job mechanisms (`cgroup` and `userns`).
+- **Unix mechanism ladder** (first available is used across `shell_exec`, `[verify]`, and Sprout):
+  1. **`cgroup` (per job):** on Linux with a delegated, writable cgroup v2 carrying the `pids` controller, creates a per-job child cgroup `<own cgroup>/onyx-job-<id>` with `pids.max = max_pids` and removes it after exit.
+  2. **`userns` (per job):** on Linux with `bwrap` (`workspace-write`) and no writable cgroup, enforces `prlimit --nproc=N:N --` **inside** the job's new user namespace (isolated counter; `RLIMIT_NPROC` is never inherited from outside). If `prlimit` is missing from `PATH`, the job runs without a task limit and `doctor` warns `none`.
+  3. **`uid+margin` (per user, fallback):** in `--sandbox off`, on Linux without `bwrap`, and on macOS, sets `RLIMIT_NPROC = min(hard, current uid tasks + max(2048, 64 × nproc))` (2048 margin if `nproc` is unreadable), recomputed on every spawn.
+- **Caveat for `--sandbox off` (and `uid+margin` fallback):** this limit is **per user, not per job** — it stops fork bombs without breaking normal commands on busy hosts, but does not give an isolated per-job counter.
+- **`strict-container` & Windows:** unchanged (OCI `--pids-limit` and Win32 Job Object active process limit, both per job).
+- **Visibility:** `openonyx doctor` and the `[SANDBOX:...]` badge report the active mechanism (`cgroup`, `userns`, `uid+margin`, or `none`) and whether it is per job or per user.
 
 ### Platform Drivers & RAII `ProcessJob`
 - **Windows (`win32-job`)**: wraps commands in a **Win32 Job Object** with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` plus memory/PID limits so timeouts or exiting `openonyx` cleanly terminate the entire child tree.

@@ -4,24 +4,32 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use onyx_soul_agents::{
-    AgentState, Attr, ConceptId, EventBus, GraphView, PlatformDriver, Reply, SurfaceBinding, Value,
-    Vocab, pending_approvals, pending_tool_calls,
+    AgentState, Attr, ConceptId, EventBus, GraphView, MemoryOp, OnyxEvent, PlatformDriver, Reply,
+    SurfaceBinding, Value, Vocab, memory_edit_event, pending_approvals, pending_tool_calls,
 };
 use serde_json::Value as JsonValue;
 
-use crate::policy::{PermissionDecision, is_mutating_tool};
+use crate::policy::{
+    PermissionDecision, WorkspacePolicy, extract_batch_edit_paths, is_mutating_tool,
+};
 use crate::state::{
     PendingCheckpoints, WorkspaceMode, WorkspaceModeHandle, WorkspaceVocab,
-    capture_git_tree_checkpoint, file_read_tick, graph_workspace_mode, is_file_read,
-    normalize_rel_path, restore_git_tree_checkpoint_for_targets, undone_effects,
+    batch_edit_target_from_args, capture_git_tree_checkpoint, effect_created_targets,
+    file_read_tick, graph_workspace_mode, is_file_read, normalize_rel_path,
+    restore_git_tree_checkpoint_for_targets, undone_effects,
 };
 use crate::tools::{
-    WorkspaceTools, is_async_subagent_tool, spawn_agent_is_isolated,
+    WorkspaceTools, is_async_subagent_tool, is_host_timeline_tool, spawn_agent_is_isolated,
     spawn_subagent_driver_from_args,
 };
 use crate::worktree::{
     SubagentNetworkPolicy, SubagentProposal, WorktreeHandle, WorktreeManager, WorktreeMergeOutcome,
 };
+
+/// Hook invocado tras completar una herramienta ejecutada en el workspace raíz
+/// (después de `push_reply`, solo cuando `validate_policy` devolvió `Ok`; nunca para
+/// llamadas denegadas ni para herramientas en worktrees aislados).
+pub type ToolCompletionHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Driver que observa agentes en `AgentState::Acting` con herramientas del
 /// workspace pendientes, valida políticas de modo/lectura previa, las ejecuta
@@ -44,6 +52,8 @@ pub struct WorkspaceToolBridge {
     handled_approvals: BTreeSet<(u64, u64)>,
     applied_undos: BTreeSet<u64>,
     queued: Vec<Reply>,
+    /// Domain events queued in `present` for the next `poll` (context edits).
+    queued_events: Vec<OnyxEvent>,
     ready_flag: Option<Arc<AtomicBool>>,
     /// Override explícito del directorio base de *worktrees* aislados (tests herméticos);
     /// `None` → resolución estándar (`ONYX_WT_DIR`, carpeta hermana, temp).
@@ -65,6 +75,7 @@ pub struct WorkspaceToolBridge {
     /// (claves (agent, request) de la línea temporal anterior).
     restore_epoch: Option<Arc<AtomicU64>>,
     last_restore_epoch: u64,
+    tool_completion_hook: Option<ToolCompletionHook>,
 }
 
 /// Slot de un subagente hijo aislado: su *worktree* y las herramientas re-enraizadas
@@ -114,10 +125,11 @@ pub struct IsolatedWorktreeResult {
 
 impl WorkspaceToolBridge {
     pub fn new(vocab: Vocab, tools: WorkspaceTools) -> Self {
+        let mode = tools.mode_handle();
         Self {
             vocab,
             ws_vocab: None,
-            mode: WorkspaceModeHandle::new(WorkspaceMode::Build),
+            mode,
             require_read_before_edit: false,
             checkpoints: None,
             tools,
@@ -126,6 +138,7 @@ impl WorkspaceToolBridge {
             handled_approvals: BTreeSet::new(),
             applied_undos: BTreeSet::new(),
             queued: Vec::new(),
+            queued_events: Vec::new(),
             ready_flag: None,
             worktree_base_dir: None,
             worktree_mgr: None,
@@ -135,7 +148,14 @@ impl WorkspaceToolBridge {
             isolated_seq: 1,
             restore_epoch: None,
             last_restore_epoch: 0,
+            tool_completion_hook: None,
         }
+    }
+
+    /// Registra un hook de notificación ligera tras ejecutar herramientas en el workspace raíz.
+    pub fn with_tool_completion_hook(mut self, hook: ToolCompletionHook) -> Self {
+        self.tool_completion_hook = Some(hook);
+        self
     }
 
     /// Override explícito del directorio base de los *worktrees* de subagentes aislados
@@ -159,6 +179,7 @@ impl WorkspaceToolBridge {
     }
 
     pub fn with_mode_handle(mut self, mode: WorkspaceModeHandle) -> Self {
+        self.tools.set_mode_handle(mode.clone());
         self.mode = mode;
         self
     }
@@ -469,6 +490,7 @@ impl WorkspaceToolBridge {
             }
         };
         let mut child_tools = WorkspaceTools::new(policy);
+        child_tools.set_mode_handle(self.mode.clone());
         if let Some(flag) = self.tools.cancel_flag() {
             child_tools = child_tools.with_cancel_flag(flag);
         }
@@ -600,8 +622,15 @@ impl WorkspaceToolBridge {
         }
 
         if tools.policy().evaluate_permission(tool, args_json) == PermissionDecision::Deny {
+            let blocked_path = if tool == "fs_batch_edit" {
+                first_denied_batch_path(tools.policy(), args_json)
+                    .map(|p| format!(" (blocked path: `{p}`)"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             return Err(format!(
-                "blocked by permission policy (deny rule): `{tool}`"
+                "blocked by permission policy (deny rule): `{tool}`{blocked_path}"
             ));
         }
 
@@ -620,6 +649,34 @@ impl WorkspaceToolBridge {
             }
         }
 
+        // `atomic-batch-edit` REQ-04: el gate de lectura previa se aplica a cada
+        // entry con `edits` del batch; un solo entry sin leer deniega el batch
+        // completo (los entries con `content` siguen la semántica de `fs_write`).
+        if tool == "fs_batch_edit" && self.require_read_before_edit {
+            if let Some(wv) = &self.ws_vocab {
+                let parsed: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
+                for entry in parsed
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    if matches!(entry.get("edits"), None | Some(JsonValue::Null)) {
+                        continue; // entry de `content`: semántica de `fs_write`.
+                    }
+                    let path = entry
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !is_file_read(graph, wv, path) {
+                        return Err(format!(
+                            "policy violation: must read `{path}` with `fs_read` before calling `fs_batch_edit` (unread entry aborts the whole batch)"
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -631,6 +688,9 @@ impl PlatformDriver for WorkspaceToolBridge {
         }
         for reply in self.queued.drain(..) {
             bus.push(reply.to_event());
+        }
+        for event in self.queued_events.drain(..) {
+            bus.push(event);
         }
         if let Some(flag) = &self.ready_flag {
             flag.store(false, Ordering::Release);
@@ -657,11 +717,8 @@ impl PlatformDriver for WorkspaceToolBridge {
             for eff in undone_effects(graph, wv) {
                 if self.applied_undos.insert(eff.id.0) {
                     if let Some(tree_sha) = eff.tree_sha.as_deref() {
-                        let created: Vec<&str> = if eff.tool == "fs_write" {
-                            vec![eff.target.as_str()]
-                        } else {
-                            Vec::new()
-                        };
+                        let created_owned = effect_created_targets(&eff);
+                        let created: Vec<&str> = created_owned.iter().map(String::as_str).collect();
                         let _ = restore_git_tree_checkpoint_for_targets(
                             &self.tools.policy().root,
                             tree_sha,
@@ -681,7 +738,18 @@ impl PlatformDriver for WorkspaceToolBridge {
         // (`deny > ask > allow`) y escalado monótono *Scent-Heated Approval* (`Allow -> Ask`)
         // antes de delegar la interacción humana al driver interno.
         let current_mode = self.current_mode(graph);
-        for view in pending_approvals(graph, &self.vocab) {
+        let pending_approval_views = pending_approvals(graph, &self.vocab);
+        // `FIX-01`: poda `handled_approvals` al conjunto pendiente actual (paridad con
+        // `RecordingBridge`): evita crecimiento ilimitado y permite reutilizar `(agent, request)`
+        // tras un restore aunque el caller no haya cableado `with_restore_epoch`.
+        let active_approval_keys: BTreeSet<(u64, u64)> = pending_approval_views
+            .iter()
+            .filter(|v| v.pending_approval.is_some())
+            .map(|v| (v.agent.0, v.request))
+            .collect();
+        self.handled_approvals
+            .retain(|key| active_approval_keys.contains(key));
+        for view in pending_approval_views {
             let Some(pending) = &view.pending_approval else {
                 continue;
             };
@@ -728,9 +796,23 @@ impl PlatformDriver for WorkspaceToolBridge {
                             .evaluate_permission(&pending.tool, &pending.args)
                             == PermissionDecision::Deny
                         {
+                            let blocked_path = if pending.tool == "fs_batch_edit" {
+                                first_denied_batch_path(slot.tools.policy(), &pending.args)
+                                    .map(|p| format!(" (blocked path: `{p}`)"))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             format!(
-                                "blocked by permission policy (deny rule): `{}`",
+                                "blocked by permission policy (deny rule): `{}`{blocked_path}",
                                 pending.tool
+                            )
+                        } else if let Some(path) = (pending.tool == "fs_batch_edit")
+                            .then(|| slot.tools.policy().first_blocked_batch_path(&pending.args))
+                            .flatten()
+                        {
+                            format!(
+                                "blocked by control-plane protection (read-only): `{path}` cannot be modified by agent tools"
                             )
                         } else {
                             format!(
@@ -780,9 +862,23 @@ impl PlatformDriver for WorkspaceToolBridge {
                             .evaluate_permission(&pending.tool, &pending.args)
                             == PermissionDecision::Deny
                         {
+                            let blocked_path = if pending.tool == "fs_batch_edit" {
+                                first_denied_batch_path(self.tools.policy(), &pending.args)
+                                    .map(|p| format!(" (blocked path: `{p}`)"))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             format!(
-                                "blocked by permission policy (deny rule): `{}`",
+                                "blocked by permission policy (deny rule): `{}`{blocked_path}",
                                 pending.tool
+                            )
+                        } else if let Some(path) = (pending.tool == "fs_batch_edit")
+                            .then(|| self.tools.policy().first_blocked_batch_path(&pending.args))
+                            .flatten()
+                        {
+                            format!(
+                                "blocked by control-plane protection (read-only): `{path}` cannot be modified by agent tools"
                             )
                         } else if let Some(driver) = pending
                             .tool
@@ -819,8 +915,59 @@ impl PlatformDriver for WorkspaceToolBridge {
         if let Some(inner) = self.inner.as_mut() {
             inner.present(graph, surfaces);
         }
-        for (agent, request, pending) in pending_tool_calls(graph, &self.vocab) {
-            if pending.tool == "spawn_agent" || is_async_subagent_tool(&pending.tool) {
+        let pending_calls = pending_tool_calls(graph, &self.vocab);
+        // `FIX-01`: poda `dispatched` al conjunto pendiente actual (paridad con
+        // `RecordingBridge`): una clave que dejó de estar pendiente en el grafo (porque se
+        // consumió su respuesta o porque hubo un restore) sale del conjunto aunque el caller
+        // no haya inyectado `restore_epoch`.
+        let active_call_keys: BTreeSet<(u64, u64)> = pending_calls
+            .iter()
+            .filter(|(_, _, pending)| {
+                pending.tool != "spawn_agent"
+                    && !is_async_subagent_tool(&pending.tool)
+                    && !is_host_timeline_tool(&pending.tool)
+            })
+            .map(|(agent, request, _)| (agent.0, *request))
+            .collect();
+        self.dispatched.retain(|key| active_call_keys.contains(key));
+        for (agent, request, pending) in pending_calls {
+            if pending.tool == onyx_soul_agents::GUIDED_VERIFY_TOOL {
+                if !self.dispatched.insert((agent.0, request)) {
+                    continue;
+                }
+                let mut reply = match self.tools.run_guided_verify() {
+                    Ok(out) => Reply::observe(agent, request, out),
+                    Err(err) => Reply::tool_error(agent, request, err),
+                };
+                if let Some(cid) = pending.call_id {
+                    reply = reply.with_call_id(cid);
+                }
+                self.push_reply(reply);
+                continue;
+            }
+            if pending.tool == "context_edit" {
+                if !self.dispatched.insert((agent.0, request)) {
+                    continue;
+                }
+                match parse_context_edit_ops(&pending.args) {
+                    Ok(ops) => {
+                        self.queued_events
+                            .push(memory_edit_event(&self.vocab, agent, &ops));
+                    }
+                    Err(err) => {
+                        let mut reply = Reply::tool_error(agent, request, err);
+                        if let Some(cid) = pending.call_id {
+                            reply = reply.with_call_id(cid);
+                        }
+                        self.push_reply(reply);
+                    }
+                }
+                continue;
+            }
+            if pending.tool == "spawn_agent"
+                || is_async_subagent_tool(&pending.tool)
+                || is_host_timeline_tool(&pending.tool)
+            {
                 continue;
             }
             if !self.dispatched.insert((agent.0, request)) {
@@ -851,15 +998,17 @@ impl PlatformDriver for WorkspaceToolBridge {
                     &pending.args,
                 ) {
                     Ok(()) => {
-                        let captured_symbols =
-                            if matches!(pending.tool.as_str(), "fs_write" | "fs_edit") {
-                                slot.tools
-                                    .assess_mutation_impact(&pending.tool, &pending.args)
-                                    .map(|a| a.epicenters)
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
+                        let captured_symbols = if matches!(
+                            pending.tool.as_str(),
+                            "fs_write" | "fs_edit" | "fs_batch_edit"
+                        ) {
+                            slot.tools
+                                .assess_mutation_impact(&pending.tool, &pending.args)
+                                .map(|a| a.epicenters)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         slot.tools
                             .execute_with_tick(&pending.tool, &pending.args, None)
                             .map(|mut out| {
@@ -885,25 +1034,32 @@ impl PlatformDriver for WorkspaceToolBridge {
                 continue;
             }
 
+            let mut executed = false;
             let outcome = match self.validate_policy(graph, &pending.tool, &pending.args) {
                 Ok(()) => {
-                    let captured_ckpt = if matches!(pending.tool.as_str(), "fs_write" | "fs_edit") {
-                        let ckpt = capture_git_tree_checkpoint(&self.tools.policy().root);
-                        if let (Some((head, tree)), Some(cp_map)) = (&ckpt, &self.checkpoints) {
+                    executed = true;
+                    let captured_ckpt = if matches!(
+                        pending.tool.as_str(),
+                        "fs_write" | "fs_edit" | "fs_delete" | "fs_batch_edit"
+                    ) {
+                        // `atomic-batch-edit` REQ-05: un batch registra UN único
+                        // checkpoint Git compartido (`head`, `tree`) en una sola
+                        // entrada de `PendingCheckpoints`, con clave canónica (rutas
+                        // normalizadas en JSON) que el ledger reutiliza para el
+                        // `RecordedEffect` único del batch y el undo completo.
+                        let target_key = if pending.tool == "fs_batch_edit" {
+                            batch_edit_target_from_args(&pending.args)
+                        } else {
                             let parsed: JsonValue =
                                 serde_json::from_str(&pending.args).unwrap_or(JsonValue::Null);
                             let path = parsed
                                 .get("path")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("unknown");
-                            if let Ok(mut guard) = cp_map.lock() {
-                                guard.insert(
-                                    (agent.0, pending.tool.clone(), normalize_rel_path(path)),
-                                    (head.clone(), tree.clone()),
-                                );
-                            }
-                        }
-                        ckpt
+                            normalize_rel_path(path)
+                        };
+                        capture_git_tree_checkpoint(&self.tools.policy().root)
+                            .map(|pair| (pair, target_key))
                     } else {
                         None
                     };
@@ -917,26 +1073,44 @@ impl PlatformDriver for WorkspaceToolBridge {
                     } else {
                         None
                     };
-                    let captured_symbols =
-                        if matches!(pending.tool.as_str(), "fs_write" | "fs_edit") {
-                            self.tools
-                                .assess_mutation_impact(&pending.tool, &pending.args)
-                                .map(|a| a.epicenters)
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                    self.tools
+                    let captured_symbols = if matches!(
+                        pending.tool.as_str(),
+                        "fs_write" | "fs_edit" | "fs_batch_edit"
+                    ) {
+                        self.tools
+                            .assess_mutation_impact(&pending.tool, &pending.args)
+                            .map(|a| a.epicenters)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    match self
+                        .tools
                         .execute_with_tick(&pending.tool, &pending.args, tick_hint)
-                        .map(|mut out| {
-                            if let Some((head, tree)) = captured_ckpt {
+                    {
+                        Ok(mut out) => {
+                            // `atomic-batch-edit`: el checkpoint solo se registra si la
+                            // ejecución tuvo éxito; un lote fallido no deja claves
+                            // huérfanas en `PendingCheckpoints`. El marcador inline
+                            // `[checkpoint:head:tree]` se añade siempre que se capturó.
+                            if let Some(((head, tree), target_key)) = &captured_ckpt {
+                                if let Some(cp_map) = &self.checkpoints {
+                                    if let Ok(mut guard) = cp_map.lock() {
+                                        guard.insert(
+                                            (agent.0, pending.tool.clone(), target_key.clone()),
+                                            (head.clone(), tree.clone()),
+                                        );
+                                    }
+                                }
                                 out.push_str(&format!(" [checkpoint:{head}:{tree}]"));
                             }
                             if !captured_symbols.is_empty() {
                                 out.push_str(&format!(" [symbols:{}]", captured_symbols.join(",")));
                             }
-                            out
-                        })
+                            Ok(out)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(reason) => Err(reason),
             };
@@ -948,8 +1122,73 @@ impl PlatformDriver for WorkspaceToolBridge {
                 reply = reply.with_call_id(cid);
             }
             self.push_reply(reply);
+            if executed {
+                if let Some(ref hook) = self.tool_completion_hook {
+                    hook(&pending.tool);
+                }
+            }
         }
     }
+}
+
+/// Parses `context_edit` tool args (`{ "ops": [ { "op": "drop"|"replace", "seq": N, "text": "..." } ] }`)
+/// into ordered [`MemoryOp`]s.
+pub fn parse_context_edit_ops(args_json: &str) -> Result<Vec<MemoryOp>, String> {
+    let raw = if args_json.trim().is_empty() {
+        "{}"
+    } else {
+        args_json
+    };
+    let parsed: JsonValue =
+        serde_json::from_str(raw).map_err(|e| format!("invalid context_edit args: {e}"))?;
+    let ops = parsed
+        .get("ops")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "context_edit args missing `ops` array".to_string())?;
+    let mut out = Vec::with_capacity(ops.len());
+    for item in ops {
+        let op = item
+            .get("op")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "context_edit op missing string field `op`".to_string())?;
+        let seq = item
+            .get("seq")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| format!("context_edit `{op}` op missing integer field `seq`"))?;
+        match op {
+            "drop" => out.push(MemoryOp::Drop { seq }),
+            "replace" => {
+                let text = item.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
+                    format!("context_edit `replace` op (seq {seq}) missing string field `text`")
+                })?;
+                out.push(MemoryOp::Replace {
+                    seq,
+                    text: text.to_string(),
+                });
+            }
+            other => {
+                return Err(format!(
+                    "unknown context_edit op `{other}` (expected `drop` or `replace`)"
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("context_edit requires at least one op".to_string());
+    }
+    Ok(out)
+}
+
+/// Primera ruta de un `fs_batch_edit` que cae en `Deny` por reglas de permisos
+/// (se usa solo para nombrar la ruta bloqueada en el motivo de denegación).
+fn first_denied_batch_path(policy: &WorkspacePolicy, args_json: &str) -> Option<String> {
+    for path in extract_batch_edit_paths(args_json) {
+        let synthetic = serde_json::json!({ "files": [{ "path": path.clone() }] }).to_string();
+        if policy.evaluate_permission("fs_batch_edit", &synthetic) == PermissionDecision::Deny {
+            return Some(path);
+        }
+    }
+    None
 }
 
 impl Drop for WorkspaceToolBridge {

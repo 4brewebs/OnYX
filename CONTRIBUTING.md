@@ -92,6 +92,26 @@ Añade o ajusta un test en el mismo cambio que el comportamiento. El test afirma
 - Workspace: `onyx-workspace/tests/workspace.rs`. Si el cambio toca disco o `git`, el test usa un directorio temporal y lo borra al salir.
 - `open-onyx`: tests en `open-onyx/src/main.rs` o el módulo del comportamiento. Un replay que afirme determinismo no puede depender de Gemini ni de la red. `GEMINI_API_KEY` no hace falta para `cargo test`.
 
+### Tests de navegador (Browser tests)
+
+Los tests de la PWA (`open-onyx/tests/web_browser.rs`, arnés en `open-onyx/tests/common_browser/mod.rs`) usan únicamente Google Chrome o Chromium en modo headless (sin Node, sin npm ni dependencias nuevas):
+
+- **Nivel H**: páginas aisladas bajo `open-onyx/web/tests/*.html` (no incrustadas en el binario) con la CSP de producción copiada en `<meta http-equiv="Content-Security-Policy">` y ejecutadas con `--dump-dom`.
+- **Nivel C** (`#[cfg(unix)]`): Chrome DevTools Protocol sobre `--remote-debugging-pipe` contra un `openonyx serve` real.
+
+Cómo ejecutarlos:
+
+```sh
+cargo test -p open-onyx --test web_browser --locked
+ONYX_REQUIRE_CHROME=1 cargo test -p open-onyx --test web_browser --locked
+```
+
+Variables de entorno:
+
+- `ONYX_CHROME`: ruta explícita al binario de Chrome/Chromium. Si no se define, se busca el primero disponible entre `google-chrome`, `google-chrome-stable`, `chromium` y `chrome` en `PATH` (o las rutas estándar del sistema).
+- `ONYX_REQUIRE_CHROME`: con valor `1`, falla si no se encuentra Chrome (así corre en CI). Sin ella, los tests que necesitan navegador imprimen `SKIP: no chrome` y pasan.
+- `ONYX_CHROME_FLAGS`: flags adicionales separados por espacios pasados a Chrome headless (por ejemplo, `ONYX_CHROME_FLAGS=--no-sandbox` en entornos sin namespaces de usuario).
+
 No debilites un test para poner el suite en verde. Si el test describe el contrato y tu cambio lo rompe, el cambio está mal o el contrato tiene que actualizarse a propósito.
 
 No dejes `unwrap` ni `expect` nuevos en código de biblioteca salvo en tests. En tests, `expect` con el motivo del fallo sí.

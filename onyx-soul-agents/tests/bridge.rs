@@ -364,6 +364,7 @@ fn transcript_codec_round_trips_and_rejects_corruption() {
             },
         ],
         commands: Vec::new(),
+        meters: Vec::new(),
     };
     let bytes = t.to_bytes();
     assert_eq!(Transcript::from_bytes(&bytes).unwrap(), t);
@@ -396,6 +397,7 @@ fn transcript_codec_round_trips_and_rejects_corruption() {
     let swapped = Transcript {
         entries: vec![t.entries[2].clone(), t.entries[0].clone()],
         commands: Vec::new(),
+        meters: Vec::new(),
     };
     assert!(Transcript::from_bytes(&swapped.to_bytes()).is_err());
 
@@ -405,6 +407,7 @@ fn transcript_codec_round_trips_and_rejects_corruption() {
             poll: 0,
             command: "spawn goal".into(),
         }],
+        meters: Vec::new(),
     };
     let v2_bytes = v2.to_bytes();
     assert!(v2_bytes.starts_with(b"ONYXTR2\n"));
@@ -432,6 +435,7 @@ fn replay_starting_at_skips_earlier_replies() {
             },
         ],
         commands: Vec::new(),
+        meters: Vec::new(),
     };
 
     let fresh = ReplayBridge::new(transcript.clone());

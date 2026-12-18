@@ -1,0 +1,37 @@
+{
+  "id": "S-G",
+  "title": "Graph viewer approval, error, rewind, stream drop and recovery",
+  "profiles": ["E", "M", "FC", "RM", "achromatopsia"],
+  "turns": [
+    {
+      "role": "assistant",
+      "tool": "fs_edit",
+      "args": { "path": "src/main.rs", "old_text": "a", "new_text": "b" },
+      "requires_approval": true
+    },
+    {
+      "role": "user",
+      "approval": "deny"
+    },
+    {
+      "role": "assistant",
+      "tool": "fs_read",
+      "args": { "path": "missing.rs" },
+      "outcome": "tool_error"
+    },
+    {
+      "role": "user",
+      "command": "/rewind 2"
+    },
+    {
+      "role": "network",
+      "action": "drop_graph_sse_and_recover"
+    }
+  ],
+  "expected": {
+    "graph_states_seen": ["waiting", "denied", "error"],
+    "rewind_triggers_full_rebuild": true,
+    "sse_recovers_without_polling": true,
+    "csp_violations": 0
+  }
+}

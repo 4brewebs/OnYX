@@ -14,7 +14,7 @@ openonyx run <goal> [OPCIONES]
 openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]
 openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]
 openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--dry-run] [OPCIONES]
-openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [OPCIONES]
+openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--runs <n>] [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [OPCIONES]
 openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]
 openonyx trust [--workspace <dir>] [add | list | check | revoke] [--list | --check | --revoke]
 openonyx serve [--workspace <dir>] [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [OPCIONES]
@@ -28,7 +28,7 @@ openonyx [--help | -h | --version | -V]
 | Flag | Aplica a | Descripción / Default |
 | --- | --- | --- |
 | `-w, --workspace <dir>` | Todos | Directorio del proyecto objetivo (default: directorio actual). |
-| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind`, `serve` | Backend LLM (`gemini` por defecto; `openai` para OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` para la Messages API nativa). |
+| `--provider <gemini\|openai\|anthropic>` | `chat`, `run`, `rewind`, `serve` | Backend LLM (`gemini` por defecto en modo headless `run`/`bench`; `openai` para OpenAI/OpenRouter/Ollama/vLLM/LM Studio; `anthropic` para la Messages API nativa). `chat`/`serve` interactivos sin flag de proveedor, sin perfil `[[llm_profiles]]` disponible y sin credenciales arrancan `unconfigured` (0 llamadas de red) y se configuran con `/llm` o `POST /api/v1/llm/config` (capítulo 07). |
 | `--model <name>` | `chat`, `run`, `rewind`, `serve` | Nombre del modelo (defaults: `gemini-4-hydrogen` en Gemini, `gpt-4o` en OpenAI, `claude-sonnet-4-5` en Anthropic). |
 | `--effort <low\|medium\|high>` | `chat`, `run`, `rewind`, `serve` | Esfuerzo de razonamiento/pensamiento (`thinkingLevel` / `reasoning_effort`; en `anthropic` mapea al presupuesto de thinking 2048/8192/16384 salvo presupuesto explícito). |
 | `--thinking-budget <n>` | `chat`, `run`, `rewind`, `serve` | Presupuesto de *extended thinking* de Anthropic en tokens (`0` = off, o `1024..=60000`; o `ANTHROPIC_THINKING_BUDGET`). Eleva `max_tokens` por encima del presupuesto. |
@@ -64,7 +64,8 @@ openonyx [--help | -h | --version | -V]
 | `--json` | `inspect` | Emite salida estructurada en JSON. |
 | `--transcript <file>` | `rewind`, `doctor` | Reproduce transcripción desde el punto de rewind o valida su cabecera en `doctor`. |
 | `--dry-run` | `rewind` | Previsualiza efectos huérfanos y plan de rollback sin modificar disco. |
-| `--models <list>` | `bench` | Lista de candidatos separada por comas: `<provider>:<model>` (LLM vivo, p. ej. `gemini:gemini-2.5-pro,openai:gpt-4o`) y/o `replay:<label>=<file.tr>` / `replay:<file.tr>` (transcripción `ONYXTR2` offline, determinista). |
+| `--models <list>` | `bench` | Lista de candidatos separada por comas: `<provider>:<model>` (LLM vivo, p. ej. `gemini:gemini-2.5-pro,openai:gpt-4o`), con sufijo opcional `@classic`, `@guided`, `@free` o `@guided-until-repair` para comparar harnesses, y/o `replay:<label>=<file.tr>` / `replay:<file.tr>` (transcripción `ONYXTR2` offline, determinista). |
+| `--runs <n>` | `bench` | Repite cada candidato **vivo** `n` veces por tarea en secuencia (por defecto `1`); los candidatos `replay:` siempre se ejecutan una vez. |
 | `--verify <cmd>` | `bench` | Comando de verificación ejecutado **sandboxed dentro del worktree** del candidato tras asentarse (misma tubería de `shell_exec`); su `exit 0` decide `passed_verify`. Sin `--verify`, `passed_verify` = el agente terminó `Done` y la sesión se asentó. |
 | `--out <file.json>` | `bench` | Escribe el informe JSON completo (metadata + resultados) en pretty-print. |
 | `--goal <text>` | `bench` | Objetivo del agente raíz si en el `--tick` no hay agente activo (obligatorio en ese caso). |
@@ -91,9 +92,38 @@ openonyx bench \
 - **Candidatos (`--models`):** `<provider>:<model>` con `provider ∈ gemini|openai|anthropic` (credenciales vía las variables habituales `GEMINI_API_KEY`/`OPENAI_API_KEY`/`ANTHROPIC_API_KEY` o `--api-base`); `replay:<label>=<path.tr>` fija el label; `replay:<path.tr>` usa el *file stem* como label. El parse divide primero por `:` y luego por `=`, de modo que las rutas con letra de unidad Windows (`replay:C:\runs\a.tr`) se conservan intactas.
 - **Ejecución por candidato (secuencial):** rewind del worktree al tick → host fresco restaurado → si no hay agente activo en el tick, se spawnea un agente raíz con `--goal` → se ejecuta hasta asentarse (tope interno de 256 ticks) con telemetría real (tokens/coste) en candidatos vivos (replay: tokens/coste `0`).
 - **`--auto-approve`:** para ejecución **desatendida** en worktrees desechables: cada candidato corre solo en su worktree, la raíz nunca se toca; `[permissions].deny` sigue aplicando.
-- **Salida:** tabla Markdown de 9 columnas en `stdout` — `| model | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |` — y, con `--out`, el informe JSON (`metadata` con snapshot/tick/models/verify + `results` por candidato con todas las columnas).
+- **Salida:** tabla Markdown con una fila por ejecución — `| model | run | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |` — seguida de una fila de outcome por candidato — `| model | runs | solved | solve_rate | tokens_per_solved_task | mean_turns_solved | min_tokens_solved | max_tokens_solved |` (`N/A` si no se resuelve ninguna). `tokens_per_solved_task` cobra todas las ejecuciones, incluidas las fallidas (`tokens totales de las N ejecuciones / ejecuciones resueltas`). Con `--out`, el JSON lleva `metadata` (snapshot/tick/verify/runs), una entrada por ejecución en `results` y `outcomes` por candidato.
+- **Coste:** `estimated_cost_usd` es `unknown` (nunca `0`) cuando no se conoce precio para el modelo; los modelos locales informan `0` solo si el perfil declara explícitamente `price_in = 0` / `price_out = 0`.
 - **Flags reutilizados:** `--workspace <dir>`, `--sandbox <off|workspace-write|strict-container>`, `--sandbox-net <offline|localhost|unrestricted>`, `--shell-timeout <secs>`, `--llm-timeout-connect <secs>`, `--llm-timeout-read <secs>`, `--trust-workspace`, `--api-base <url>`, `--allow-custom-auth-host`, `--effort <low|medium|high>`, `--thinking-budget <n>` (el candidato vivo determina su propio `provider:model`).
-- **Validación accionable:** sin `--snapshot-dir`/`--tick`/`--models` el error indica la flag que falta; proveedor desconocido → `unsupported provider ... (expected `gemini`, `openai` or `anthropic`)`; snapshot ausente → aviso de suelo (floor), no error.
+- **Validación accionable:** sin `--snapshot-dir`/`--tick`/`--models` el error indica la flag que falta; proveedor desconocido → `unsupported provider ... (expected `gemini`, `openai` or `anthropic`)`; `--runs 0` se rechaza; snapshot ausente → aviso de suelo (floor), no error.
+
+### Perfiles LLM: límites, coste y modos de harness
+
+Claves opcionales en un bloque `[[llm_profiles]]` (capítulo 03, sección 2.6):
+
+| Clave | Significado |
+| --- | --- |
+| `context_tokens` | Ventana de contexto del modelo en tokens (entero positivo). Orden de resolución: `context_tokens` del perfil → tabla integrada por prefijo → `200000` con aviso único `window assumed` en `openonyx doctor` y la barra de estado. |
+| `price_in` | USD por millón de tokens de entrada (no negativo). Obligatorio junto a `price_out` para fijar precio explícito; admite decimales. |
+| `price_cached_in` | USD por millón de tokens de entrada cacheados; si se omite hereda `price_in`. |
+| `price_out` | USD por millón de tokens de salida (no negativo). Obligatorio junto a `price_in`. |
+| `harness` | `classic` (por defecto), `guided` o `free`. |
+
+- **Coste desconocido:** cuando ni el perfil (`price_*`) ni la tabla integrada tienen precio para el modelo, el coste se muestra como `unknown` en la barra de estado, la línea `[meter]` y el informe de bench, nunca como `0`. Los endpoints locales informan `0` solo si el perfil declara explícitamente `price_in = 0` y `price_out = 0`.
+- **Harness guiado (`harness = "guided"`):** fases fijas `localise → repair → validate` impuestas por la política de soul-agents. Las definiciones de herramientas son idénticas al bucle clásico; una llamada fuera de fase se rechaza con un error de una línea que nombra la fase y las herramientas permitidas. Un turno sin tool call cierra `localise`; un turno de reparación sin tool call dispara la validación, que ejecuta las reglas `[verify]` configuradas y termina en `Done` o vuelve a `repair` con la salida de fallo en memoria.
+- **Cambio en caliente (`/harness`):** `/harness` muestra el modo actual (y la fase guiada); `/harness guided|classic|free` emite un evento `AgentHarnessSet` y se aplica en la siguiente frontera de turno sin perder memoria ni la fase almacenada. Cambiar a `free` se rechaza si el sandbox efectivo es `off`. Las llamadas pasadas a herramientas que el modo actual no ofrece se proyectan como texto plano sin tocar la memoria del grafo.
+- **Receta de comparación de harnesses:** ejecuta las mismas tareas para cada variante con `--runs 5` (o tu `N`) y compara la tabla de outcomes:
+
+```sh
+openonyx bench \
+  --snapshot-dir .onyx/vault/<session> --tick <n> \
+  --models "openai:<model>@classic,openai:<model>@guided,openai:<model>@free,openai:<model>@guided-until-repair" \
+  --goal "fix the failing test in src/app.rs" \
+  --verify "cargo test --workspace" \
+  --runs 5 --out harness_compare.json --auto-approve
+```
+
+El informe tiene una fila por variante con `solve_rate` (`solved/runs`), `tokens_per_solved_task`, `mean_turns_solved`, `min_tokens_solved` y `max_tokens_solved`; `@guided-until-repair` empieza en `guided` (`localise`) y cambia a `classic` al entrar en `repair`.
 
 ---
 
@@ -142,6 +172,7 @@ El adaptador nativo `open-onyx/src/anthropic.rs` aplica la misma política de re
 ### 1. `GEMINI_API_KEY environment variable is not set`
 - Si quieres usar **Gemini**: exporta `GEMINI_API_KEY` (PowerShell: `$env:GEMINI_API_KEY="..."`; bash/zsh: `export GEMINI_API_KEY="..."`).
 - Si quieres usar **Ollama / vLLM / LM Studio**: añade `--provider openai --api-base http://localhost:11434/v1 --model <tu-modelo>` (así no se exige API key).
+- Si usas **`chat` / `serve`** interactivos sin ninguna clave: arrancan en modo `unconfigured` (0 llamadas de red) y abren el overlay `/llm` (TUI) o el modal LLM (Web) para configurar proveedor, modelo y una API key solo en RAM.
 - Si solo quieres usar `inspect`, `replay`, `rewind --dry-run` o `doctor`: ninguno de ellos requiere API key.
 
 ### 2. El agente intenta leer un `.tr`, `.onyxpack` o `tick-*.bin` con `fs_read`

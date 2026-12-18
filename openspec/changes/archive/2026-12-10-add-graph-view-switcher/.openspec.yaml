@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Switch among Lanes, List and Classic, persisted in onyx.ui.v1.graphView
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §8.4, §16; G-U13

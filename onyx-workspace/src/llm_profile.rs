@@ -19,7 +19,7 @@ use std::path::Path;
 use crate::policy::strip_toml_comment_pub;
 
 /// Perfil LLM declarado en `.onyx/config.toml` (`[[llm_profiles]]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LlmProfileConfig {
     /// Identificador estable (`[a-z0-9_-]`); `"custom"` está reservado.
     pub id: String,
@@ -33,6 +33,16 @@ pub struct LlmProfileConfig {
     pub api_base: Option<String>,
     /// Nombre de la variable de entorno que contiene la API key (nunca el valor literal).
     pub api_key_env: Option<String>,
+    /// Harness variant: `"classic"` (default), `"free"` or `"guided"`.
+    pub harness: String,
+    /// Optional model context window in tokens (proposal2 D-1).
+    pub context_tokens: Option<usize>,
+    /// Optional price per million input tokens in USD (proposal2 D-1).
+    pub price_in: Option<f64>,
+    /// Optional price per million cached input tokens in USD.
+    pub price_cached_in: Option<f64>,
+    /// Optional price per million output tokens in USD.
+    pub price_out: Option<f64>,
 }
 
 /// Bloque `[[llm_profiles]]` acumulado durante el parseo (campos opcionales aún por llegar).
@@ -44,6 +54,11 @@ struct PartialProfile {
     effort: Option<Option<String>>,
     api_base: Option<Option<String>>,
     api_key_env: Option<Option<String>>,
+    harness: Option<String>,
+    context_tokens: Option<Option<usize>>,
+    price_in: Option<Option<f64>>,
+    price_cached_in: Option<Option<f64>>,
+    price_out: Option<Option<f64>>,
 }
 
 impl PartialProfile {
@@ -92,6 +107,12 @@ impl PartialProfile {
                 ));
             }
         }
+        let harness = self.harness.unwrap_or_else(|| "classic".to_string());
+        if harness != "classic" && harness != "free" && harness != "guided" {
+            return Err(format!(
+                "config.toml line {line_no}: profile `{id}` `harness` must be `\"classic\"`, `\"free\"` or `\"guided\"`, got `{harness}`"
+            ));
+        }
         Ok(LlmProfileConfig {
             id,
             provider,
@@ -99,6 +120,11 @@ impl PartialProfile {
             effort,
             api_base: self.api_base.flatten(),
             api_key_env: self.api_key_env.flatten(),
+            harness,
+            context_tokens: self.context_tokens.flatten(),
+            price_in: self.price_in.flatten(),
+            price_cached_in: self.price_cached_in.flatten(),
+            price_out: self.price_out.flatten(),
         })
     }
 }
@@ -195,9 +221,51 @@ pub fn parse_llm_profiles_toml(input: &str) -> Result<Vec<LlmProfileConfig>, Str
                 }
                 block.api_key_env = Some(parse_toml_optional_string(&value_buf)?);
             }
+            "harness" => {
+                if block.harness.is_some() {
+                    return Err(dup_key_err(line_no, key));
+                }
+                block.harness = Some(parse_toml_string(&value_buf)?);
+            }
+            "context_tokens" => {
+                if block.context_tokens.is_some() {
+                    return Err(dup_key_err(line_no, key));
+                }
+                block.context_tokens =
+                    Some(parse_toml_optional_context_tokens(&value_buf).map_err(|e| {
+                        format!("config.toml line {line_no}: `context_tokens`: {e}")
+                    })?);
+            }
+            "price_in" => {
+                if block.price_in.is_some() {
+                    return Err(dup_key_err(line_no, key));
+                }
+                block.price_in = Some(
+                    parse_toml_optional_price(&value_buf)
+                        .map_err(|e| format!("config.toml line {line_no}: `price_in`: {e}"))?,
+                );
+            }
+            "price_cached_in" => {
+                if block.price_cached_in.is_some() {
+                    return Err(dup_key_err(line_no, key));
+                }
+                block.price_cached_in =
+                    Some(parse_toml_optional_price(&value_buf).map_err(|e| {
+                        format!("config.toml line {line_no}: `price_cached_in`: {e}")
+                    })?);
+            }
+            "price_out" => {
+                if block.price_out.is_some() {
+                    return Err(dup_key_err(line_no, key));
+                }
+                block.price_out = Some(
+                    parse_toml_optional_price(&value_buf)
+                        .map_err(|e| format!("config.toml line {line_no}: `price_out`: {e}"))?,
+                );
+            }
             other => {
                 return Err(format!(
-                    "config.toml line {line_no}: unknown key `{other}` in [[llm_profiles]] (expected `id`, `provider`, `model`, `effort`, `api_base`, or `api_key_env`)"
+                    "config.toml line {line_no}: unknown key `{other}` in [[llm_profiles]] (expected `id`, `provider`, `model`, `effort`, `api_base`, `api_key_env`, `harness`, `context_tokens`, `price_in`, `price_cached_in`, or `price_out`)"
                 ));
             }
         }
@@ -229,6 +297,38 @@ fn parse_toml_optional_string(raw: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     Ok(Some(parse_toml_string(trimmed)?))
+}
+
+fn parse_toml_optional_context_tokens(raw: &str) -> Result<Option<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(None);
+    }
+    let n: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("expected a positive integer, got `{trimmed}`"))?;
+    if n == 0 {
+        return Err("context window must be greater than 0".to_string());
+    }
+    usize::try_from(n)
+        .map(Some)
+        .map_err(|_| format!("context window `{trimmed}` is too large"))
+}
+
+fn parse_toml_optional_price(raw: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(None);
+    }
+    let value: f64 = trimmed.parse().map_err(|_| {
+        format!("expected a non-negative number (USD per million tokens), got `{trimmed}`")
+    })?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!(
+            "expected a finite non-negative number (USD per million tokens), got `{trimmed}`"
+        ));
+    }
+    Ok(Some(value))
 }
 
 fn parse_toml_string(raw: &str) -> Result<String, String> {
@@ -476,6 +576,11 @@ enabled = true
             effort: None,
             api_base: None,
             api_key_env: None,
+            harness: "classic".to_string(),
+            context_tokens: None,
+            price_in: None,
+            price_cached_in: None,
+            price_out: None,
         }
     }
 
@@ -556,5 +661,72 @@ enabled = true
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parser_reads_harness_default_classic_and_free() {
+        let classic = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"c\"\nprovider = \"openai\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert_eq!(classic[0].harness, "classic");
+
+        let free = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"f\"\nprovider = \"openai\"\nmodel = \"m\"\nharness = \"free\"\n",
+        )
+        .unwrap();
+        assert_eq!(free[0].harness, "free");
+
+        let bad = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"b\"\nprovider = \"openai\"\nmodel = \"m\"\nharness = \"weird\"\n",
+        )
+        .unwrap_err();
+        assert!(bad.contains("harness"), "{bad}");
+    }
+
+    #[test]
+    fn parser_reads_guided_harness_limits_and_prices() {
+        let parsed = parse_llm_profiles_toml(
+            "[[llm_profiles]]\n\
+             id = \"local\"\n\
+             provider = \"openai\"\n\
+             model = \"qwen-local\"\n\
+             harness = \"guided\"\n\
+             context_tokens = 32000\n\
+             price_in = 0\n\
+             price_cached_in = 0.0\n\
+             price_out = 0\n",
+        )
+        .unwrap();
+        let p = &parsed[0];
+        assert_eq!(p.harness, "guided");
+        assert_eq!(p.context_tokens, Some(32_000));
+        assert_eq!(p.price_in, Some(0.0));
+        assert_eq!(p.price_cached_in, Some(0.0));
+        assert_eq!(p.price_out, Some(0.0));
+
+        let nulls = parse_llm_profiles_toml(
+            "[[llm_profiles]]\n\
+             id = \"n\"\n\
+             provider = \"openai\"\n\
+             model = \"m\"\n\
+             context_tokens = null\n\
+             price_in = null\n",
+        )
+        .unwrap();
+        assert_eq!(nulls[0].context_tokens, None);
+        assert_eq!(nulls[0].price_in, None);
+        assert_eq!(nulls[0].price_out, None);
+
+        let zero_window = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"z\"\nprovider = \"openai\"\nmodel = \"m\"\ncontext_tokens = 0\n",
+        )
+        .unwrap_err();
+        assert!(zero_window.contains("context_tokens"), "{zero_window}");
+        let negative_price = parse_llm_profiles_toml(
+            "[[llm_profiles]]\nid = \"p\"\nprovider = \"openai\"\nmodel = \"m\"\nprice_in = -1\n",
+        )
+        .unwrap_err();
+        assert!(negative_price.contains("price_in"), "{negative_price}");
     }
 }

@@ -262,17 +262,75 @@ fn serve_refuses_unsafe_configurations_before_binding() {
 }
 
 #[test]
-fn serve_without_any_provider_key_fails_with_actionable_message() {
-    let ws = TempWorkspace::new("cli_nokey");
-    let args = [
-        "serve",
-        "--bind",
-        "127.0.0.1:0",
-        "--workspace",
-        ws.ws.to_str().unwrap(),
-    ];
+fn run_without_any_provider_key_fails_with_actionable_message() {
+    let ws = TempWorkspace::new("cli_nokey_run");
+    let args = ["run", "ping", "--workspace", ws.ws.to_str().unwrap()];
     let out = run(&ws, &args);
     assert_clean_failure(&out, &args, &["GEMINI_API_KEY"]);
+}
+
+#[test]
+fn serve_without_any_provider_key_starts_unconfigured() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let ws = TempWorkspace::new("cli_nokey_serve");
+    let mut cmd = hermetic_command(&ws.home);
+    cmd.current_dir(&ws.ws)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--workspace",
+            ws.ws.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn openonyx serve");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let done = line.contains("Press Ctrl+C");
+            let _ = tx.send(line);
+            if done {
+                break;
+            }
+        }
+    });
+
+    let mut banner = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left.min(Duration::from_millis(200))) {
+            Ok(line) => {
+                let done = line.contains("Press Ctrl+C");
+                banner.push_str(&line);
+                banner.push('\n');
+                if done {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+
+    assert!(
+        banner.contains("not configured"),
+        "serve without provider key should boot in unconfigured mode: {banner}"
+    );
+    assert!(
+        banner.contains("http://127.0.0.1:"),
+        "serve without provider key should bind HTTP listener: {banner}"
+    );
 }
 
 /// `FIX-92`: los errores de E/S nombran la ruta (no un `Os { code: 2, .. }` opaco).

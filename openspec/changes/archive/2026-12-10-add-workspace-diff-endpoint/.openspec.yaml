@@ -1,0 +1,10 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Serve GET /api/v1/workspace/diff, the scrubbed and bounded unified diff of one changed file
+affected_areas:
+  - open-onyx/workspace_view
+  - open-onyx/web
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §5.2, §5.5, §5.8, units U1 (diff part) and U3 (diff route); decisions D-11, D-2
+x-depends-on: add-workspace-status-endpoint

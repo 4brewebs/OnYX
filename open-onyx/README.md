@@ -20,22 +20,30 @@ cargo install open-onyx
 Thirty-second start:
 
 ```sh
+# Zero-config: starts unconfigured (0 network calls); set provider, model and a
+# RAM-only API key in the /llm overlay or the Web modal.
+openonyx chat --auto-save
+
+# Or pin a provider/key from the environment
 export GEMINI_API_KEY="..."            # or: --provider openai / anthropic, or a local model
 openonyx chat --auto-save
 ```
 
-Inside the TUI: `Tab` toggles PLAN/BUILD · approve diffs with `y`/`n` · `/undo` reverts the last effect transactionally · `Alt+←/→` scrubs time · `Ctrl+T` freezes it (TimeFreeze) · `F1..F5` switches views · `Ctrl+K` opens the command palette.
+Inside the TUI: `Tab` toggles PLAN/BUILD · approve diffs with `y`/`n` · `/undo` reverts the last effect transactionally · `Alt+←/→` scrubs time · `Ctrl+T` freezes it (TimeFreeze) · `F1..F5` switches views · `Ctrl+K` opens the command palette · `/llm` opens the LLM setup overlay · `/harness` switches `classic`/`guided`/`free`.
 
 ## Highlights
 
 - **Time travel & TimeFreeze** — milestone snapshots (`snapshots.onyxpack`), `/rewind`, `/fork`, `chat --resume --tick`, and an interactive time debugger that pauses the agent at any tick and steps it with **0 tokens** (TUI and Web parity).
-- **Deterministic replay & benchmarking** — `ONYXTR2` transcripts replay offline with 0 network calls and 0 disk writes; `openonyx bench` runs live and replayed models from the *identical* tick in throwaway worktrees.
+- **Deterministic replay & benchmarking** — `ONYXTR2` transcripts replay offline with 0 network calls and 0 disk writes; `openonyx bench` compares live (`--runs <n>`, harness variants `@classic`/`@guided`/`@free`) and replayed models from the *identical* tick in throwaway worktrees.
 - **Multi-agent that respects your repo** — async subagents in isolated Git worktrees with Scent-Heated 3-way merge approval; the root `HEAD` and staging index never move until you merge. External CLI harnesses can serve as subagent drivers.
+- **Zero-config LLM setup & provider presets** — interactive `chat`/`serve` start in an `unconfigured` state (0 sockets, no implicit provider) and open the `/llm` overlay (TUI) or `#llm-modal` (Web) with built-in presets (Gemini, OpenAI, Anthropic, OpenRouter, OpenCode Go/Console, Ollama, custom), live model discovery, non-secret remembered selection (`~/.onyx/llm_state.json`), RAM-only session keys, profile metadata in `~/.onyx/config.toml`, and `POST /api/v1/llm/config`.
 - **Security that tells the truth** — PLAN/BUILD/EXPLORE modes, `deny > ask > allow` permissions, `blake3` Workspace Trust, `env_clear()` + OS sandbox with honest badges and a hard gate that refuses `--auto-approve` when the sandbox cannot actually confine the filesystem (Windows).
-- **Web PWA with zero runtime** — `openonyx serve`: a pure-`std` HTTP/1.1 + SSE server (0 `tokio`) with a hardened auth/CSRF/rate-limiting stack and the Glass-Box Graph, a live read-only visualization of the agent's own state.
+- **Web PWA with zero runtime** — `openonyx serve`: a pure-`std` HTTP/1.1 + SSE server (0 `tokio`) with a hardened auth/CSRF/rate-limiting stack, a live **Workspace On disk** panel (`/api/v1/workspace/{status,diff}`, ADE-style Git tree, redacted modal diff inspector) and the **Glass-Box Graph** viewer (Lanes / List / Classic, semantic zoom, time-travel scrubber).
+- **28 agent tools** — reading/coordination, mutations with Git checkpoints (including transactional multi-file `fs_batch_edit` and `fs_delete`), replayable `context_edit`, read-only `timeline_info` lineage, Scent AST navigation, Sprout services, MCP dynamic tools and async subagents.
+- **Harnesses & context control** — `classic` (default), `guided` (`localise → repair → validate`), and opt-in `free` (`shell_exec`-only, sandbox-gated) harnesses switchable at turn boundaries via `/harness`, paired with token-based auto-compaction, per-turn `[meter]` telemetry, and orphan tool-call repair on restore.
 - **Semantic navigation** — Scent 2.0: a 7-language AST index (`.onyx/scent.idx`) powering `scent_outline`, `scent_impact`, and `scent_references`.
 - **Local infrastructure under your hand** — `sprout.toml` orchestrates local processes and containers with real health probes, sandboxed and permission-gated.
-- **Three provider families** — Gemini (default), any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, vLLM, LM Studio), and the native Anthropic Messages API (prompt caching + extended thinking).
+- **Three provider families** — Gemini (default), any OpenAI-compatible endpoint (OpenAI, OpenRouter, OpenCode Go/Console, Ollama, vLLM, LM Studio), and the native Anthropic Messages API (prompt caching + extended thinking).
 
 ## Subcommands
 
@@ -45,7 +53,7 @@ openonyx run <goal> [same options as chat, without --resume]
 openonyx replay <transcript> [--workspace <dir>] [--snapshot-dir <dir>] [--snapshot-every <n>] [--max-snapshots <n>]
 openonyx inspect <snapshot_dir> [--tick <n>] [--list] [--json]
 openonyx rewind <snapshot_dir> <tick> [--transcript <file>] [--interactive | --tui] [--fork-dir <dir>] [--truncate-future] [--dry-run] [LLM/sandbox options]
-openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [sandbox/LLM options]
+openonyx bench --snapshot-dir <dir> --tick <n> --models <list> [--runs <n>] [--goal <text>] [--verify <cmd>] [--out <file.json>] [--max-steps <n>] [sandbox/LLM options]
 openonyx doctor [--workspace <dir>] [--snapshot-dir <dir>] [--transcript <file>]
 openonyx trust [--workspace <dir>] [add | list | check | revoke]
 openonyx serve [--bind <ip:port>] [--api-key <key>] [--cors-origin <origin>] [--behind-tls] [--allowed-hosts <a,b>] [LLM/sandbox options] [--resume <dir> [--tick <n>]]
@@ -58,8 +66,8 @@ Run `openonyx --help` for the complete reference (flags, TUI controls, slash com
 
 | Flag | What it does |
 | --- | --- |
-| `--provider` / `--model` / `--effort` | LLM target (defaults: `gemini-4-hydrogen`, `gpt-4o`, `claude-sonnet-4-5`). Hot-swappable mid-session with `/profile`, `/provider`, `/model`, `/effort` and `[[llm_profiles]]`. |
-| `--api-base` | Custom endpoint (`http://` on loopback only; remote hosts require `https://` + `--allow-custom-auth-host`). |
+| `--provider` / `--model` / `--effort` | LLM target (defaults: `gemini-4-hydrogen`, `gpt-4o`, `claude-sonnet-4-5`). Hot-swappable mid-session with `/profile`, `/provider`, `/model`, `/effort` and `[[llm_profiles]]`; interactive `chat`/`serve` start `unconfigured` when nothing is configured (`/llm` overlay or Web modal). |
+| `--api-base` | Custom endpoint (`http://` on loopback only; official preset hosts `openrouter.ai` and `opencode.ai` work over HTTPS, while other remote hosts require `https://` + `--allow-custom-auth-host`). |
 | `--sandbox <off\|workspace-write\|strict-container>` | OS sandbox profile for `shell_exec` (`env_clear()`, Control Plane read-only, process-tree RAII cleanup). |
 | `--sandbox-net <offline\|localhost\|unrestricted>` | Network policy inside the sandbox (default `offline`). |
 | `--auto-approve` | Unattended mode: skips interactive approvals (`deny` rules still apply; sandbox auto-elevates from `off`). Refused at startup on Windows `workspace-write` unless `--allow-unconfined-auto-approve`. |

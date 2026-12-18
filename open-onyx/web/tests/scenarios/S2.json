@@ -1,0 +1,39 @@
+{
+  "id": "S2",
+  "title": "fs_edit approval with unified diff preview",
+  "profiles": ["E", "M", "FC"],
+  "turns": [
+    {
+      "role": "user",
+      "command": "update version string in src/lib.rs"
+    },
+    {
+      "role": "assistant",
+      "tool": "fs_read",
+      "args": { "path": "src/lib.rs", "start_line": 1, "end_line": 20 }
+    },
+    {
+      "role": "assistant",
+      "tool": "fs_edit",
+      "args": {
+        "path": "src/lib.rs",
+        "old_text": "pub const VERSION: &str = \"0.2.0\";",
+        "new_text": "pub const VERSION: &str = \"0.2.1\";"
+      },
+      "requires_approval": true
+    },
+    {
+      "role": "user",
+      "approval": "approve"
+    },
+    {
+      "role": "assistant",
+      "say": "Updated VERSION to 0.2.1."
+    }
+  ],
+  "expected": {
+    "approval_diff_shown": true,
+    "final_state": "done",
+    "csp_violations": 0
+  }
+}

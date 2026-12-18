@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Graph SSE skips identical frames, sends retry and milestones events, and a JSON 429 with retry_after
+affected_areas:
+  - open-onyx/web
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 U10 (R-G6, R-G7, R-G8, R-G10), decisions D-17, D-19; SDD-G rev 4 §3, §14

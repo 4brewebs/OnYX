@@ -27,12 +27,13 @@ use onyx_workspace::{
     SubagentProposal, WorkspaceLedgerSystem, WorkspaceMode, WorkspaceModeHandle, WorkspacePolicy,
     WorkspaceToolBridge, WorkspaceTools, WorkspaceVocab, WorktreeHandle, WorktreeManager,
     WorktreeMergeOutcome, apply_impact_escalation, classify_merge_delta, is_async_subagent_tool,
-    is_control_plane_rel_path, scrub_secrets, validate_job_id,
+    is_control_plane_rel_path, is_host_timeline_tool, scrub_secrets, validate_job_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::external_driver::{ExternalDriverRunner, ExternalHarnessDriver};
+use crate::time_debug::{TimelineInfoContext, collect_timeline_info};
 
 /// Fábrica thread-safe para construir un `Responder` independiente por cada hilo de subagente.
 pub type ResponderFactory = Arc<dyn Fn() -> Box<dyn Responder> + Send + Sync>;
@@ -326,6 +327,14 @@ pub struct SubagentMergeReport {
 }
 
 struct SubagentCompletion {
+    epoch: u64,
+    proposal: SubagentProposal,
+    cancelled: bool,
+    timed_out: bool,
+}
+
+struct PendingCompletion {
+    epoch: u64,
     proposal: SubagentProposal,
     cancelled: bool,
 }
@@ -337,6 +346,10 @@ struct ManagedJob {
     name: String,
     goal: String,
     spawn_tick: u64,
+    /// `FIX-85`: época de sesión en la que nació este job; si `/rewind` sube la época,
+    /// una finalización tardía con `epoch != current_epoch` se descarta sin entrar en la
+    /// línea temporal rebobinada.
+    epoch: u64,
     handle: WorktreeHandle,
     cancel_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -392,6 +405,12 @@ pub struct SubagentManager {
     external_drivers: Vec<Arc<dyn ExternalHarnessDriver>>,
     jobs: BTreeMap<String, ManagedJob>,
     pending_merge_tickets: BTreeMap<String, MergePreviewTicket>,
+    /// `FIX-99`: cola de notificaciones ya ingeridas de `rx` pendientes de ser consumidas
+    /// por el driver en `poll_completions_with_flags`. Evita que `status()` u otras consultas
+    /// drenen `rx` y descarten la finalización antes de notificar al agente raíz.
+    pending_notifications: Vec<PendingCompletion>,
+    /// `FIX-85`: época de sesión compartida con el host (sube en `/rewind`).
+    restore_epoch: Option<Arc<AtomicU64>>,
     tx: mpsc::Sender<SubagentCompletion>,
     rx: mpsc::Receiver<SubagentCompletion>,
     next_seq: u64,
@@ -442,6 +461,8 @@ impl SubagentManager {
             external_drivers,
             jobs: BTreeMap::new(),
             pending_merge_tickets: BTreeMap::new(),
+            pending_notifications: Vec::new(),
+            restore_epoch: None,
             tx,
             rx,
             next_seq: 1,
@@ -471,6 +492,18 @@ impl SubagentManager {
         self
     }
 
+    /// `FIX-85`: conecta la época de sesión del host para descartar finalizaciones
+    /// tardías de jobs lanzados antes de un `/rewind`.
+    pub fn set_restore_epoch(&mut self, epoch: Arc<AtomicU64>) {
+        self.restore_epoch = Some(epoch);
+    }
+
+    fn current_epoch(&self) -> u64 {
+        self.restore_epoch
+            .as_ref()
+            .map_or(0, |e| e.load(Ordering::Acquire))
+    }
+
     /// Registra el *worktree* ya finalizado de un subagente hijo de
     /// `spawn_agent(isolated: true)` (`SDD-05` REQ-05.5): el ciclo aislado corrió dentro de
     /// `WorkspaceToolBridge` (captura + 3-way en la finalización); aquí el job entra en
@@ -486,12 +519,14 @@ impl SubagentManager {
         if self.jobs.contains_key(&job_id) {
             return Err(format!("subagent job_id `{job_id}` already registered"));
         }
+        let cur_epoch = self.current_epoch();
         let job = ManagedJob {
             job_id: job_id.clone(),
             driver: proposal.driver.clone(),
             name: job_id.clone(),
             goal: proposal.summary.clone(),
             spawn_tick: proposal.spawn_tick,
+            epoch: cur_epoch,
             handle,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -608,11 +643,12 @@ impl SubagentManager {
             .as_ref()
             .map(|d| d.id().to_string())
             .unwrap_or_else(|| "native".to_string());
-        let _ = self.poll_completions();
+        self.ingest_completions();
+        let cur_epoch = self.current_epoch();
         let running = self
             .jobs
             .values()
-            .filter(|j| matches!(j.state, SubagentJobState::Running))
+            .filter(|j| j.epoch == cur_epoch && matches!(j.state, SubagentJobState::Running))
             .count();
         if running >= self.max_concurrent {
             return Err(format!(
@@ -689,6 +725,7 @@ impl SubagentManager {
                     name: worker_name,
                     goal: worker_goal,
                     spawn_tick,
+                    epoch: cur_epoch,
                     max_steps: bounded_steps,
                     backend: worker_backend,
                     wt_policy,
@@ -708,6 +745,7 @@ impl SubagentManager {
             name: display_name,
             goal: goal_trimmed.to_string(),
             spawn_tick,
+            epoch: cur_epoch,
             handle,
             cancel_flag,
             worker: Some(join_handle),
@@ -719,10 +757,12 @@ impl SubagentManager {
         Ok(summary)
     }
 
-    /// Drena todas las finalizaciones de subagentes recibidas hasta esta frontera de tick y las
-    /// devuelve ordenadas canónicamente por `(spawn_tick, job_id)` (`SDD-09` §2.5), conservando
-    /// el indicador de cancelación.
-    pub fn poll_completions_with_flags(&mut self) -> Vec<(SubagentProposal, bool)> {
+    /// `FIX-99` / `FIX-85` / `FIX-82`: drena `self.rx` actualizando estados en `self.jobs`,
+    /// limpiando worktrees en timeout o en jobs obsoletos de una época anterior al `/rewind`,
+    /// y encolando las notificaciones vigentes en `self.pending_notifications` sin perderlas
+    /// cuando métodos de consulta (`status`, `active_count`, etc.) refrescan el estado.
+    fn ingest_completions(&mut self) {
+        let cur_epoch = self.current_epoch();
         let mut drained = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             drained.push(msg);
@@ -734,27 +774,79 @@ impl SubagentManager {
                 .then_with(|| a.proposal.job_id.cmp(&b.proposal.job_id))
         });
 
-        let mut ordered = Vec::with_capacity(drained.len());
         for item in drained {
+            let stale = item.epoch != cur_epoch;
             if let Some(job) = self.jobs.get_mut(&item.proposal.job_id) {
                 job.join_worker();
-                if matches!(job.state, SubagentJobState::Running) {
-                    job.state = if item.cancelled {
-                        SubagentJobState::Cancelled
-                    } else if item.proposal.ok {
-                        SubagentJobState::Done(item.proposal.clone())
-                    } else {
-                        SubagentJobState::Failed(item.proposal.clone())
-                    };
+                if stale {
+                    if !job.worktree_removed {
+                        if let Ok(ref mgr) = self.worktree_mgr {
+                            if mgr.remove_worktree(&job.handle).is_ok() {
+                                job.worktree_removed = true;
+                            }
+                        }
+                    }
+                    self.pending_merge_tickets.remove(&item.proposal.job_id);
+                    job.state = SubagentJobState::Discarded;
+                } else {
+                    // `FIX-82`: tras timeout del harness externo no queda nada parcial que
+                    // proponer y el worktree se descarta inmediatamente una vez unido el hilo.
+                    if item.timed_out && !job.worktree_removed {
+                        if let Ok(ref mgr) = self.worktree_mgr {
+                            if mgr.remove_worktree(&job.handle).is_ok() {
+                                job.worktree_removed = true;
+                            }
+                        }
+                        self.pending_merge_tickets.remove(&item.proposal.job_id);
+                    }
+                    if matches!(job.state, SubagentJobState::Running) {
+                        job.state = if item.cancelled {
+                            SubagentJobState::Cancelled
+                        } else if item.proposal.ok {
+                            SubagentJobState::Done(item.proposal.clone())
+                        } else {
+                            SubagentJobState::Failed(item.proposal.clone())
+                        };
+                    }
                 }
             }
-            ordered.push((item.proposal, item.cancelled));
+            if !stale {
+                self.pending_notifications.push(PendingCompletion {
+                    epoch: item.epoch,
+                    proposal: item.proposal,
+                    cancelled: item.cancelled,
+                });
+            }
         }
-        ordered
+        // Cualquier notificación ya encolada de una época anterior al `/rewind` se descarta.
+        self.pending_notifications.retain(|n| n.epoch == cur_epoch);
+    }
+
+    /// Drena todas las finalizaciones de subagentes recibidas hasta esta frontera de tick y las
+    /// devuelve ordenadas canónicamente por `(spawn_tick, job_id)` (`SDD-09` §2.5), conservando
+    /// el indicador de cancelación.
+    pub fn poll_completions_with_flags(&mut self) -> Vec<(SubagentProposal, bool)> {
+        self.ingest_completions();
+        let cur_epoch = self.current_epoch();
+        let mut ready: Vec<PendingCompletion> = std::mem::take(&mut self.pending_notifications)
+            .into_iter()
+            .filter(|n| n.epoch == cur_epoch)
+            .collect();
+        ready.sort_by(|a, b| {
+            a.proposal
+                .spawn_tick
+                .cmp(&b.proposal.spawn_tick)
+                .then_with(|| a.proposal.job_id.cmp(&b.proposal.job_id))
+        });
+        ready
+            .into_iter()
+            .map(|n| (n.proposal, n.cancelled))
+            .collect()
     }
 
     /// Drena todas las finalizaciones de subagentes recibidas hasta esta frontera de tick y las
     /// devuelve ordenadas canónicamente por `(spawn_tick, job_id)` (`SDD-09` §2.5).
+    #[allow(dead_code)]
     pub fn poll_completions(&mut self) -> Vec<SubagentProposal> {
         self.poll_completions_with_flags()
             .into_iter()
@@ -764,16 +856,22 @@ impl SubagentManager {
 
     /// Consulta el estado de un subagente concreto o de todos los subagentes registrados.
     pub fn status(&mut self, job_id: Option<&str>) -> Result<Vec<SubagentJobSummary>, String> {
-        let _ = self.poll_completions();
+        self.ingest_completions();
+        let cur_epoch = self.current_epoch();
         if let Some(id) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
             let job = self
                 .jobs
                 .get(id)
+                .filter(|j| j.epoch == cur_epoch)
                 .ok_or_else(|| format!("unknown subagent job_id `{id}`"))?;
             Ok(vec![job.summary()])
         } else {
-            let mut list: Vec<SubagentJobSummary> =
-                self.jobs.values().map(ManagedJob::summary).collect();
+            let mut list: Vec<SubagentJobSummary> = self
+                .jobs
+                .values()
+                .filter(|j| j.epoch == cur_epoch)
+                .map(ManagedJob::summary)
+                .collect();
             list.sort_by(|a, b| {
                 a.spawn_tick
                     .cmp(&b.spawn_tick)
@@ -787,7 +885,8 @@ impl SubagentManager {
     /// de `onyx-scent` sobre `<root_now_commit>..<merged_tree>` y sella un [`MergePreviewTicket`]
     /// para bloquear carreras **TOCTOU** antes de aprobar o materializar en disco.
     pub fn prepare_merge_preview(&mut self, job_id: &str) -> Result<MergePreviewState, String> {
-        let _ = self.poll_completions();
+        self.ingest_completions();
+        let cur_epoch = self.current_epoch();
         let mgr = self.require_worktree_mgr()?.clone();
         let id = job_id.trim();
         let proposal = {
@@ -795,6 +894,11 @@ impl SubagentManager {
                 .jobs
                 .get_mut(id)
                 .ok_or_else(|| format!("unknown subagent job_id `{id}`"))?;
+            if job.epoch != cur_epoch {
+                return Err(format!(
+                    "subagent `{id}` belongs to a pre-rewind timeline and cannot be merged"
+                ));
+            }
             let p = match &job.state {
                 SubagentJobState::Running => {
                     return Err(format!(
@@ -930,7 +1034,8 @@ impl SubagentManager {
     /// `root` sin mover `HEAD`, validando la guarda **TOCTOU** (`root_now_tree`) y garantizando
     /// que el hilo worker y sus `ProcessJob` RAII hayan finalizado antes de invocar `remove_worktree`.
     pub fn merge_job(&mut self, job_id: &str) -> Result<SubagentMergeReport, String> {
-        let _ = self.poll_completions();
+        self.ingest_completions();
+        let cur_epoch = self.current_epoch();
         let mgr = self.require_worktree_mgr()?.clone();
         let id = job_id.trim();
 
@@ -939,6 +1044,11 @@ impl SubagentManager {
                 .jobs
                 .get_mut(id)
                 .ok_or_else(|| format!("unknown subagent job_id `{id}`"))?;
+            if job.epoch != cur_epoch {
+                return Err(format!(
+                    "subagent `{id}` belongs to a pre-rewind timeline and cannot be merged"
+                ));
+            }
 
             let proposal = match &job.state {
                 SubagentJobState::Running => {
@@ -1085,7 +1195,7 @@ impl SubagentManager {
     /// Cancela (si sigue activo), espera a que los `ProcessJob` RAII liberen cualquier proceso
     /// hijo en el worktree (`join_worker`), y elimina el worktree + rama temporal `onyx/sub/<job_id>`.
     pub fn discard_job(&mut self, job_id: &str) -> Result<String, String> {
-        let _ = self.poll_completions();
+        self.ingest_completions();
         let mgr = self.require_worktree_mgr()?.clone();
         let id = job_id.trim();
         self.pending_merge_tickets.remove(id);
@@ -1114,10 +1224,11 @@ impl SubagentManager {
     /// Número de subagentes actualmente en ejecución en segundo plano.
     #[allow(dead_code)]
     pub fn active_count(&mut self) -> usize {
-        let _ = self.poll_completions();
+        self.ingest_completions();
+        let cur_epoch = self.current_epoch();
         self.jobs
             .values()
-            .filter(|j| matches!(j.state, SubagentJobState::Running))
+            .filter(|j| j.epoch == cur_epoch && matches!(j.state, SubagentJobState::Running))
             .count()
     }
 }
@@ -1231,6 +1342,13 @@ impl SubagentHandle {
             .map_err(|_| "subagent manager lock poisoned".to_string())?;
         mgr.discard_job(job_id)
     }
+
+    /// `FIX-85`: comparte la época de sesión del host con [`SubagentManager`].
+    pub fn set_restore_epoch(&self, epoch: Arc<AtomicU64>) {
+        if let Ok(mut mgr) = self.0.lock() {
+            mgr.set_restore_epoch(epoch);
+        }
+    }
 }
 
 impl Drop for SubagentManager {
@@ -1260,6 +1378,7 @@ struct SubagentWorkerInput {
     name: String,
     goal: String,
     spawn_tick: u64,
+    epoch: u64,
     max_steps: i64,
     /// Backend de ejecución (`SDD-10`): solo [`WorkerBackend::Native`] usa
     /// `max_steps`/`responder_factory`; [`WorkerBackend::External`] ejecuta el harness CLI.
@@ -1279,6 +1398,7 @@ fn run_subagent_worker(input: SubagentWorkerInput) {
         name,
         goal,
         spawn_tick,
+        epoch,
         max_steps,
         backend,
         wt_policy,
@@ -1299,6 +1419,7 @@ fn run_subagent_worker(input: SubagentWorkerInput) {
     let mut ok = false;
     let mut summary;
     let mut cancelled = cancel_flag.load(Ordering::Acquire);
+    let mut timed_out = false;
 
     match backend {
         WorkerBackend::Native {
@@ -1412,6 +1533,7 @@ fn run_subagent_worker(input: SubagentWorkerInput) {
                 match driver.run_in_worktree(&handle.worktree_path, &goal, &cancel_flag) {
                     Ok(mut out) => {
                         cancelled = out.cancelled;
+                        timed_out = out.timed_out;
                         ok = !out.cancelled && !out.timed_out && out.exit_code == 0;
                         // `SDD-10` Fase 3: el log crudo pasa por `scrub_secrets` y se sella en el
                         // **vault** del workspace root (no en el worktree):
@@ -1482,7 +1604,9 @@ fn run_subagent_worker(input: SubagentWorkerInput) {
         }
     }
 
-    let (sub_commit, touched_files) = if cancelled {
+    // `FIX-82`: si el worker fue cancelado o alcanzó timeout, no se captura ningún
+    // commit parcial (y el worktree del timeout se desmonta en `ingest_completions`).
+    let (sub_commit, touched_files) = if cancelled || timed_out {
         (String::new(), Vec::new())
     } else {
         match worktree_mgr.capture_subagent_commit(&handle) {
@@ -1517,8 +1641,10 @@ fn run_subagent_worker(input: SubagentWorkerInput) {
     };
 
     let _ = tx.send(SubagentCompletion {
+        epoch,
         proposal,
         cancelled,
+        timed_out,
     });
     if let Some(flag) = ready_flag {
         flag.store(true, Ordering::Release);
@@ -1564,6 +1690,12 @@ struct SubagentStatusArgs {
     job_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct TimelineInfoArgs {
+    #[serde(default)]
+    include_vault_sessions: bool,
+}
+
 #[derive(Deserialize)]
 struct SubagentJobIdArgs {
     job_id: String,
@@ -1602,6 +1734,8 @@ pub struct SubagentManagerDriver {
     /// `spawn_subagent` — entran en `last_completed_proposals` y, si `proactive_notifications`,
     /// se emiten como `IngressEvent::Command(encode_proposal_command(..))`.
     pending_isolated_proposals: Vec<SubagentProposal>,
+    /// Contexto read-only para despachar `timeline_info` sin exponer blobs del vault.
+    timeline_ctx: Option<TimelineInfoContext>,
 }
 
 impl SubagentManagerDriver {
@@ -1623,7 +1757,14 @@ impl SubagentManagerDriver {
             last_restore_epoch: 0,
             last_completed_proposals: Vec::new(),
             pending_isolated_proposals: Vec::new(),
+            timeline_ctx: None,
         }
+    }
+
+    /// Adjunta el contexto read-only de la línea temporal para la herramienta `timeline_info`.
+    pub fn with_timeline_context(mut self, ctx: TimelineInfoContext) -> Self {
+        self.timeline_ctx = Some(ctx);
+        self
     }
 
     /// Sustituye a `wrapping` para el `WorkspaceToolBridge` (`SDD-05` REQ-05.5): el puente
@@ -1639,8 +1780,12 @@ impl SubagentManagerDriver {
         self
     }
 
-    /// `FIX-01`: época de sesión para el reset en pull tras `/rewind`.
+    /// `FIX-01` / `FIX-85`: época de sesión para el reset tras `/rewind` tanto en el
+    /// driver (`dispatched`/`handled_approvals`/`pending_isolated_proposals`) como en el
+    /// [`SubagentManager`] subyacente (descarta finalizaciones tardías de épocas previas).
     pub fn with_restore_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        self.handle.set_restore_epoch(Arc::clone(&epoch));
+        self.last_restore_epoch = epoch.load(Ordering::Acquire);
         self.restore_epoch = Some(epoch);
         self
     }
@@ -1793,6 +1938,25 @@ impl SubagentManagerDriver {
                 })
                 .to_string())
             }
+            "timeline_info" => {
+                if let Some(policy) = &self.policy {
+                    if policy.evaluate_permission("timeline_info", raw) == PermissionDecision::Deny
+                    {
+                        return Err(
+                            "blocked by permission policy (deny rule): `timeline_info`".to_string()
+                        );
+                    }
+                }
+                let args: TimelineInfoArgs = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid timeline_info args: {e}"))?;
+                let mut ctx = self.timeline_ctx.clone().unwrap_or_default();
+                if ctx.workspace_root.is_none() {
+                    ctx.workspace_root = self.policy.as_ref().map(|p| p.root.clone());
+                }
+                let snapshot = collect_timeline_info(&ctx, graph, args.include_vault_sessions);
+                serde_json::to_string(&snapshot)
+                    .map_err(|e| format!("failed to serialize timeline_info: {e}"))
+            }
             other => Err(format!("unsupported async subagent tool `{other}`")),
         }
     }
@@ -1800,6 +1964,15 @@ impl SubagentManagerDriver {
 
 impl PlatformDriver for SubagentManagerDriver {
     fn poll(&mut self, bus: &mut dyn EventBus) {
+        if let Some(epoch) = &self.restore_epoch {
+            let current = epoch.load(Ordering::Acquire);
+            if current != self.last_restore_epoch {
+                self.last_restore_epoch = current;
+                self.dispatched.clear();
+                self.handled_approvals.clear();
+                self.pending_isolated_proposals.clear();
+            }
+        }
         // Primero el puente de workspace (`SDD-05` REQ-05.5): `WorkspaceToolBridge` limpia
         // `ready_flag` antes de que nosotros drenemos `mpsc`, manteniendo la invariante
         // libre de carreras con los workers.
@@ -1845,6 +2018,7 @@ impl PlatformDriver for SubagentManagerDriver {
                 self.last_restore_epoch = current;
                 self.dispatched.clear();
                 self.handled_approvals.clear();
+                self.pending_isolated_proposals.clear();
             }
         }
         // Evalúa `pending_approvals` para `subagent_merge` con *Scent-Heated Approval* sobre el
@@ -1963,7 +2137,7 @@ impl PlatformDriver for SubagentManagerDriver {
             inner.present(graph, surfaces);
         }
         for (agent, request, pending) in pending_tool_calls(graph, &self.vocab) {
-            if !is_async_subagent_tool(&pending.tool) {
+            if !is_async_subagent_tool(&pending.tool) && !is_host_timeline_tool(&pending.tool) {
                 continue;
             }
             if !self.dispatched.insert((agent.0, request)) {
@@ -2294,6 +2468,7 @@ mod tests {
         // Push synthetic completions out of canonical order to verify sorting by `(spawn_tick, job_id)`.
         let push = |tx: &mpsc::Sender<SubagentCompletion>, tick: u64, id: &str| {
             tx.send(SubagentCompletion {
+                epoch: 0,
                 proposal: SubagentProposal {
                     job_id: id.to_string(),
                     driver: "native".to_string(),
@@ -2306,6 +2481,7 @@ mod tests {
                     touched_files: Vec::new(),
                 },
                 cancelled: false,
+                timed_out: false,
             })
             .unwrap();
         };
@@ -2539,9 +2715,12 @@ mod tests {
         // Registro LLM: el objetivo activo al lanzar es Gemini/hidrógeno.
         let startup = LlmConfig {
             provider: LlmProvider::Gemini,
+            harness: crate::llm_profile::LlmHarness::Classic,
             api_key: "startup-key".to_string(),
             model: "gemini-4-hydrogen".to_string(),
             effort: None,
+            context_tokens: None,
+            pricing: None,
             thinking_budget: None,
             api_base: None,
             project_instructions: String::new(),
@@ -4508,5 +4687,359 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn timeline_info_tool_dispatches_read_only_and_respects_deny_policy() {
+        assert!(WorkspaceTools::all_tool_names_with_subagents().contains(&"timeline_info"));
+        assert!(!WorkspaceTools::approval_required_names().contains(&"timeline_info"));
+        assert!(is_host_timeline_tool("timeline_info"));
+
+        let dir = init_temp_git_repo("timeline_info_driver");
+        let vault_sess = dir.join(".onyx").join("vault").join("main-run");
+        let vault_fork = dir.join(".onyx").join("vault").join("main-run.fork-t3");
+        fs::create_dir_all(&vault_sess).unwrap();
+        fs::create_dir_all(&vault_fork).unwrap();
+        crate::pack::PackSnapshotStore::new(&vault_sess)
+            .save_milestone(3, "tick", b"blob-root")
+            .unwrap();
+        crate::pack::PackSnapshotStore::new(&vault_fork)
+            .save_milestone(3, "tick", b"blob-fork")
+            .unwrap();
+
+        let shared = crate::pack::SharedPackStore::new(&vault_fork, None);
+        let td = crate::time_debug::TimeDebugState::new(Some(shared.clone()));
+        td.record_tick(3, b"tick3");
+
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let tools = WorkspaceTools::new(policy.clone());
+        let (mut host, ws_vocab) = build_host(1, AgentConfig::default(), None, None).unwrap();
+        host.spawn(&make_spec("inspect timeline", false, &[]));
+
+        let factory: ResponderFactory = Arc::new(|| Box::new(|_: &AgentView| None));
+        let mgr = SubagentManager::new(policy.clone(), 1, factory);
+        let ws_bridge = WorkspaceToolBridge::new(host.vocab(), tools)
+            .with_mode(WorkspaceMode::Plan)
+            .with_workspace_vocab(ws_vocab)
+            .wrapping(HeadlessDriver::new());
+        let sub_driver = SubagentManagerDriver::new(host.vocab(), mgr)
+            .with_policy(policy)
+            .with_mode_handle(WorkspaceModeHandle::new(WorkspaceMode::Plan))
+            .with_timeline_context(TimelineInfoContext {
+                workspace_root: Some(dir.clone()),
+                time_debug: Some(td),
+                snapshot_store: Some(shared),
+                snapshot_dir_fallback: None,
+                ws_vocab: Some(ws_vocab),
+            })
+            .with_workspace_bridge(ws_bridge);
+
+        let mut driver = RecordingBridge::new(host.vocab(), |req: &AgentView| {
+            if let Some((_, obs)) = req.memory.iter().find(|(k, _)| k == "observe") {
+                Some(Reply::done(req.agent, req.request, obs.clone()))
+            } else if req.memory.iter().any(|(k, _)| k == "call") {
+                None
+            } else {
+                Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "timeline_info",
+                    "{}",
+                ))
+            }
+        })
+        .wrapping(sub_driver);
+
+        assert!(host.run_until_settled(&mut driver, 32));
+        let aid = host.agents()[0];
+        assert_eq!(host.agent_state(aid), Some(AgentState::Done));
+        let obs = host.result(aid).expect("timeline_info observe");
+        let parsed: serde_json::Value = serde_json::from_str(&obs).expect("valid JSON");
+        assert_eq!(parsed["active_branch"], "main-run.fork-t3");
+        assert_eq!(parsed["lineage_root"], "main-run");
+        assert_eq!(parsed["fork_count"], 1);
+        assert_eq!(parsed["present_tick"], 3);
+
+        // Explicit deny rule blocks timeline_info.
+        let deny_policy =
+            WorkspacePolicy::new(&dir)
+                .unwrap()
+                .with_permissions(onyx_workspace::PermissionRules {
+                    deny: vec!["timeline_info(*)".into()],
+                    allow: vec![],
+                    ask: vec![],
+                });
+        let (mut host2, ws_vocab2) = build_host(1, AgentConfig::default(), None, None).unwrap();
+        host2.spawn(&make_spec("blocked timeline", false, &[]));
+        let factory2: ResponderFactory = Arc::new(|| Box::new(|_: &AgentView| None));
+        let mgr2 = SubagentManager::new(deny_policy.clone(), 1, factory2);
+        let ws_bridge2 =
+            WorkspaceToolBridge::new(host2.vocab(), WorkspaceTools::new(deny_policy.clone()))
+                .with_workspace_vocab(ws_vocab2)
+                .wrapping(HeadlessDriver::new());
+        let sub_driver2 = SubagentManagerDriver::new(host2.vocab(), mgr2)
+            .with_policy(deny_policy)
+            .with_workspace_bridge(ws_bridge2);
+        let mut driver2 = RecordingBridge::new(host2.vocab(), |req: &AgentView| {
+            if let Some((_, err)) = req.memory.iter().find(|(k, _)| k == "tool_error") {
+                Some(Reply::done(req.agent, req.request, err.clone()))
+            } else if req.memory.iter().any(|(k, _)| k == "call") {
+                None
+            } else {
+                Some(Reply::call_structured(
+                    req.agent,
+                    req.request,
+                    "timeline_info",
+                    "{}",
+                ))
+            }
+        })
+        .wrapping(sub_driver2);
+        assert!(host2.run_until_settled(&mut driver2, 32));
+        let aid2 = host2.agents()[0];
+        let err = host2.result(aid2).expect("deny error recorded");
+        assert!(err.contains("deny rule"), "{err}");
+    }
+
+    type MockDriverAction = Box<
+        dyn Fn(&std::path::Path) -> Result<crate::external_driver::ExternalRunOutput, String>
+            + Send
+            + Sync,
+    >;
+
+    struct MockExternalDriver {
+        cfg: onyx_workspace::ExternalDriverConfig,
+        action: MockDriverAction,
+    }
+
+    impl ExternalHarnessDriver for MockExternalDriver {
+        fn id(&self) -> &str {
+            &self.cfg.id
+        }
+
+        fn config(&self) -> &onyx_workspace::ExternalDriverConfig {
+            &self.cfg
+        }
+
+        fn run_in_worktree(
+            &self,
+            worktree_path: &std::path::Path,
+            _task_prompt: &str,
+            _cancel_flag: &Arc<AtomicBool>,
+        ) -> Result<crate::external_driver::ExternalRunOutput, String> {
+            (self.action)(worktree_path)
+        }
+    }
+
+    fn mock_driver_config(id: &str) -> onyx_workspace::ExternalDriverConfig {
+        onyx_workspace::ExternalDriverConfig {
+            id: id.to_string(),
+            bin: "mock".to_string(),
+            args: Vec::new(),
+            prompt_transport: onyx_workspace::PromptTransport::Stdin,
+            prompt_flag: None,
+            timeout: std::time::Duration::from_secs(5),
+            network_policy: SubagentNetworkPolicy::NativeOffline,
+            allowed_env: Vec::new(),
+            inherit_home: false,
+        }
+    }
+
+    #[test]
+    fn fix_99_status_does_not_swallow_completion_for_driver_poll() {
+        let dir = init_temp_git_repo("fix_99_status_preserves_completion");
+        let policy = WorkspacePolicy::new(&dir)
+            .unwrap()
+            .with_loaded_config_trusted(true);
+        let factory: ResponderFactory = Arc::new(|| Box::new(|_: &AgentView| None));
+        let mut mgr = SubagentManager::new(policy, 1, factory);
+        mgr.external_drivers.push(Arc::new(MockExternalDriver {
+            cfg: mock_driver_config("mock-ok"),
+            action: Box::new(|wt| {
+                fs::write(wt.join("done.txt"), "ok\n").unwrap();
+                Ok(crate::external_driver::ExternalRunOutput {
+                    exit_code: 0,
+                    timed_out: false,
+                    cancelled: false,
+                    clean_summary: "all good".to_string(),
+                    stdout: "all good".to_string(),
+                    stderr: String::new(),
+                    full_log_path: None,
+                })
+            }),
+        }));
+
+        let summary = mgr
+            .spawn_job(
+                "write done.txt",
+                Some("w99"),
+                None,
+                1,
+                Vec::new(),
+                Some("mock-ok"),
+            )
+            .unwrap();
+
+        // Poll `status()` until the worker transitions to `done` (simulating `publish_snapshot`
+        // or `/subagents` racing ahead of `SubagentManagerDriver::poll`).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_done = false;
+        while std::time::Instant::now() < deadline {
+            let list = mgr.status(Some(&summary.job_id)).unwrap();
+            if list[0].status == "done" {
+                saw_done = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_done, "job must reach done state via status()");
+
+        // Subsequent `poll_completions_with_flags` MUST still receive the completion once.
+        let completions = mgr.poll_completions_with_flags();
+        assert_eq!(
+            completions.len(),
+            1,
+            "status() must not swallow completions"
+        );
+        assert_eq!(completions[0].0.job_id, summary.job_id);
+        assert!(completions[0].0.ok);
+        assert!(mgr.poll_completions_with_flags().is_empty());
+    }
+
+    #[test]
+    fn fix_85_late_completion_after_rewind_epoch_is_dropped_and_cleaned() {
+        let dir = init_temp_git_repo("fix_85_rewind_epoch");
+        let policy = WorkspacePolicy::new(&dir)
+            .unwrap()
+            .with_loaded_config_trusted(true);
+        let factory: ResponderFactory = Arc::new(|| Box::new(|_: &AgentView| None));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::clone(&release);
+
+        let mut mgr = SubagentManager::new(policy, 1, factory);
+        mgr.set_restore_epoch(Arc::clone(&epoch));
+        mgr.external_drivers.push(Arc::new(MockExternalDriver {
+            cfg: mock_driver_config("mock-late"),
+            action: Box::new(move |wt| {
+                while !release_worker.load(Ordering::Acquire) {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                fs::write(wt.join("late.txt"), "late\n").unwrap();
+                Ok(crate::external_driver::ExternalRunOutput {
+                    exit_code: 0,
+                    timed_out: false,
+                    cancelled: false,
+                    clean_summary: "late".to_string(),
+                    stdout: "late".to_string(),
+                    stderr: String::new(),
+                    full_log_path: None,
+                })
+            }),
+        }));
+
+        let summary = mgr
+            .spawn_job(
+                "late work",
+                Some("w85"),
+                None,
+                2,
+                Vec::new(),
+                Some("mock-late"),
+            )
+            .unwrap();
+        let wt_path = summary.worktree_path.clone();
+        assert!(wt_path.exists());
+
+        // Simulate `/rewind`: host bumps `restore_epoch` while the worker is still in flight.
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(mgr.status(None).unwrap().is_empty());
+        assert_eq!(mgr.active_count(), 0);
+
+        // Let the pre-rewind worker finish and wait for its completion to arrive.
+        release.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let drained = mgr.poll_completions_with_flags();
+            assert!(
+                drained.is_empty(),
+                "pre-rewind completion must never be emitted into rewound timeline: {drained:?}"
+            );
+            if !wt_path.exists() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !wt_path.exists(),
+            "stale pre-rewind worktree must be cleaned up once the late worker finishes"
+        );
+    }
+
+    #[test]
+    fn fix_82_external_timeout_proposes_nothing_partial_and_discards_worktree() {
+        let dir = init_temp_git_repo("fix_82_timeout_cleanup");
+        let policy = WorkspacePolicy::new(&dir)
+            .unwrap()
+            .with_loaded_config_trusted(true);
+        let factory: ResponderFactory = Arc::new(|| Box::new(|_: &AgentView| None));
+        let mut mgr = SubagentManager::new(policy, 1, factory);
+        mgr.external_drivers.push(Arc::new(MockExternalDriver {
+            cfg: mock_driver_config("mock-timeout"),
+            action: Box::new(|wt| {
+                fs::write(wt.join("partial.txt"), "half written\n").unwrap();
+                Ok(crate::external_driver::ExternalRunOutput {
+                    exit_code: -1,
+                    timed_out: true,
+                    cancelled: false,
+                    clean_summary: String::new(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    full_log_path: None,
+                })
+            }),
+        }));
+
+        let summary = mgr
+            .spawn_job(
+                "slow task",
+                Some("w82"),
+                None,
+                1,
+                Vec::new(),
+                Some("mock-timeout"),
+            )
+            .unwrap();
+        let wt_path = summary.worktree_path.clone();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut completion = None;
+        while std::time::Instant::now() < deadline {
+            let mut drained = mgr.poll_completions_with_flags();
+            if !drained.is_empty() {
+                completion = Some(drained.remove(0));
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (proposal, cancelled) = completion.expect("timeout completion must arrive");
+        assert!(!cancelled);
+        assert!(!proposal.ok);
+        assert!(
+            proposal.sub_commit.is_empty(),
+            "no partial commit may be captured after timeout"
+        );
+        assert!(
+            proposal.touched_files.is_empty(),
+            "no partial touched_files may be proposed after timeout: {:?}",
+            proposal.touched_files
+        );
+        assert!(
+            !wt_path.exists(),
+            "worktree must be discarded after timeout: {}",
+            wt_path.display()
+        );
+        let st = mgr.status(Some(&summary.job_id)).unwrap();
+        assert_eq!(st[0].status, "failed");
     }
 }

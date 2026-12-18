@@ -87,6 +87,11 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommandHint] = &[
         description: "Switch or toggle mode (`plan|build|explore`)",
     },
     SlashCommandHint {
+        command: "/harness",
+        insert: "/harness ",
+        description: "Show or switch harness mode (`guided|classic|free`)",
+    },
+    SlashCommandHint {
         command: "/model",
         insert: "/model ",
         description: "Change the LLM model of the active target (`<name>`)",

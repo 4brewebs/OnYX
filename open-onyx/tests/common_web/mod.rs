@@ -141,6 +141,13 @@ pub struct ServeOpts<'a> {
     pub cors_origin: Option<&'a str>,
     /// FIX-16: modo seguro explícito detrás de proxy TLS (`--behind-tls`).
     pub behind_tls: bool,
+    pub api_base: Option<&'a str>,
+    /// Subdirectorio relativo dentro de `ws.ws` usado como `--workspace` y cwd.
+    pub workspace_subdir: Option<&'a str>,
+    /// Argumentos CLI extra para `openonyx serve`.
+    pub extra_args: &'a [&'a str],
+    /// Variables de entorno extra para el proceso `openonyx serve`.
+    pub extra_env: &'a [(&'a str, &'a str)],
     pub prepare: Option<&'a dyn Fn(&Path)>,
 }
 
@@ -154,17 +161,25 @@ impl ServeGuard {
         if let Some(prep) = opts.prepare {
             prep(&ws.ws);
         }
+        let workspace_dir = match opts.workspace_subdir {
+            Some(sub) => {
+                let p = ws.ws.join(sub);
+                std::fs::create_dir_all(&p).unwrap();
+                p
+            }
+            None => ws.ws.clone(),
+        };
         let mut cmd = hermetic_command(&ws.home);
-        cmd.current_dir(&ws.ws).args([
+        cmd.current_dir(&workspace_dir).args([
             "serve",
             "--bind",
             opts.bind.unwrap_or("127.0.0.1:0"),
             "--workspace",
-            ws.ws.to_str().unwrap(),
+            workspace_dir.to_str().unwrap(),
             "--provider",
             "openai",
             "--api-base",
-            "http://127.0.0.1:9/v1",
+            opts.api_base.unwrap_or("http://127.0.0.1:9/v1"),
             "--model",
             "forja-fake",
         ]);
@@ -176,6 +191,12 @@ impl ServeGuard {
         }
         if opts.behind_tls {
             cmd.arg("--behind-tls");
+        }
+        if !opts.extra_args.is_empty() {
+            cmd.args(opts.extra_args);
+        }
+        for (k, v) in opts.extra_env {
+            cmd.env(k, v);
         }
         let mut child = cmd
             .stdin(Stdio::null())

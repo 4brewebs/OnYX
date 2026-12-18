@@ -54,11 +54,13 @@ Con `--auto-save` (o `ONYX_AUTO_SAVE=1`), openOnyx guarda automáticamente las i
 
 | Proveedor | `--provider` | Modelo por defecto | Variable de API key | URL base personalizada |
 | --- | --- | --- | --- | --- |
-| Google Gemini | `gemini` *(por defecto)* | `gemini-4-hydrogen` | `GEMINI_API_KEY` | `--api-base` / `GEMINI_API_BASE` |
+| Google Gemini | `gemini` *(por defecto en headless)* | `gemini-4-hydrogen` | `GEMINI_API_KEY` | `--api-base` / `GEMINI_API_BASE` |
 | OpenAI y compatibles | `openai` | `gpt-4o` | `OPENAI_API_KEY` | `--api-base` / `OPENAI_API_BASE` / `OPENAI_BASE_URL` |
 | Anthropic | `anthropic` | `claude-sonnet-4-5` | `ANTHROPIC_API_KEY` | `--api-base` / `ANTHROPIC_API_BASE` |
 
 También puedes usar `ONYX_API_KEY` como clave de respaldo común, y definir `ONYX_PROVIDER`, `ONYX_MODEL` y `ONYX_EFFORT` (`low`, `medium`, `high`) en tu entorno.
+
+> **Arranque sin configuración:** `openonyx chat` y `openonyx serve` interactivos arrancan en estado `unconfigured` (0 llamadas de red) si no hay proveedor, perfil `[[llm_profiles]]` disponible ni credenciales; se configuran ahí mismo con `/llm` (TUI) o el modal Web, y la API key vive solo en RAM. `run`/`bench` headless siguen usando Gemini por defecto y exigen un proveedor resuelto.
 
 ### Ejemplos rápidos con distintos proveedores
 
@@ -136,7 +138,7 @@ La interfaz de terminal organiza el trabajo en cinco vistas y atajos de teclado 
 | --- | --- |
 | `/mode [plan\|build\|explore]` | Cambia o muestra el modo actual. |
 | `/new [objetivo]` | Reinicia la conversación (opcionalmente con un objetivo nuevo). |
-| `/compact [instrucción]` | Compacta la memoria conversacional respetando una directriz opcional. |
+| `/compact [instrucción]` | Compacta la memoria conversacional respetando una directriz opcional; el `[session_summary]` usa la plantilla de cinco secciones (`goal`, `decisions`, `done`, `pending`, `files`). |
 | `/undo` | Revierte la última mutación y restaura el *checkpoint* Git previo. |
 | `/rewind [tick]` | Vuelve a un *tick* concreto (con `F5` o el número de *tick*). |
 | `/fork [dir]` | Bifurca la sesión desde el punto actual a otro directorio de instantáneas. |
@@ -152,7 +154,7 @@ La interfaz de terminal organiza el trabajo en cinco vistas y atajos de teclado 
 
 ### Modos de operación (`Tab` o `/mode`)
 
-| Modo | Lectura y AST | Herramientas mutantes (`fs_write`, `fs_edit`, `shell_exec`, `service_*`, `mcp__*`) |
+| Modo | Lectura y AST | Herramientas mutantes (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_*`, `mcp__*`) |
 | --- | --- | --- |
 | `PLAN` | Permitidas sin confirmación | Bloqueadas automáticamente (ideal para analizar y planificar sin riesgo). |
 | `EXPLORE` | Permitidas sin confirmación | Bloqueadas automáticamente (enfocado a exploración profunda del código). |

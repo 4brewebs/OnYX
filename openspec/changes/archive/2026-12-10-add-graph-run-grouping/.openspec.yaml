@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Collapse runs of 5 or more uniform events
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-G rev 4 §6; D-G1

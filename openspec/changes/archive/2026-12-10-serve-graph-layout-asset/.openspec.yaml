@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Embed and serve /graph-layout.js as a public static asset loaded by a static script tag in graph.html
+affected_areas:
+  - open-onyx/web
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-G rev 4 header (Los dos módulos se sirven con include_str! y una ruta propia), §8.4, G-U3; SDD-workspace-panel.md v3 U11

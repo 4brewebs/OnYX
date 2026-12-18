@@ -91,6 +91,15 @@ fn path_looks_like_test(path: &str) -> bool {
         || norm.ends_with("_test.c")
 }
 
+/// Tope de profundidad del recorrido AST: evita desbordar la pila con anidamientos
+/// patológicos (~20 000 paréntesis) sin afectar código normal.
+///
+/// En builds debug `visit_ts_js` reserva ~6 KiB por nivel; el hilo principal de
+/// Windows tiene 1 MiB (y `serve` ya consume ~250 KiB antes de llegar al parser),
+/// así que 256 niveles desbordaban antes de alcanzar el tope. 64 deja margen
+/// holgado en debug y solo trunca anidamientos patológicos.
+const MAX_VISIT_DEPTH: usize = 64;
+
 /// Parses `source` for `lang`, extracting symbols, compact signatures, line ranges,
 /// call edges, and type/trait references.
 pub fn parse_source(
@@ -133,6 +142,7 @@ pub fn parse_source(
         go_receiver_var: None,
         cpp_member_public: Vec::new(),
         callable_stack: Vec::new(),
+        depth: 0,
     };
     ctx.visit(tree.root_node());
 
@@ -172,6 +182,7 @@ struct WalkCtx<'a> {
     go_receiver_var: Option<String>,
     cpp_member_public: Vec<bool>,
     callable_stack: Vec<usize>,
+    depth: usize,
 }
 
 impl<'a> WalkCtx<'a> {
@@ -180,6 +191,15 @@ impl<'a> WalkCtx<'a> {
     }
 
     fn visit(&mut self, node: Node<'_>) {
+        if self.depth >= MAX_VISIT_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.visit_inner(node);
+        self.depth -= 1;
+    }
+
+    fn visit_inner(&mut self, node: Node<'_>) {
         match self.lang {
             SupportedLang::Rust => self.visit_rust(node),
             SupportedLang::Python => self.visit_python(node),
@@ -478,7 +498,7 @@ impl<'a> WalkCtx<'a> {
                         .trim()
                         .to_string();
                     let is_pub = !name.starts_with('_');
-                    self.push_entity(
+                    let idx = self.push_entity(
                         node,
                         EntityDraft {
                             short_name: name.clone(),
@@ -489,6 +509,7 @@ impl<'a> WalkCtx<'a> {
                             is_test: self.in_test_depth > 0,
                         },
                     );
+                    self.record_python_type_refs(node, idx, &name);
                     self.type_stack.push(name);
                     self.visit_children(node);
                     self.type_stack.pop();
@@ -587,7 +608,7 @@ impl<'a> WalkCtx<'a> {
                         .unwrap_or_else(|| node.end_byte());
                     let sig = compact_ws(&self.source[node.start_byte()..body_start]);
                     let is_pub = has_java_public(self.source, node);
-                    self.push_entity(
+                    let idx = self.push_entity(
                         node,
                         EntityDraft {
                             short_name: name.clone(),
@@ -598,6 +619,7 @@ impl<'a> WalkCtx<'a> {
                             is_test: self.in_test_depth > 0,
                         },
                     );
+                    self.record_java_type_refs(node, idx, &name);
                     self.type_stack.push(name);
                     self.visit_children(node);
                     self.type_stack.pop();
@@ -653,6 +675,51 @@ impl<'a> WalkCtx<'a> {
             _ => {}
         }
         self.visit_children(node);
+    }
+
+    /// FIX-77: las clases/herencias de Python (`class Child(Base)`) emiten `raw_type_refs`
+    /// hacia sus clases base.
+    fn record_python_type_refs(&mut self, node: Node<'_>, source_idx: usize, self_name: &str) {
+        let Some(bases) = node.child_by_field_name("superclasses") else {
+            return;
+        };
+        let mut names = BTreeSet::new();
+        let mut cursor = bases.walk();
+        for child in bases.named_children(&mut cursor) {
+            collect_python_base_name(self.source, child, &mut names);
+        }
+        for target in names {
+            if target != self_name {
+                self.raw_type_refs.push(RawTypeRef {
+                    source_entity_idx: source_idx,
+                    target_type: target,
+                    kind: RelationKind::Implements,
+                });
+            }
+        }
+    }
+
+    /// FIX-77: `extends`/`implements` de clases e interfaces Java emiten `raw_type_refs`.
+    fn record_java_type_refs(&mut self, node: Node<'_>, source_idx: usize, self_name: &str) {
+        let mut names = BTreeSet::new();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(
+                child.kind(),
+                "superclass" | "super_interfaces" | "extends_interfaces"
+            ) {
+                collect_java_type_identifiers(self.source, child, &mut names);
+            }
+        }
+        for target in names {
+            if target != self_name {
+                self.raw_type_refs.push(RawTypeRef {
+                    source_entity_idx: source_idx,
+                    target_type: target,
+                    kind: RelationKind::Implements,
+                });
+            }
+        }
     }
 
     fn visit_ts_js(&mut self, node: Node<'_>) {
@@ -1616,6 +1683,42 @@ fn has_rust_test_attr(source: &str, node: Node<'_>) -> bool {
         }
     }
     false
+}
+
+fn collect_java_type_identifiers(source: &str, node: Node<'_>, out: &mut BTreeSet<String>) {
+    if node.kind() == "type_identifier" {
+        out.insert(source[node.start_byte()..node.end_byte()].to_string());
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_java_type_identifiers(source, child, out);
+    }
+}
+
+fn collect_python_base_name(source: &str, node: Node<'_>, out: &mut BTreeSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            out.insert(source[node.start_byte()..node.end_byte()].to_string());
+        }
+        "attribute" => {
+            if let Some(attr) = node.child_by_field_name("attribute") {
+                out.insert(source[attr.start_byte()..attr.end_byte()].to_string());
+            }
+        }
+        "subscript" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                collect_python_base_name(source, value, out);
+            }
+        }
+        "keyword_argument" => {
+            // p. ej. `metaclass=Meta`: la base es el valor, no el nombre de la keyword.
+            if let Some(value) = node.child_by_field_name("value") {
+                collect_python_base_name(source, value, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn has_java_public(source: &str, node: Node<'_>) -> bool {

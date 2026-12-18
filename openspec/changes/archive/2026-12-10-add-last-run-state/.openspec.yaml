@@ -1,0 +1,9 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Add last_run (tests or last command result of the root agent) to the web state snapshot
+affected_areas:
+  - open-onyx/web
+x-owner: lince
+x-release: 0.2.1
+x-source: SDD-workspace-panel.md v3 §5.4, unit U6; decisions D-4, D-11, D-13
+x-depends-on: fix-sandbox-pids-limit (tests only)

@@ -20,8 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use onyx_soul_agents::{
-    AgentConfig, AgentHost, AgentSpec, EventBus, GraphView, HeadlessDriver, PlatformDriver, Reply,
-    SurfaceBinding, Transcript, Verb, Vocab,
+    AgentConfig, AgentHost, AgentSpec, AttrRegistry, Ctx, EventBus, GraphView, HarnessMode,
+    HeadlessDriver, OnyxError, OnyxSystem, PlatformDriver, Reply, SurfaceBinding, Transcript, Verb,
+    Vocab,
 };
 use onyx_workspace::{
     PendingCheckpoints, PermissionDecision, ProcessJob, SubagentNetworkPolicy, WorkspaceMode,
@@ -32,7 +33,7 @@ use onyx_workspace::{
 use serde::{Deserialize, Serialize};
 
 use crate::context::SessionTelemetryHandle;
-use crate::llm_profile::LlmProvider;
+use crate::llm_profile::{LlmHarness, LlmProvider};
 use crate::pack::PackSnapshotStore;
 use crate::session::{SessionOptions, build_host_with_options};
 
@@ -47,6 +48,78 @@ const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 30;
 // Candidatos (`--models`)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Harness selection for a bench live candidate (`<provider>:<model>@<harness>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchHarness {
+    Classic,
+    Guided,
+    Free,
+    /// Guided localise phase, then classic for repair/validate (recipe row).
+    GuidedUntilRepair,
+}
+
+impl BenchHarness {
+    fn parse_suffix(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Self::Classic),
+            "guided" => Some(Self::Guided),
+            "free" => Some(Self::Free),
+            "guided-until-repair" | "guided-then-classic" => Some(Self::GuidedUntilRepair),
+            _ => None,
+        }
+    }
+
+    fn initial(self) -> LlmHarness {
+        match self {
+            Self::Guided | Self::GuidedUntilRepair => LlmHarness::Guided,
+            Self::Classic => LlmHarness::Classic,
+            Self::Free => LlmHarness::Free,
+        }
+    }
+}
+
+/// Bench-only system: once a guided agent finishes localise and enters
+/// `repair`, switch its harness to classic before the next request.
+struct GuidedUntilRepairSystem {
+    vocab: Option<Vocab>,
+}
+
+impl GuidedUntilRepairSystem {
+    fn new() -> Self {
+        Self { vocab: None }
+    }
+}
+
+impl OnyxSystem for GuidedUntilRepairSystem {
+    fn name(&self) -> &str {
+        "bench_guided_until_repair"
+    }
+
+    fn init(&mut self, attrs: &mut dyn AttrRegistry) -> Result<(), OnyxError> {
+        self.vocab = Some(Vocab::resolve_with(attrs, "agent"));
+        Ok(())
+    }
+
+    fn run(&mut self, ctx: &mut Ctx) {
+        let Some(v) = self.vocab else { return };
+        let ids: Vec<onyx_soul_agents::ConceptId> =
+            ctx.graph.query(&[v.harness, v.phase]).into_iter().collect();
+        for id in ids {
+            let guided = matches!(
+                ctx.graph.get(id, v.harness),
+                Some(onyx_soul_agents::Value::Text(ref s)) if s == "guided"
+            );
+            let repair = matches!(
+                ctx.graph.get(id, v.phase),
+                Some(onyx_soul_agents::Value::Text(ref s)) if s == "repair"
+            );
+            if guided && repair {
+                onyx_soul_agents::apply_harness_set(ctx.graph, &v, id, HarnessMode::Classic);
+            }
+        }
+    }
+}
+
 /// Un candidato del benchmark: un modelo LLM en vivo o un replay offline `ONYXTR2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BenchCandidateSpec {
@@ -55,6 +128,8 @@ pub enum BenchCandidateSpec {
         provider: String,
         model: String,
         label: String,
+        /// Optional `<provider>:<model>@<harness>` override.
+        harness: Option<BenchHarness>,
     },
     /// Replay offline `replay:<label>=<path.tr>` (o `replay:<path.tr>` → label = file stem).
     /// Sin red ni llamadas HTTP: las decisiones del agente salen de la transcripción y
@@ -69,9 +144,7 @@ impl BenchCandidateSpec {
     /// Nombre corto para la tabla/reportes (`gemini:gemini-2.5-pro` / `<label>`).
     pub fn display(&self) -> String {
         match self {
-            Self::Live {
-                provider, model, ..
-            } => format!("{provider}:{model}"),
+            Self::Live { label, .. } => label.clone(),
             Self::Replay { label, .. } => label.clone(),
         }
     }
@@ -137,6 +210,15 @@ pub fn parse_candidate_spec(raw: &str) -> Result<BenchCandidateSpec, String> {
         };
         let provider = provider.trim();
         let model = model.trim();
+        let (model, harness) = match model.rsplit_once('@') {
+            Some((base, suffix)) if !base.trim().is_empty() => {
+                match BenchHarness::parse_suffix(suffix) {
+                    Some(h) => (base.trim(), Some(h)),
+                    None => (model, None),
+                }
+            }
+            _ => (model, None),
+        };
         if provider.is_empty() || model.is_empty() {
             return Err(format!(
                 "malformed live candidate `{entry}`: need `<provider>:<model>`"
@@ -146,6 +228,7 @@ pub fn parse_candidate_spec(raw: &str) -> Result<BenchCandidateSpec, String> {
             provider: provider.to_string(),
             model: model.to_string(),
             label: entry.to_string(),
+            harness,
         })
     }
 }
@@ -170,21 +253,52 @@ pub fn parse_candidates(raw: &str) -> Result<Vec<BenchCandidateSpec>, String> {
 // Reporte
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Resultado de un candidato (una fila de la tabla / un objeto del JSON).
+/// Resultado de una ejecución de un candidato (una fila de la tabla / un objeto del JSON).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BenchResult {
     pub model: String,
+    /// Índice de ejecución 1-based (`--runs N`; replay siempre 1).
+    #[serde(default = "default_run_index")]
+    pub run: u32,
     pub passed_verify: bool,
     pub ticks: u64,
     pub tool_calls: u64,
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
-    pub estimated_cost_usd: f64,
+    /// Coste acumulado en USD; `None` = `unknown` (proposal2 D-3).
+    pub estimated_cost_usd: Option<f64>,
     pub wall_time_ms: u64,
     pub verify_exit_code: Option<i32>,
     pub agent_state: String,
     pub error: Option<String>,
+}
+
+fn default_run_index() -> u32 {
+    1
+}
+
+fn default_runs() -> usize {
+    1
+}
+
+/// Métricas agregadas de un candidato sobre sus `N` ejecuciones (proposal2 D-4).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BenchOutcome {
+    pub model: String,
+    pub runs: usize,
+    pub solved: usize,
+    /// Fracción textual `solved/runs` (p. ej. `2/3`).
+    pub solve_rate: String,
+    /// Tokens totales de todas las ejecuciones (fallidas incluidas) / resueltas.
+    /// `None` cuando no se resolvió ninguna (`N/A` en la tabla).
+    pub tokens_per_solved_task: Option<u64>,
+    /// Media de `ticks` de las ejecuciones resueltas.
+    pub mean_turns_solved: Option<f64>,
+    /// Mínimo de tokens totales de las ejecuciones resueltas.
+    pub min_tokens_solved: Option<u64>,
+    /// Máximo de tokens totales de las ejecuciones resueltas.
+    pub max_tokens_solved: Option<u64>,
 }
 
 /// Metadatos del benchmark (cabecera del JSON).
@@ -194,26 +308,83 @@ pub struct BenchMetadata {
     pub tick: u64,
     pub verify_cmd: Option<String>,
     pub max_steps: Option<i64>,
+    #[serde(default = "default_runs")]
+    pub runs: usize,
 }
 
 /// Reporte completo (`--out bench_report.json`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BenchReport {
     pub metadata: BenchMetadata,
+    /// Una entrada por ejecución (con `--runs N` hay N por candidato live).
     pub results: Vec<BenchResult>,
+    /// Resumen por candidato con las métricas de outcome (D-4).
+    #[serde(default)]
+    pub outcomes: Vec<BenchOutcome>,
 }
 
-/// Tabla Markdown limpia con las columnas de SDD-05 §3.4.
+/// Agrega las métricas de outcome por candidato (agrupando por `model` en orden
+/// de primera aparición) según proposal2 D-4.
+pub fn summarize_outcomes(results: &[BenchResult]) -> Vec<BenchOutcome> {
+    let mut order: Vec<String> = Vec::new();
+    for r in results {
+        if !order.iter().any(|m| m == &r.model) {
+            order.push(r.model.clone());
+        }
+    }
+    order
+        .into_iter()
+        .map(|model| {
+            let runs: Vec<&BenchResult> = results.iter().filter(|r| r.model == model).collect();
+            let solved_runs: Vec<&&BenchResult> = runs.iter().filter(|r| r.passed_verify).collect();
+            let total_runs = runs.len();
+            let solved = solved_runs.len();
+            let total_tokens_all: u64 = runs
+                .iter()
+                .map(|r| r.input_tokens.saturating_add(r.output_tokens))
+                .sum();
+            let tokens_per_solved_task = if solved > 0 {
+                Some(total_tokens_all / solved as u64)
+            } else {
+                None
+            };
+            let mean_turns_solved = if solved > 0 {
+                let sum: u64 = solved_runs.iter().map(|r| r.ticks).sum();
+                Some(sum as f64 / solved as f64)
+            } else {
+                None
+            };
+            let solved_tokens: Vec<u64> = solved_runs
+                .iter()
+                .map(|r| r.input_tokens.saturating_add(r.output_tokens))
+                .collect();
+            BenchOutcome {
+                model,
+                runs: total_runs,
+                solved,
+                solve_rate: format!("{solved}/{total_runs}"),
+                tokens_per_solved_task,
+                mean_turns_solved,
+                min_tokens_solved: solved_tokens.iter().copied().min(),
+                max_tokens_solved: solved_tokens.iter().copied().max(),
+            }
+        })
+        .collect()
+}
+
+/// Tabla Markdown limpia con las columnas de SDD-05 §3.4 más el resumen de
+/// outcome por candidato (una fila por variante, proposal2 D-4).
 pub fn render_markdown(results: &[BenchResult]) -> String {
     let mut out = String::new();
     out.push_str(
-        "| model | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |\n",
+        "| model | run | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |\n",
     );
-    out.push_str("|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
     for r in results {
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             r.model,
+            r.run,
             r.passed_verify,
             r.ticks,
             r.tool_calls,
@@ -224,14 +395,47 @@ pub fn render_markdown(results: &[BenchResult]) -> String {
             r.wall_time_ms,
         ));
     }
+    let outcomes = summarize_outcomes(results);
+    if !outcomes.is_empty() {
+        out.push_str(
+            "\n| model | runs | solved | solve_rate | tokens_per_solved_task | mean_turns_solved | min_tokens_solved | max_tokens_solved |\n",
+        );
+        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        for o in &outcomes {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                o.model,
+                o.runs,
+                o.solved,
+                o.solve_rate,
+                o.tokens_per_solved_task
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "N/A".to_string()),
+                o.mean_turns_solved
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "N/A".to_string()),
+                o.min_tokens_solved
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "N/A".to_string()),
+                o.max_tokens_solved
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "N/A".to_string()),
+            ));
+        }
+    }
     out
 }
 
-fn format_cost(v: f64) -> String {
-    if v == 0.0 {
-        "0".to_string()
-    } else {
-        format!("{v:.4}")
+fn format_cost(v: Option<f64>) -> String {
+    match v {
+        None => "unknown".to_string(),
+        Some(v) => {
+            if v == 0.0 {
+                "0".to_string()
+            } else {
+                format!("{v:.4}")
+            }
+        }
     }
 }
 
@@ -511,6 +715,8 @@ pub struct BenchArgs<'a> {
     pub max_steps: Option<i64>,
     pub auto_approve: bool,
     pub shell_timeout_secs: Option<u64>,
+    /// `--runs N` (default 1); los candidatos `replay:` siempre corren una vez.
+    pub runs: Option<usize>,
     /// Override del directorio base de *worktrees* (tests herméticos); `None` → temp.
     pub wt_base: Option<std::path::PathBuf>,
 }
@@ -534,6 +740,11 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
             LlmProvider::parse(provider).map_err(|e| format!("bench candidate: {e}"))?;
         }
     }
+    let runs = match args.runs {
+        Some(0) => return Err("bench: --runs must be >= 1".to_string()),
+        Some(n) => n,
+        None => 1,
+    };
 
     // 2) Snapshot en el store (solo lectura).
     let store = PackSnapshotStore::new(snapshot_dir);
@@ -566,44 +777,58 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
         )
     })?;
 
-    // 4) Candidatos en secuencia (wall_time_ms limpio).
-    let mut results = Vec::with_capacity(candidates.len());
+    // 4) Candidatos en secuencia (wall_time_ms limpio); `--runs N` repite cada
+    //    candidato live N veces y los replay una sola vez (D-4).
+    let mut results = Vec::with_capacity(candidates.len() * runs);
     for (idx, candidate) in candidates.iter().enumerate() {
         let label = candidate.display();
-        eprintln!(
-            "[bench] candidate {}/{}: {label}",
-            idx + 1,
-            candidates.len()
-        );
-        let t0 = Instant::now();
-        let mut result = run_candidate(args, &wt_base, idx, candidate, resolved_tick)
-            .unwrap_or_else(|e| BenchResult {
-                model: label.clone(),
-                passed_verify: false,
-                ticks: 0,
-                tool_calls: 0,
-                input_tokens: 0,
-                cached_tokens: 0,
-                output_tokens: 0,
-                estimated_cost_usd: 0.0,
-                wall_time_ms: 0,
-                verify_exit_code: None,
-                agent_state: "unknown".to_string(),
-                error: Some(e),
-            });
-        result.wall_time_ms = t0.elapsed().as_millis() as u64;
-        results.push(result);
+        let candidate_runs = match candidate {
+            BenchCandidateSpec::Live { .. } => runs,
+            BenchCandidateSpec::Replay { .. } => 1,
+        };
+        for run_idx in 0..candidate_runs {
+            eprintln!(
+                "[bench] candidate {}/{} run {}/{}: {label}",
+                idx + 1,
+                candidates.len(),
+                run_idx + 1,
+                candidate_runs
+            );
+            let t0 = Instant::now();
+            let mut result = run_candidate(args, &wt_base, idx, run_idx, candidate, resolved_tick)
+                .unwrap_or_else(|e| BenchResult {
+                    model: label.clone(),
+                    run: (run_idx + 1) as u32,
+                    passed_verify: false,
+                    ticks: 0,
+                    tool_calls: 0,
+                    input_tokens: 0,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    estimated_cost_usd: Some(0.0),
+                    wall_time_ms: 0,
+                    verify_exit_code: None,
+                    agent_state: "unknown".to_string(),
+                    error: Some(e),
+                });
+            result.run = (run_idx + 1) as u32;
+            result.wall_time_ms = t0.elapsed().as_millis() as u64;
+            results.push(result);
+        }
     }
 
     // 5) Informe.
+    let outcomes = summarize_outcomes(&results);
     let report = BenchReport {
         metadata: BenchMetadata {
             snapshot_dir: snapshot_dir.display().to_string(),
             tick: resolved_tick,
             verify_cmd: args.verify.clone(),
             max_steps: args.max_steps,
+            runs,
         },
         results: results.clone(),
+        outcomes,
     };
     print!("{}", render_markdown(&results));
     if let Some(out) = &args.out {
@@ -627,7 +852,7 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
 }
 
 /// `job_id` determinista y válido para el worktree del candidato (≤64 chars).
-fn bench_job_id(idx: usize, label: &str) -> String {
+fn bench_job_id(idx: usize, run_idx: usize, label: &str) -> String {
     let sanitized: String = label
         .chars()
         .map(|c| {
@@ -638,7 +863,7 @@ fn bench_job_id(idx: usize, label: &str) -> String {
             }
         })
         .collect();
-    let prefix = format!("bench-{}-{idx}-", std::process::id());
+    let prefix = format!("bench-{}-{idx}-{run_idx}-", std::process::id());
     let budget = 64usize.saturating_sub(prefix.len());
     let label_part: String = sanitized.chars().take(budget.max(1)).collect();
     if label_part.is_empty() {
@@ -654,11 +879,12 @@ fn run_candidate(
     args: &BenchArgs,
     wt_base: &std::path::Path,
     idx: usize,
+    run_idx: usize,
     candidate: &BenchCandidateSpec,
     tick: u64,
 ) -> Result<BenchResult, String> {
     let label = candidate.display();
-    let job_id = bench_job_id(idx, &label);
+    let job_id = bench_job_id(idx, run_idx, &label);
     validate_job_id(&job_id).map_err(|e| format!("bench: invalid worktree job id: {e}"))?;
 
     let mgr =
@@ -686,6 +912,16 @@ fn run_candidate(
         crate::ops::reconcile_rewind_effects_report(&wt_path, snapshot_dir, tick, &config, false)
             .map_err(|e| format!("bench: rewind to tick {tick}: {e}"))?;
 
+    let candidate_harness = match candidate {
+        BenchCandidateSpec::Live { harness, .. } => *harness,
+        BenchCandidateSpec::Replay { .. } => None,
+    };
+    let extra_system: Option<Box<dyn OnyxSystem>> =
+        if candidate_harness == Some(BenchHarness::GuidedUntilRepair) {
+            Some(Box::new(GuidedUntilRepairSystem::new()))
+        } else {
+            None
+        };
     // Host fresco sobre el store (solo lectura: sin milestones ni snapshot de salida).
     let opts = SessionOptions {
         snapshot_dir: Some(snapshot_dir.to_path_buf()),
@@ -694,14 +930,19 @@ fn run_candidate(
         snapshot_every: None,
         max_snapshots: None,
     };
-    let (mut host, ws_vocab) =
-        build_host_with_options(1, config, &opts, None, Some(PendingCheckpoints::default()))
-            .map_err(|e| {
-                format!(
-                    "bench: cannot build host over `{}`: {e}",
-                    snapshot_dir.display()
-                )
-            })?;
+    let (mut host, ws_vocab) = build_host_with_options(
+        1,
+        config,
+        &opts,
+        extra_system,
+        Some(PendingCheckpoints::default()),
+    )
+    .map_err(|e| {
+        format!(
+            "bench: cannot build host over `{}`: {e}",
+            snapshot_dir.display()
+        )
+    })?;
     host.request_restore(&tick.to_string());
     host.step(&mut HeadlessDriver::new());
     host.set_tick(tick.saturating_add(1));
@@ -739,7 +980,25 @@ fn run_candidate(
         if let Some(ms) = args.max_steps {
             spec = spec.with_max_steps(ms);
         }
+        if let Some(harness) = candidate_harness {
+            let attr = host.vocab().harness;
+            spec = spec.with_extra(
+                attr,
+                onyx_soul_agents::Value::Text(harness.initial().as_str().to_string()),
+            );
+        }
         host.spawn(&spec);
+    } else if let Some(harness) = candidate_harness {
+        // Re-anchor an already-active restored root to the candidate harness.
+        if let Some(root) = host.agents().last().copied() {
+            let soul_mode = match harness.initial() {
+                LlmHarness::Guided => onyx_soul_agents::HarnessMode::Guided,
+                LlmHarness::Classic => onyx_soul_agents::HarnessMode::Classic,
+                LlmHarness::Free => onyx_soul_agents::HarnessMode::Free,
+            };
+            let ev = onyx_soul_agents::harness_set_event(&host.vocab(), root, soul_mode);
+            host.push(ev);
+        }
     }
 
     let (settled, ticks, tool_calls, input_tokens, cached_tokens, output_tokens, cost, state) =
@@ -751,9 +1010,17 @@ fn run_candidate(
                 let mut cli = args.cli.clone();
                 cli.provider = Some(LlmProvider::parse(provider)?);
                 cli.model = Some(model.clone());
-                let llm =
+                let mut llm =
                     crate::resolve_llm_config(&cli, &args.workspace).map_err(|e| e.to_string())?;
-                let telemetry = SessionTelemetryHandle::new(&llm.model, llm.api_base.is_some());
+                if let Some(harness) = candidate_harness {
+                    llm.harness = harness.initial();
+                }
+                let telemetry = SessionTelemetryHandle::new_with_limits(
+                    &llm.model,
+                    llm.api_base.is_some(),
+                    llm.context_tokens,
+                    llm.pricing,
+                );
                 let responder = crate::build_sync_responder(
                     &llm,
                     Some(telemetry.clone()),
@@ -803,7 +1070,7 @@ fn run_candidate(
                     0,
                     0,
                     0,
-                    0.0,
+                    Some(0.0),
                     state,
                 )
             }
@@ -847,6 +1114,7 @@ fn run_candidate(
 
     Ok(BenchResult {
         model: label,
+        run: (run_idx + 1) as u32,
         passed_verify,
         ticks,
         tool_calls,
@@ -1003,10 +1271,32 @@ mod tests {
                 provider: "gemini".to_string(),
                 model: "gemini-2.5-pro".to_string(),
                 label: "gemini:gemini-2.5-pro".to_string(),
+                harness: None,
             }
         );
         assert_eq!(v[1].display(), "openai:gpt-4o");
         assert_eq!(v[2].display(), "anthropic:claude-sonnet-4-5");
+        // Harness comparison recipe variants: `<provider>:<model>@<harness>`.
+        let variants =
+            parse_candidates("openai:gpt-4o@classic,openai:gpt-4o@guided,openai:gpt-4o@free")
+                .unwrap();
+        assert_eq!(variants.len(), 3);
+        assert_eq!(variants[0].display(), "openai:gpt-4o@classic");
+        assert_eq!(variants[1].display(), "openai:gpt-4o@guided");
+        assert_eq!(variants[2].display(), "openai:gpt-4o@free");
+        match &variants[1] {
+            BenchCandidateSpec::Live {
+                provider,
+                model,
+                harness,
+                ..
+            } => {
+                assert_eq!(provider, "openai");
+                assert_eq!(model, "gpt-4o");
+                assert_eq!(*harness, Some(BenchHarness::Guided));
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1092,6 +1382,7 @@ mod tests {
             max_steps: None,
             auto_approve: true,
             shell_timeout_secs: None,
+            runs: None,
             wt_base: None,
         };
         let e = run_bench(&base).unwrap_err();
@@ -1122,6 +1413,7 @@ mod tests {
             max_steps: None,
             auto_approve: true,
             shell_timeout_secs: None,
+            runs: None,
             wt_base: None,
         };
         let e = run_bench(&args).unwrap_err();
@@ -1133,13 +1425,14 @@ mod tests {
         let results = vec![
             BenchResult {
                 model: "good".into(),
+                run: 1,
                 passed_verify: true,
                 ticks: 7,
                 tool_calls: 2,
                 input_tokens: 0,
                 cached_tokens: 0,
                 output_tokens: 0,
-                estimated_cost_usd: 0.0,
+                estimated_cost_usd: Some(0.0),
                 wall_time_ms: 1234,
                 verify_exit_code: Some(0),
                 agent_state: "done".into(),
@@ -1147,13 +1440,14 @@ mod tests {
             },
             BenchResult {
                 model: "bad".into(),
+                run: 1,
                 passed_verify: false,
                 ticks: 9,
                 tool_calls: 3,
                 input_tokens: 0,
                 cached_tokens: 0,
                 output_tokens: 0,
-                estimated_cost_usd: 0.0,
+                estimated_cost_usd: Some(0.0),
                 wall_time_ms: 999,
                 verify_exit_code: Some(1),
                 agent_state: "done".into(),
@@ -1162,10 +1456,138 @@ mod tests {
         ];
         let md = render_markdown(&results);
         assert!(md.contains(
-            "| model | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |"
+            "| model | run | passed_verify | ticks | tool_calls | input_tokens | cached_tokens | output_tokens | estimated_cost_usd | wall_time_ms |"
         ));
-        assert!(md.contains("| good | true | 7 | 2 | 0 | 0 | 0 | 0 | 1234 |"));
-        assert!(md.contains("| bad | false | 9 | 3 | 0 | 0 | 0 | 0 | 999 |"));
+        assert!(md.contains("| good | 1 | true | 7 | 2 | 0 | 0 | 0 | 0 | 1234 |"));
+        assert!(md.contains("| bad | 1 | false | 9 | 3 | 0 | 0 | 0 | 0 | 999 |"));
+        // Resumen de outcome: una fila por candidato.
+        assert!(
+            md.contains("| model | runs | solved | solve_rate |"),
+            "{md}"
+        );
+        assert!(md.contains("| good | 1 | 1 | 1/1 |"), "{md}");
+        assert!(md.contains("| bad | 1 | 0 | 0/1 |"), "{md}");
+    }
+
+    fn bench_run_result(
+        model: &str,
+        run: u32,
+        solved: bool,
+        tokens: u64,
+        ticks: u64,
+    ) -> BenchResult {
+        BenchResult {
+            model: model.into(),
+            run,
+            passed_verify: solved,
+            ticks,
+            tool_calls: 1,
+            input_tokens: tokens.saturating_sub(100),
+            cached_tokens: 0,
+            output_tokens: 100,
+            estimated_cost_usd: Some(0.0),
+            wall_time_ms: 10,
+            verify_exit_code: if solved { Some(0) } else { Some(1) },
+            agent_state: "done".into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn outcome_metrics_charge_failed_runs_and_report_na_when_nothing_solves() {
+        // proposal2 D-4 / task 4.1: 3 runs of 10k, 12k, 50k tokens, first two solve.
+        let results = vec![
+            bench_run_result("model-a", 1, true, 10_000, 4),
+            bench_run_result("model-a", 2, true, 12_000, 6),
+            bench_run_result("model-a", 3, false, 50_000, 9),
+        ];
+        let outcomes = summarize_outcomes(&results);
+        assert_eq!(outcomes.len(), 1);
+        let o = &outcomes[0];
+        assert_eq!(o.runs, 3);
+        assert_eq!(o.solved, 2);
+        assert_eq!(o.solve_rate, "2/3");
+        assert_eq!(o.tokens_per_solved_task, Some(36_000));
+        assert_eq!(o.mean_turns_solved, Some(5.0));
+        assert_eq!(o.min_tokens_solved, Some(10_000));
+        assert_eq!(o.max_tokens_solved, Some(12_000));
+
+        // Nothing solved: 0/3 and tokens per solved task is N/A.
+        let none = vec![
+            bench_run_result("model-a", 1, false, 10_000, 4),
+            bench_run_result("model-a", 2, false, 12_000, 5),
+            bench_run_result("model-a", 3, false, 50_000, 6),
+        ];
+        let o2 = &summarize_outcomes(&none)[0];
+        assert_eq!(o2.solve_rate, "0/3");
+        assert_eq!(o2.tokens_per_solved_task, None);
+        assert_eq!(o2.mean_turns_solved, None);
+        assert_eq!(o2.min_tokens_solved, None);
+        assert_eq!(o2.max_tokens_solved, None);
+        let md = render_markdown(&none);
+        assert!(md.contains("| model-a | 3 | 0 | 0/3 | N/A |"), "{md}");
+    }
+
+    #[test]
+    fn harness_comparison_recipe_has_one_outcome_row_per_variant() {
+        // Scripted-provider equivalent for the documented recipe: four variants
+        // (classic, guided, free, guided-until-repair-then-classic) over N runs.
+        let mut results = Vec::new();
+        for (variant, solved_runs) in [
+            ("openai:m@classic", 3usize),
+            ("openai:m@guided", 4usize),
+            ("openai:m@free", 2usize),
+            ("openai:m@guided-then-classic", 3usize),
+        ] {
+            for run in 1..=5u32 {
+                results.push(bench_run_result(
+                    variant,
+                    run,
+                    (run as usize) <= solved_runs,
+                    10_000,
+                    4,
+                ));
+            }
+        }
+        let md = render_markdown(&results);
+        for (variant, solved) in [
+            ("openai:m@classic", 3),
+            ("openai:m@guided", 4),
+            ("openai:m@free", 2),
+            ("openai:m@guided-then-classic", 3),
+        ] {
+            assert!(
+                md.contains(&format!("| {variant} | 5 | {solved} | {solved}/5 |")),
+                "missing outcome row for {variant}:\n{md}"
+            );
+        }
+        assert!(md.contains("tokens_per_solved_task"));
+        assert!(md.contains("mean_turns_solved"));
+    }
+
+    #[test]
+    fn bench_runs_zero_is_rejected() {
+        let cli = crate::CliArgs::simple(crate::Mode::Bench { tick: None });
+        let tmp = std::env::temp_dir();
+        let policy = WorkspacePolicy::new(&tmp).unwrap();
+        let base = BenchArgs {
+            cli: &cli,
+            workspace: tmp.clone(),
+            policy,
+            snapshot_dir: Some(tmp.clone()),
+            tick: Some(1),
+            models: Some("gemini:gemini-2.5-pro".to_string()),
+            verify: None,
+            out: None,
+            goal: None,
+            max_steps: None,
+            auto_approve: true,
+            shell_timeout_secs: None,
+            runs: Some(0),
+            wt_base: None,
+        };
+        let e = run_bench(&base).unwrap_err();
+        assert!(e.contains("--runs"), "{e}");
     }
 
     #[test]
@@ -1176,21 +1598,38 @@ mod tests {
                 tick: 10,
                 verify_cmd: Some("grep -q fixed answer.txt".into()),
                 max_steps: Some(16),
+                runs: 1,
             },
             results: vec![BenchResult {
                 model: "m".into(),
+                run: 1,
                 passed_verify: true,
                 ticks: 1,
                 tool_calls: 1,
                 input_tokens: 5,
                 cached_tokens: 2,
                 output_tokens: 3,
-                estimated_cost_usd: 0.1234,
+                estimated_cost_usd: Some(0.1234),
                 wall_time_ms: 42,
                 verify_exit_code: Some(0),
                 agent_state: "done".into(),
                 error: None,
             }],
+            outcomes: summarize_outcomes(&[BenchResult {
+                model: "m".into(),
+                run: 1,
+                passed_verify: true,
+                ticks: 1,
+                tool_calls: 1,
+                input_tokens: 5,
+                cached_tokens: 2,
+                output_tokens: 3,
+                estimated_cost_usd: Some(0.1234),
+                wall_time_ms: 42,
+                verify_exit_code: Some(0),
+                agent_state: "done".into(),
+                error: None,
+            }]),
         };
         let json = serde_json::to_string_pretty(&report).unwrap();
         let back: BenchReport = serde_json::from_str(&json).unwrap();
@@ -1391,6 +1830,7 @@ mod tests {
             max_steps: None,
             auto_approve: true,
             shell_timeout_secs: Some(60),
+            runs: None,
             wt_base: Some(wt_base.0.clone()),
         };
         let report = run_bench(&args).unwrap();
@@ -1410,7 +1850,7 @@ mod tests {
         assert!(r_good.tool_calls >= 1, "good ejecutó fs_write");
         assert!(r_good.ticks > 0);
         assert!(r_good.error.is_none(), "{:?}", r_good.error);
-        assert!(r_good.input_tokens == 0 && r_good.estimated_cost_usd == 0.0);
+        assert!(r_good.input_tokens == 0 && r_good.estimated_cost_usd == Some(0.0));
 
         let r_bad = report
             .results
@@ -1453,8 +1893,8 @@ mod tests {
         }
         // Tabla Markdown con ambas filas/columnas.
         let md = render_markdown(&report.results);
-        assert!(md.contains("| model-good | true |"));
-        assert!(md.contains("| model-bad | false |"));
+        assert!(md.contains("| model-good | 1 | true |"));
+        assert!(md.contains("| model-bad | 1 | false |"));
         assert!(md.contains("passed_verify"));
 
         // ── 7) Raíz 100% intacta y 0 residuos en el repo ──

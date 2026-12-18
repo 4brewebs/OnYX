@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en" data-theme="dark"><head><meta charset="utf-8"><title>MOCK antes / después</title>
+<link rel="stylesheet" href="assets/styles.css">
+<style>
+  body { margin: 0; background: var(--bg-canvas); color: var(--ink-primary); font-family: var(--font-sans); }
+  .wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; padding: 18px 20px 8px; }
+  .pane { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; }
+  .ttl { display: flex; align-items: baseline; gap: .7rem; }
+  .tag { font: 800 .72rem var(--font-mono); letter-spacing: .08em; padding: .2rem .55rem; border: 1.5px solid var(--ink-secondary); border-radius: 6px; }
+  .tag.after { border-style: solid; background: var(--accent-soft); }
+  .tag.before { border-style: dashed; }
+  .ttl h2 { font-size: 1rem; }
+  .sub { color: var(--ink-secondary); font-size: .8rem; margin-inline-start: auto; font-family: var(--font-mono); }
+  .shot { position: relative; border: 1px solid var(--border-strong); border-radius: 10px; overflow: hidden; background: #060608; aspect-ratio: 1440 / 900; }
+  .shot img.main { inline-size: 100%; block-size: 100%; display: block; }
+  .inset { position: absolute; inset-inline-start: 12px; inset-block-end: 12px; inline-size: 36%; border: 2px solid var(--accent); border-radius: 8px; overflow: hidden; background: #060608; }
+  .inset img { display: block; inline-size: 100%; }
+  .inset figcaption { position: absolute; inset-block-start: 0; inset-inline: 0; background: rgb(6 6 8 / .88); font: 700 .7rem var(--font-mono); padding: .25rem .5rem; border-block-end: 1px solid var(--accent); }
+  .inset { margin: 0; }
+  ul.notes { margin: 0; padding-inline-start: 1.1rem; color: var(--ink-secondary); font-size: .82rem; line-height: 1.5; }
+  ul.notes b { color: var(--ink-primary); }
+  .foot { padding: 4px 20px 10px; font: 600 10.5px var(--font-mono); letter-spacing: .04em; color: var(--ink-secondary); display: flex; justify-content: space-between; }
+  .foot b { color: var(--ink-primary); }
+</style></head>
+<body>
+<div class="wrap">
+  <section class="pane">
+    <div class="ttl"><span class="tag before">ANTES · v0.2.0</span><h2>Grafo actual (captura real)</h2><span class="sub">openonyx 0.2.0 · 35 ticks · 30 memorias</span></div>
+    <div class="shot"><img class="main" src="before/real-before-graph.png" alt="Captura real del grafo actual">
+      <figure class="inset"><figcaption>El mismo grafo al 63 % de zoom</figcaption><img src="before/real-before-zoom.png" alt="" style="margin-top:1.4rem"></figure></div>
+    <ul class="notes"><li><b>Se ajusta a la ventana al 16 %</b>: una columna de nodos sin texto legible.</li><li>«turn N» engañoso: cada turno tiene <b>un solo</b> elemento.</li><li>Aristas que se apilan en una línea; sin estados por forma, sin rachas.</li></ul>
+  </section>
+  <section class="pane">
+    <div class="ttl"><span class="tag after">DESPUÉS · 0.2.1</span><h2>Carriles 2D (mock)</h2><span class="sub">SDD-G · zoom Z2 «Runs»</span></div>
+    <div class="shot"><img class="main" src="../../add-graph-lanes-grid/04-grafo-carriles.png" alt="Mock del grafo en carriles"></div>
+    <ul class="notes"><li><b>12 lecturas = 1 celda</b> «12 × fs_read»; el eje salta los ticks vacíos («⋯ +49 ticks»).</li><li><b>7 estados</b> distinguibles por borde, glifo y texto.</li><li>Inspector con la llamada, su resultado y los <b>vecinos</b> del nodo.</li></ul>
+  </section>
+</div>
+<div class="foot"><span><b>MOCK</b> · izquierda: captura real con una sesión guionizada parecida (12 lecturas, 2 ediciones, 1 aprobación pendiente) · derecha: datos de ejemplo</span><span>antes / después</span></div>
+</body></html>

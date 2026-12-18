@@ -82,6 +82,14 @@ pub struct Vocab {
     pub timeout: Attr,
     pub born: Attr,
     pub result: Attr,
+    /// proposal2 D-7: active harness mode (`guided` | `classic` | `free`).
+    pub harness: Attr,
+    /// A requested harness mode waiting for the current turn boundary.
+    pub harness_pending: Attr,
+    /// proposal2 D-6: guided phase (`localise` | `repair` | `validate`).
+    pub phase: Attr,
+    /// Event payload key for `AgentHarnessSet.mode`.
+    pub mode: Attr,
     pub mem_count: Attr,
     /// Solo viaja en el evento de spawn: nombres de herramienta separados por coma.
     pub tools_csv: Attr,
@@ -100,6 +108,30 @@ pub struct Vocab {
     pub mem_kind: Attr,
     pub mem_text: Attr,
     pub mem_tick: Attr,
+    /// proposal1 D-1/D-2: hidden flag (dropped or replaced entry).
+    pub mem_hidden: Attr,
+    /// Revision at which the entry was hidden by an edit (D-3 undo rule).
+    pub mem_hidden_rev: Attr,
+    /// Replacement: sequence number of the entry this one replaces.
+    pub mem_replaces: Attr,
+    /// Revision at which a replacement was added (D-3 undo rule).
+    pub mem_added_rev: Attr,
+    /// Per-agent memory version (`mem.rev`), incremented per accepted edit.
+    pub mem_rev: Attr,
+    /// Event payload key naming each `AgentMemoryEdit` op (`drop`/`replace`).
+    pub mem_ops: Attr,
+
+    // proposal1 D-4: per-agent meter attributes (not stored in memory).
+    pub meter_reported: Attr,
+    pub meter_ctx: Attr,
+    /// Input + output tokens reported for the last turn (proposal2 D-2).
+    pub meter_ctx_total: Attr,
+    pub meter_input: Attr,
+    pub meter_cached: Attr,
+    pub meter_output: Attr,
+    pub meter_cost_micros: Attr,
+    pub meter_cost_known: Attr,
+    pub meter_elapsed_ms: Attr,
 
     // `DomainEvent::kind`.
     pub ev_spawn: Attr,
@@ -117,6 +149,12 @@ pub struct Vocab {
     pub ev_begun: Attr,
     /// Begin refused; `reason` carries [`crate::RootError::reason`].
     pub ev_begin_rejected: Attr,
+    /// proposal1 D-1: `AgentMemoryEdit { agent, ops }` domain event.
+    pub ev_memory_edit: Attr,
+    /// proposal1 D-3: `AgentMemoryRevert { agent, to_rev }` domain event.
+    pub ev_memory_revert: Attr,
+    /// proposal2 D-7: `AgentHarnessSet { agent, mode }` domain event.
+    pub ev_harness_set: Attr,
 
     // Claves de `DomainEvent::data`.
     pub request: Attr,
@@ -157,6 +195,10 @@ impl Vocab {
             timeout: a("timeout"),
             born: a("born"),
             result: a("result"),
+            harness: a("harness"),
+            harness_pending: a("harness_pending"),
+            phase: a("phase"),
+            mode: a("mode"),
             mem_count: a("mem_count"),
             tools_csv: a("tools_csv"),
             approval_tools_csv: a("approval_tools_csv"),
@@ -171,6 +213,22 @@ impl Vocab {
             mem_kind: a("mem.kind"),
             mem_text: a("mem.text"),
             mem_tick: a("mem.tick"),
+            mem_hidden: a("mem.hidden"),
+            mem_hidden_rev: a("mem.hidden_rev"),
+            mem_replaces: a("mem.replaces"),
+            mem_added_rev: a("mem.added_rev"),
+            mem_rev: a("mem.rev"),
+            mem_ops: a("mem.ops"),
+
+            meter_reported: a("meter.reported"),
+            meter_ctx: a("meter.ctx"),
+            meter_ctx_total: a("meter.ctx_total"),
+            meter_input: a("meter.input"),
+            meter_cached: a("meter.cached"),
+            meter_output: a("meter.output"),
+            meter_cost_micros: a("meter.cost_micros"),
+            meter_cost_known: a("meter.cost_known"),
+            meter_elapsed_ms: a("meter.elapsed_ms"),
 
             ev_spawn: a("ev.spawn"),
             ev_spawned: a("ev.spawned"),
@@ -184,6 +242,9 @@ impl Vocab {
             ev_begin: a("ev.begin_execution"),
             ev_begun: a("ev.execution_begun"),
             ev_begin_rejected: a("ev.execution_rejected"),
+            ev_memory_edit: a("ev.memory_edit"),
+            ev_memory_revert: a("ev.memory_revert"),
+            ev_harness_set: a("ev.harness_set"),
 
             request: a("request"),
             call_id: a("call_id"),
@@ -227,6 +288,21 @@ impl Vocab {
             self.mem_kind,
             self.mem_text,
             self.mem_tick,
+            self.mem_hidden,
+            self.mem_hidden_rev,
+            self.mem_replaces,
+            self.mem_added_rev,
+            self.mem_rev,
+            self.mem_ops,
+            self.meter_reported,
+            self.meter_ctx,
+            self.meter_ctx_total,
+            self.meter_input,
+            self.meter_cached,
+            self.meter_output,
+            self.meter_cost_micros,
+            self.meter_cost_known,
+            self.meter_elapsed_ms,
         ]
         .contains(&attr)
             || self.operations.is_reserved(attr)

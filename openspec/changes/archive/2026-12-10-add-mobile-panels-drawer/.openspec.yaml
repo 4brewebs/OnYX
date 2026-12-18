@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Panels as a modal drawer below 60rem, no tabs
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-P rev 4 §4.2, §6.3, §7, §8; P-U4

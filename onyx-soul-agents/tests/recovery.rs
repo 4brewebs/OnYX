@@ -357,6 +357,14 @@ fn case_fails(seed: u64, count: usize, keep: usize, cuts: &[u64], ticks: usize) 
     .unwrap_or(true)
 }
 
+fn has_pending_call(frame: &Frame) -> bool {
+    frame.graph.iter().any(|(_, props, _)| {
+        props.iter().any(|(name, value)| {
+            name == "agent.state" && matches!(value, Value::Text(state) if state == "acting")
+        })
+    })
+}
+
 fn check_cut(
     seed: u64,
     count: usize,
@@ -425,10 +433,22 @@ fn every_cut_replays_graph_owned_tools_memory_events_and_present() {
                     &baseline,
                     &format!("replay without restore, seed={seed}, agents={count}, keep={keep}"),
                 );
-                for cut in 0..29 {
+                // `proposal1` D-5: restoring right after a tool call (before its
+                // result) now repairs the orphan call and unlocks the agent, so
+                // those cuts intentionally diverge from the uninterrupted run.
+                for cut in 0..29u64 {
+                    if has_pending_call(&baseline[cut as usize]) {
+                        continue;
+                    }
                     check_cut(seed, count, keep, &[cut], &baseline, &transcript);
                 }
-                for cuts in [[0, 1], [2, 14], [10, 23]] {
+                for cuts in [[0u64, 1], [2, 14], [10, 23]] {
+                    if cuts
+                        .iter()
+                        .any(|&c| has_pending_call(&baseline[c as usize]))
+                    {
+                        continue;
+                    }
                     check_cut(seed, count, keep, &cuts, &baseline, &transcript);
                 }
             }

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MOCK openOnyx 0.2.1 — Glass-Box Graph</title>
+<link rel="stylesheet" href="assets/graph.css">
+<link rel="stylesheet" href="mock-graph.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <filter id="protanopia" color-interpolation-filters="linearRGB">
+    <!-- Machado, Oliveira & Fernandes 2009, protanopía, severidad 1.0 -->
+    <feColorMatrix type="matrix" values="0.152286 1.052583 -0.204868 0 0  0.114503 0.786281 0.099216 0 0  -0.003882 -0.048116 1.051998 0 0  0 0 0 1 0"/>
+  </filter>
+</svg>
+<div class="gb-shell" id="shell">
+  <header class="gb-header">
+    <a id="back-chat" href="app.html" class="gb-back" aria-label="Back to chat">← Chat</a>
+    <h1 class="gb-title">Glass-Box Graph</h1>
+    <p class="gb-status" style="margin:0 0 0 auto">
+      <span class="gb-dot is-on" aria-hidden="true"></span>
+      <span id="gb-status-label" class="gb-status-label">stream live</span>
+      <span id="gb-tick-label" class="gb-tick-label">t 3158</span>
+    </p>
+  </header>
+
+  <section id="gb-shelf" class="gb-shelf" aria-labelledby="gb-shelf-title">
+    <h2 id="gb-shelf-title" class="sr-only">Concepts</h2>
+    <details class="gb-shelf-cat" data-cat="agents"><summary>Agents <span class="gb-count">2</span></summary></details>
+    <details class="gb-shelf-cat" data-cat="tools" open><summary>Tools <span class="gb-count">9</span></summary></details>
+    <details class="gb-shelf-cat" data-cat="files"><summary>Files <span class="gb-count">3</span></summary></details>
+    <details class="gb-shelf-cat" data-cat="other"><summary>Other <span class="gb-count">1</span></summary></details>
+    <span class="gb-shelf-filter">Filter: none</span>
+    <div class="gb-chips" id="chips-tools" role="group" aria-label="Tools"></div>
+  </section>
+
+  <div class="gb-toolbar" role="toolbar" aria-label="Graph view">
+    <span class="gb-tb-label">View</span>
+    <div class="gb-seg" role="group" aria-label="Graph presentation">
+      <button type="button" id="seg-grid" aria-pressed="true"><span class="g" aria-hidden="true">▦</span> Grid</button>
+      <button type="button" id="seg-list" aria-pressed="false"><span class="g" aria-hidden="true">☰</span> List</button>
+    </div>
+    <span class="gb-tb-label" id="zoom-lbl">Zoom</span>
+    <div class="gb-zoom" id="zoom-grp">
+      <button type="button" id="gb-zoom-out" aria-label="Zoom out">−</button>
+      <span id="gb-zoom-level" class="gb-zoom-level">Runs</span>
+      <button type="button" id="gb-zoom-in" aria-label="Zoom in">+</button>
+    </div>
+  </div>
+
+  <main class="gb-main" id="gb-main">
+    <div class="gb-col-main">
+      <div id="view-grid" style="display:contents">
+        <div id="gb-scroller" class="gb-scroller" tabindex="-1">
+          <div id="gb-grid" class="gb-lanes" role="grid" aria-label="Agent timeline"></div>
+        </div>
+        <ul class="gb-legend" aria-label="State legend" id="legend"></ul>
+      </div>
+      <div id="view-list" class="gb-list-wrap" style="display:none"></div>
+    </div>
+    <aside id="gb-inspector" class="gb-inspector" aria-labelledby="gb-insp-title">
+      <h2 id="gb-insp-title" class="gb-insp-title">Inspector</h2>
+      <div id="gb-insp-body" class="gb-insp-body"></div>
+    </aside>
+  </main>
+
+  <dialog id="gb-insp-sheet" class="gb-sheet" aria-labelledby="gb-sheet-title">
+    <div class="head"><h2 id="gb-sheet-title">Inspector</h2><button type="button" id="gb-sheet-close" aria-label="Close inspector" autofocus>✕</button></div>
+    <div id="gb-sheet-host"></div>
+  </dialog>
+
+  <footer class="gb-scrubber" aria-label="Time travel">
+    <span class="gb-scrub-kicker">Time-Travel</span>
+    <button id="gb-live-btn" type="button" class="gb-live-btn is-active"><span aria-hidden="true">●</span> LIVE</button>
+    <span id="gb-live-tick" class="gb-live-tick">Live: tick 3158</span>
+    <div id="gb-milestones" class="gb-milestones" aria-label="Milestones">
+      <button type="button" class="gb-ms-chip">◆ t3079 start</button>
+      <button type="button" class="gb-ms-chip is-active" aria-pressed="true">◆ t3139 before edit</button>
+    </div>
+    <input id="gb-slider" class="gb-slider" type="range" min="3071" max="3158" step="1" value="3139" aria-label="Scrub to a previous tick (snapshots only)">
+    <button id="gb-rewind-btn" type="button" class="gb-act-btn gb-act-rewind">Rewind to tick 3139</button>
+    <button id="gb-fork-btn" type="button" class="gb-act-btn gb-act-fork">Fork from tick 3139</button>
+    <details class="gb-more" id="gb-more-m" style="display:none"><summary>More ▾</summary></details>
+    <p class="gb-foot-note">Viewing a milestone does not move the session cursor.</p>
+  </footer>
+  <div class="mock-strip"><span><b>MOCK</b> · datos de ejemplo · openOnyx 0.2.1 · SDD-G</span><span id="strip-r">1440 × 900</span></div>
+</div>
+<script src="lib.js"></script>
+<script src="graph-data.js"></script>
+<script src="graph-render.js"></script>
+</body>
+</html>

@@ -10,7 +10,7 @@
 
 El modo activo (`ws.mode`) se almacena dentro del grafo EAV y se graba en las transcripciones `ONYXTR2`, de modo que `rewind` y `replay` lo restauran exactamente.
 
-| Modo | Lectura / Búsqueda / AST | Mutaciones (`fs_write`, `fs_edit`, `shell_exec`, `service_start/stop/exec`) | Uso recomendado |
+| Modo | Lectura / Búsqueda / AST | Mutaciones (`fs_write`, `fs_edit`, `fs_batch_edit`, `fs_delete`, `shell_exec`, `service_start/stop/exec`) | Uso recomendado |
 | --- | --- | --- | --- |
 | **`BUILD`** *(default)* | Permitido | Permitido con aprobación (o según reglas `.onyx/config.toml`). `fs_edit` exige lectura previa del archivo con `fs_read`. | Implementación, refactorización, ejecución de tests. |
 | **`PLAN`** | Permitido | **Bloqueado incondicionalmente** (incluso con `allow` en `config.toml` o `--auto-approve`). | Análisis de arquitectura, diseño de planes, revisión de PRs. |
@@ -76,7 +76,8 @@ env_passthrough = ["RUST_LOG", "RUST_BACKTRACE"]
 allow_read_paths = []
 # Límites de recursos para subprocesos
 max_memory_mb = 4096
-max_pids = 128
+# Tareas (procesos + hilos) por job; por defecto max(1024, 32 * nproc), mínimo 1024
+# max_pids = 1024
 # Imagen OCI cuando mode = "strict-container" (opcional)
 # container_image = "rust:1.85-slim"
 
@@ -88,7 +89,7 @@ ask_heat_bp = 2500    # umbral para símbolos pub scope:src (basis points 0..=10
 hard_ask_bp = 8000    # umbral duro para cualquier símbolo con alto fan-out
 
 [verify]
-# Verify-on-Edit: tras cada fs_edit/fs_write exitoso ejecuta las reglas cuya glob
+# Verify-on-Edit: tras cada fs_edit/fs_write/fs_batch_edit exitoso ejecuta las reglas cuya glob
 # empareja el archivo editado (sección 2.9). Desactivado por defecto.
 on_edit = true
 max_secs = 20         # timeout por defecto por regla (acotado 1..=120)
@@ -129,11 +130,13 @@ api_base = "http://localhost:11434/v1"
 # api_key_env = "OLLAMA_API_KEY"
 ```
 
-- **Campos:** `id` (único), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), `api_base` opcional y `api_key_env` opcional. Claves desconocidas o duplicadas son error de parse accionable.
+- **Campos:** `id` (único), `provider` (`gemini` | `openai` | `anthropic`), `model`, `effort` (`auto` | `low` | `medium` | `high`), `api_base` opcional, `api_key_env` opcional, `harness` opcional (`classic` por defecto, `guided` o `free`), `context_tokens` opcional (ventana del modelo) y `price_in` / `price_cached_in` / `price_out` opcionales (USD por millón de tokens; usa `0` para marcar un modelo local como gratuito). Claves desconocidas o duplicadas son error de parse accionable. Ver capítulo 06 para el orden de resolución y el cambio en caliente con `/harness`.
+- **Perfil libre (`harness = "free"`)**: perfil mínimo opt-in con un prompt descriptivo corto y solo `shell_exec`, cuyo `timeout_s` opcional se acota a `[1, max_command_timeout]` (600 s por defecto; sin `timeout_s` se usa `command_timeout`, 30 s por defecto). Se rechaza al arrancar con un error que nombra `harness = "free"` y `off` cuando el modo de sandbox efectivo es `off`, y `Policy::validate` rechaza `command_timeout > max_command_timeout`.
 - **Nunca claves literales:** un `api_key` literal en el bloque es **rechazado** por el parser con un error que indica usar `api_key_env` (y el mensaje no repite el valor de la clave). Las credenciales siempre se resuelven de variables de entorno (`api_key_env` → variable estándar del proveedor → `ONYX_API_KEY`).
 - **`api_base` validado al registro:** con la misma política que `--api-base` (`http://` solo en loopback; hosts remotos exigen `https://`; hosts no oficiales requieren `--allow-custom-auth-host`).
 - **Gate de Trust:** un workspace **no confiado** ignora sus bloques `[[llm_profiles]]` y muestra la advertencia `ignored N [[llm_profiles]] block(s); run openonyx trust or /trust to approve`. Con workspace confiado, la precedencia es global (`~/.onyx/config.toml`) < proyecto (fusion *replace-by-id*).
 - **Disponibilidad:** un perfil sin clave resuelta o con `api_base` rechazada se lista como `unavailable` con motivo accionable (`/profile`, paleta `Ctrl+K` y selector Web). La TUI y la Web solo exponen metadatos (`public_snapshot`): proveedor, modelo, esfuerzo y motivo — **nunca** claves.
+- **Flags CLI con perfil autodetectado:** al arrancar `chat`/`serve` sin `--provider` explícito, si se elige automáticamente un perfil `[[llm_profiles]]` disponible, un `--thinking-budget` / `ANTHROPIC_THINKING_BUDGET` o `--api-base` de CLI sigue prevaleciendo (el `api_base` se revalida con `validate_api_base`).
 
 ---
 
@@ -196,7 +199,7 @@ url = "https://mcp.ejemplo.com/sse"
 
 ## 2.9. Verify-on-Edit (`[verify]` / `[[verify.rules]]`)
 
-El *Verify-on-Edit* cierra el bucle edit → verificar **dentro del turno del agente**: tras cada `fs_edit`/`fs_write` **exitoso**, `openonyx` ejecuta los comandos cuyas reglas emparejan el archivo editado e inyecta el resultado al final de la observación del tool, para que el modelo corrija el error antes de terminar el turno.
+El *Verify-on-Edit* cierra el bucle edit → verificar **dentro del turno del agente**: tras cada `fs_edit`/`fs_write`/`fs_batch_edit` **exitoso** (en el lote, sobre la unión de rangos editados), `openonyx` ejecuta los comandos cuyas reglas emparejan el archivo editado e inyecta el resultado al final de la observación del tool, para que el modelo corrija el error antes de terminar el turno.
 
 ```toml
 [verify]
@@ -233,7 +236,7 @@ Incluso en modo `BUILD` y con `--auto-approve`, `onyx-workspace` protege como **
 - `.git/hooks/**` y `.git/config` (evita inyección de código al ejecutar comandos Git).
 - `.env` y `.env.*` (evita exfiltración o corrupción de secretos locales).
 
-Esta protección se aplica tanto en `fs_write` / `fs_edit` como en inspecciones de escritura sobre `shell_exec`.
+Esta protección se aplica tanto en `fs_write` / `fs_edit` / `fs_batch_edit` / `fs_delete` como en inspecciones de escritura sobre `shell_exec`.
 
 ### Gobernanza del delta de `subagent_merge` (3-way merge)
 
@@ -276,6 +279,17 @@ Antes de arrancar un subproceso:
 2. Se eliminan **todas** las variables sensibles (`*_API_KEY`, `*_TOKEN`, `AWS_*`, etc.), evitando que un comando en `shell_exec` pueda leer tu `GEMINI_API_KEY` o `OPENAI_API_KEY`.
 3. `TMP`/`TEMP`/`TMPDIR` se redirigen a un directorio temporal propio de la sesión.
 4. Además, toda la salida capturada pasa por `scrub_secrets` antes de volver al modelo o grabarse en transcripciones.
+
+### Límite de tareas (`max_pids`): unidad, valor por defecto y mecanismos (`FIX-100`)
+- **Unidad:** `max_pids` limita **tareas (procesos + hilos)**, no solo PIDs de proceso.
+- **Valor por defecto:** `max(1024, 32 × nproc)` (con `nproc = std::thread::available_parallelism()`, o `1024` si no se puede leer). Un valor explícito en `.onyx/config.toml` prevalece para los mecanismos por job (`cgroup` y `userns`).
+- **Escalera de mecanismos en Unix** (se aplica el primero disponible en `shell_exec`, `[verify]` y Sprout):
+  1. **`cgroup` (por job):** en Linux con cgroup v2 delegado y escribible con controlador `pids`, crea un sub-cgroup `<own cgroup>/onyx-job-<id>` con `pids.max = max_pids` y lo borra al salir el job.
+  2. **`userns` (por job):** en Linux con `bwrap` (`workspace-write`) sin cgroup escribible, aplica `prlimit --nproc=N:N --` **dentro** del nuevo *user namespace* (contador aislado del resto del usuario; nunca se hereda `RLIMIT_NPROC` desde fuera). Si `prlimit` no existe en `PATH`, se ejecuta sin límite de tareas y `doctor` avisa `none`.
+  3. **`uid+margin` (por usuario, fallback):** en `--sandbox off`, en Linux sin `bwrap` y en macOS, fija `RLIMIT_NPROC = min(hard, tareas actuales del uid + max(2048, 64 × nproc))` (margen `2048` si `nproc` no se puede leer), recalculado en cada `spawn`.
+- **Nota sobre `--sandbox off` (y fallback `uid+margin`):** este límite es **por usuario, no por job**; sirve para frenar *fork bombs* sin romper ejecuciones normales en hosts ocupados, pero no aísla el contador entre jobs.
+- **`strict-container` y Windows:** sin cambios (`--pids-limit` del contenedor OCI y límite de procesos activos del Win32 Job Object, ambos por job).
+- **Visibilidad:** tanto `openonyx doctor` como el badge `[SANDBOX:...]` indican el mecanismo activo (`cgroup`, `userns`, `uid+margin` o `none`) y si su alcance es por job o por usuario.
 
 ### Comportamiento por sistema operativo y `ProcessJob` RAII
 - **Windows (`win32-job`)**: cada comando se envuelve en un **Win32 Job Object** con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` y límites de memoria/PIDs. Si vence `--shell-timeout` o cierras `openonyx`, el árbol entero de procesos hijos muere al instante sin dejar huérfanos.

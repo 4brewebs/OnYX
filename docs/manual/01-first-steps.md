@@ -32,7 +32,9 @@ openonyx doctor
 
 ## 2. Configure an LLM Provider
 
-`openonyx` natively supports **Google Gemini** (default) and any **OpenAI-compatible `/v1/chat/completions`** endpoint (OpenAI, OpenRouter, Ollama, vLLM, LM Studio).
+`openonyx` natively supports **Google Gemini** (default provider in headless mode), **Anthropic** (Messages API) and any **OpenAI-compatible `/v1/chat/completions`** endpoint (OpenAI, OpenRouter, Ollama, vLLM, LM Studio).
+
+> **Zero-config startup (`unconfigured`):** in interactive mode (`openonyx chat` / `openonyx serve`), if you pass no `--provider`, have no credentials in the environment and no available `[[llm_profiles]]` profile, the session starts without a provider (0 network calls) and opens the `/llm` assistant (TUI) or the LLM modal (Web) to configure provider, model, optional `api_base` and an API key that lives **only in RAM** (chapter 07). Headless modes (`run`, `bench`) still require a resolved provider.
 
 ### Option A — Google Gemini (default)
 
@@ -71,6 +73,9 @@ With OpenRouter or any compatible gateway:
 ```sh
 openonyx chat --provider openai --api-base https://openrouter.ai/api/v1 --model anthropic/claude-sonnet-4 --auto-save
 ```
+OpenRouter is also a built-in preset in the `/llm` overlay (TUI) and LLM modal (Web PWA): pick **OpenRouter**, use **Fetch models** / `Ctrl+L` to load the catalog, and enter `OPENROUTER_API_KEY` (or a RAM-only session key).
+
+**OpenCode Go subscription / OpenCode Console:** pick the **OpenCode Go** preset and use your OpenCode Console personal API key (`oc_sk_...`, exported as `OPENCODE_API_KEY`). The preset uses the Go gateway (`https://opencode.ai/inference/go/openai/v1`), sends the required `x-opencode-session` header, and lists the Go model catalog (`/inference/go/v1/models`). For pay-as-you-go Console credits choose **OpenCode Console**; the last non-secret selection is remembered in `~/.onyx/llm_state.json` (API keys are never stored).
 
 ### Option C — Local Models (Ollama, vLLM, LM Studio)
 
@@ -117,7 +122,7 @@ Press **`Tab`** again to switch back to **`[BUILD]`** and send a follow-up promp
 Implement the change and run the test suite.
 ```
 
-Whenever the agent proposes `fs_edit`, `fs_write`, or `shell_exec`, the TUI pauses in **`WaitingApproval`**:
+Whenever the agent proposes `fs_edit`, `fs_write`, `fs_batch_edit`, `fs_delete`, or `shell_exec`, the TUI pauses in **`WaitingApproval`**:
 
 - The banner shows which agent requested the action (`[agent #1 ...]`).
 - File edits show a **colorized unified diff preview** before writing to disk.

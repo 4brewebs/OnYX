@@ -4,9 +4,9 @@
 //! cargo test -p onyx-workspace --features scent --test scent_tools
 //! ```
 //!
-//! Igual que el binario `scent` (FIX-72), el workflow actual no activa esta feature, así que
-//! este fichero no se compila en CI. Solo API pública: `PermissionRules`, `WorkspacePolicy`,
-//! `WorkspaceTools::execute`.
+//! `cargo test --workspace --locked` enables the `scent` feature through `open-onyx`, so
+//! these 4 tests run in CI's workspace suite. Solo API pública: `PermissionRules`,
+//! `WorkspacePolicy`, `WorkspaceTools::execute`.
 #![cfg(feature = "scent")]
 
 use std::fs;
@@ -90,12 +90,11 @@ fn deny_rule_blocks_fs_read_and_scent_indexes_without_rules() {
 /// Si `fs_read(secrets/*)` está denegado, ninguna tool `scent_*` que las mismas reglas
 /// permitan puede devolver el contenido (firmas) de `secrets/k.rs`.
 #[test]
-#[ignore = "BUG: FIX-81 las tools scent_* indexan todo el root sin pasar por deny: con fs_read(secrets/*) denegado, scent_outline/scent_references/scent_impact devuelven firmas de secrets/k.rs (onyx-workspace/src/tools.rs:1711-1806)"]
 fn scent_tools_do_not_reveal_files_denied_to_fs_read() {
     let ws = Ws::new("deny");
     seed_secret(&ws);
     let r = rules(&["fs_read(secrets/*)"], &["*"]);
-    let tools = WorkspaceTools::new(ws.policy());
+    let tools = WorkspaceTools::new(ws.policy().with_permissions(r.clone()));
     let calls = [
         ("scent_outline", r#"{"path":"secrets/k.rs"}"#),
         ("scent_outline", r#"{}"#),
@@ -159,7 +158,6 @@ fn scent_outline_fits_default_output_limit_with_footer() {
 }
 
 #[test]
-#[ignore = "BUG: FIX-81 truncate_utf8(max_output_bytes) corta la página TOON de scent_* a mitad de fila y se pierde el # page: (next_cursor) (onyx-workspace/src/tools.rs:1745, :1781, :1834-1843)"]
 fn scent_outline_truncation_keeps_whole_rows_and_page_cursor() {
     let ws = Ws::new("trunc");
     many_fns(&ws, 200);

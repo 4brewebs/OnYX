@@ -16,37 +16,79 @@
     <header class="gb-header">
       <a id="back-chat" href="/" class="gb-back" aria-label="Back to chat">← Chat</a>
       <h1 class="gb-title">Glass-Box Graph</h1>
-      <div class="gb-status" aria-live="polite">
+
+      <div class="gb-toolbar" role="toolbar" aria-label="Graph view controls">
+        <div class="gb-view-group" role="group" aria-label="View">
+          <button id="gb-view-lanes" type="button" class="gb-tool-btn" aria-pressed="true">Lanes</button>
+          <button id="gb-view-list" type="button" class="gb-tool-btn" aria-pressed="false">List</button>
+          <button id="gb-view-classic" type="button" class="gb-tool-btn" aria-pressed="false">Classic</button>
+        </div>
+        <div class="gb-zoom-group" role="group" aria-label="Zoom level">
+          <button id="gb-zoom-out" type="button" class="gb-tool-btn" aria-label="Zoom out">−</button>
+          <span id="gb-zoom-level" class="gb-zoom-level" aria-label="Current zoom level">Runs</span>
+          <button id="gb-zoom-in" type="button" class="gb-tool-btn" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+
+      <div class="gb-status">
         <span id="gb-status-dot" class="gb-dot" aria-hidden="true"></span>
         <span id="gb-status-label" class="gb-status-label">connecting…</span>
         <span id="gb-tick-label" class="gb-tick-label">t 0</span>
-        <span id="gb-mode-pill" class="gb-mode-pill" hidden>historical</span>
+        <span id="gb-mode-pill" class="gb-mode-pill" hidden>◆ historical</span>
       </div>
     </header>
+
+    <div id="gb-sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
     <p id="gb-degraded-warn" class="gb-degraded-warn" hidden>
       Deterministic degraded mode: the graph exceeds the badge-scan budget, so
       dedup_stub badges are disabled. Layout and topology stay fully reproducible.
     </p>
+    <p id="gb-schema-warn" class="gb-degraded-warn" hidden>Unsupported server version</p>
+    <div id="gb-stream-banner" class="gb-degraded-warn gb-stream-banner" role="alert" hidden></div>
 
-    <main class="gb-main">
-      <div id="gb-stage" class="gb-stage">
-        <svg id="gb-svg" class="gb-svg" role="img" aria-label="Deterministic agent graph — drag to pan, pinch or scroll to zoom, click a node to inspect">
-          <g id="gb-world"></g>
-        </svg>
+    <section id="gb-shelf" class="gb-shelf" aria-label="Concept shelf">
+      <div class="gb-shelf-cats">
+        <details class="gb-shelf-cat" data-cat="agents">
+          <summary><span class="gb-shelf-cat-title">Agents</span> <span class="gb-shelf-count" data-count="agents">0</span></summary>
+          <div class="gb-shelf-chips" data-chips="agents"></div>
+        </details>
+        <details class="gb-shelf-cat" data-cat="tools">
+          <summary><span class="gb-shelf-cat-title">Tools</span> <span class="gb-shelf-count" data-count="tools">0</span></summary>
+          <div class="gb-shelf-chips" data-chips="tools"></div>
+        </details>
+        <details class="gb-shelf-cat" data-cat="files">
+          <summary><span class="gb-shelf-cat-title">Files</span> <span class="gb-shelf-count" data-count="files">0</span></summary>
+          <div class="gb-shelf-chips" data-chips="files"></div>
+        </details>
+        <details class="gb-shelf-cat" data-cat="other">
+          <summary><span class="gb-shelf-cat-title">Other</span> <span class="gb-shelf-count" data-count="other">0</span></summary>
+          <div class="gb-shelf-chips" data-chips="other"></div>
+        </details>
+      </div>
+      <button id="gb-filter-pill" type="button" class="gb-filter-pill" hidden></button>
+    </section>
+
+    <main id="gb-main" class="gb-main">
+      <section id="gb-stage" class="gb-stage" aria-label="Timeline">
+        <div id="gb-grid-scroll" class="gb-grid-scroll">
+          <div id="gb-grid" class="gb-grid" role="grid" aria-label="Agent timeline grid"></div>
+        </div>
         <div id="gb-empty" class="gb-empty" hidden>
           <p class="gb-empty-title">No topology yet</p>
           <p class="gb-empty-sub">Subscribed to the deterministic SSE stream — the first frame arrives on the next engine tick, or immediately via cold-start.</p>
         </div>
-        <div id="gb-zoom-hud" class="gb-zoom-hud" aria-hidden="true">100%</div>
-      </div>
+      </section>
 
       <aside id="gb-inspector" class="gb-inspector" aria-label="Concept inspector">
         <div class="gb-insp-head">
           <span id="gb-insp-title" class="gb-insp-title">Inspector</span>
           <button id="gb-insp-close" type="button" class="gb-icon-btn" aria-label="Close inspector">✕</button>
         </div>
-        <div id="gb-insp-body" class="gb-insp-body"></div>
+        <div id="gb-insp-content" class="gb-insp-content">
+          <div id="gb-insp-body" class="gb-insp-body"></div>
+          <section id="gb-neighbors" class="gb-neighbors" aria-label="Neighbors"></section>
+        </div>
       </aside>
     </main>
 
@@ -58,9 +100,34 @@
       <input id="gb-slider" class="gb-slider" type="range" min="0" max="0" step="1" value="0" disabled aria-label="Scrub to a previous tick (snapshots only)">
       <button id="gb-rewind-btn" type="button" class="gb-act-btn gb-act-rewind" disabled>Rewind to tick 0</button>
       <button id="gb-fork-btn" type="button" class="gb-act-btn gb-act-fork" disabled>Fork from tick 0</button>
-      <p id="gb-scrub-msg" class="gb-scrub-msg" role="status" hidden></p>
+      <span id="gb-scrub-note" class="gb-scrub-note">Viewing a milestone does not move the session cursor.</span>
+      <p id="gb-scrub-msg" class="gb-scrub-msg" hidden></p>
     </footer>
   </div>
-  <script src="/graph.js"></script>
+
+  <dialog id="gb-insp-sheet" class="gb-insp-sheet" aria-label="Concept inspector">
+    <div class="gb-sheet-head">
+      <span id="gb-sheet-title" class="gb-insp-title">Inspector</span>
+      <button id="gb-sheet-close" type="button" class="gb-icon-btn" aria-label="Close inspector">✕</button>
+    </div>
+    <div data-sr class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="gb-sheet-host" class="gb-sheet-host"></div>
+  </dialog>
+
+  <dialog id="gb-confirm" class="gb-confirm" aria-labelledby="gb-confirm-title">
+    <form method="dialog" class="gb-confirm-form">
+      <h2 id="gb-confirm-title" class="gb-confirm-title">Confirm action</h2>
+      <p id="gb-confirm-msg" class="gb-confirm-msg"></p>
+      <div data-sr class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="gb-confirm-actions">
+        <button id="gb-confirm-cancel" type="submit" value="cancel" class="gb-act-btn" autofocus>Cancel</button>
+        <button id="gb-confirm-ok" type="submit" value="ok" class="gb-act-btn gb-act-rewind">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/graph-layout.js" defer></script>
+  <script src="/graph-classic.js" defer></script>
+  <script src="/graph.js" defer></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -9,20 +9,20 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use regex::{Regex, RegexBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
 use crate::impact::{
     ImpactAssessment, apply_impact_escalation, evaluate_mutation_impact,
     evaluate_unified_diff_impact,
 };
-use crate::policy::{PermissionDecision, WorkspacePolicy, compile_glob_regex};
+use crate::policy::{PermissionDecision, WorkspacePolicy, compile_glob_regex, is_mutating_tool};
 use crate::sandbox::{
-    ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
-    prepare_sandboxed_shell_command,
+    JobCgroup, ProcessJob, clean_process_path, configure_process_isolation, ensure_sandbox_tmp_dir,
+    prepare_sandboxed_shell_command_with_cgroup,
 };
 use crate::sprout::SproutSupervisor;
-use crate::state::WorkspaceMode;
+use crate::state::{WorkspaceMode, WorkspaceModeHandle};
 use std::borrow::Cow;
 
 /// Descripción declarativa de una herramienta del workspace para inyectar en LLMs.
@@ -37,6 +37,49 @@ pub struct ToolSchema {
     pub description: Cow<'static, str>,
     pub parameters: JsonValue,
     pub requires_approval: bool,
+}
+
+fn json_value_kind(v: &JsonValue) -> &'static str {
+    match v {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
+
+fn json_value_matches_type(v: &JsonValue, expected: &str) -> bool {
+    match expected {
+        "string" => v.is_string(),
+        "integer" => {
+            v.as_i64().is_some()
+                || v.as_u64().is_some()
+                || v.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+/// Una línea y menos de 200 caracteres para el formato D-5.
+fn clip_tool_error(msg: &str) -> String {
+    let single: String = msg
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if single.chars().count() <= 199 {
+        single
+    } else {
+        let mut out: String = single.chars().take(196).collect();
+        out.push_str("...");
+        out
+    }
 }
 
 /// `SDD-04` 4C-audit: metadatos de una lectura registrada en `seen_reads`.
@@ -94,6 +137,9 @@ pub struct WorkspaceTools {
     /// `SDD-04` 4C-audit: secuencia global de ejecuciones de tool (se bumpa
     /// en `execute_with_tick`); ancora la ventana `FS_READ_DEDUP_WINDOW`.
     tool_exec_seq: Arc<AtomicU64>,
+    /// `FIX-26`: modo de sesión vivo compartido con el `WorkspaceToolBridge` (y entre
+    /// clones); `execute` lo reaplica como defensa en profundidad.
+    mode: Arc<Mutex<WorkspaceModeHandle>>,
     sprout: SproutSupervisor,
     cancel_flag: Option<Arc<AtomicBool>>,
     #[cfg(feature = "scent")]
@@ -110,6 +156,12 @@ pub fn is_async_subagent_tool(tool: &str) -> bool {
         tool,
         "spawn_subagent" | "subagent_status" | "subagent_merge" | "subagent_discard"
     )
+}
+
+/// Indica si la herramienta es una inspección read-only del linaje temporal gestionada por el host
+/// (`open-onyx`) en lugar de `WorkspaceToolBridge`.
+pub fn is_host_timeline_tool(tool: &str) -> bool {
+    tool == "timeline_info"
 }
 
 /// Extrae el campo `driver` (opcional) de los argumentos JSON de `spawn_subagent` (`SDD-10` Fase 1).
@@ -214,6 +266,7 @@ impl WorkspaceTools {
             seen_reads: Arc::new(Mutex::new(BTreeMap::new())),
             read_seq: Arc::new(AtomicU64::new(1)),
             tool_exec_seq: Arc::new(AtomicU64::new(1)),
+            mode: Arc::new(Mutex::new(WorkspaceModeHandle::new(WorkspaceMode::Build))),
             sprout,
             cancel_flag: None,
             #[cfg(feature = "scent")]
@@ -252,6 +305,28 @@ impl WorkspaceTools {
     pub fn with_cancel_flag(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
         self.cancel_flag = Some(cancel_flag);
         self
+    }
+
+    /// `FIX-26`: handle de modo actual (compartido entre clones de estas herramientas).
+    pub fn mode_handle(&self) -> WorkspaceModeHandle {
+        self.mode
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| WorkspaceModeHandle::new(WorkspaceMode::Build))
+    }
+
+    /// `FIX-26`: reapunta el handle de modo compartido por todos los clones.
+    pub fn set_mode_handle(&self, handle: WorkspaceModeHandle) {
+        if let Ok(mut guard) = self.mode.lock() {
+            *guard = handle;
+        }
+    }
+
+    fn current_workspace_mode(&self) -> WorkspaceMode {
+        self.mode
+            .lock()
+            .map(|guard| guard.get())
+            .unwrap_or(WorkspaceMode::Build)
     }
 
     /// Bandera de cancelación compartida (p. ej. para propagarla a *worktrees* aislados
@@ -348,6 +423,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -360,6 +436,8 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "fs_batch_edit",
+                "context_edit",
                 "scent_outline",
                 "scent_impact",
                 "scent_references",
@@ -372,6 +450,8 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_batch_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -384,6 +464,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "context_edit",
             ]
         }
     }
@@ -396,6 +477,8 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_batch_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -408,6 +491,7 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "context_edit",
                 "scent_outline",
                 "scent_impact",
                 "scent_references",
@@ -416,6 +500,7 @@ impl WorkspaceTools {
                 "subagent_status",
                 "subagent_merge",
                 "subagent_discard",
+                "timeline_info",
             ]
         }
         #[cfg(not(feature = "scent"))]
@@ -425,6 +510,7 @@ impl WorkspaceTools {
                 "fs_list",
                 "fs_write",
                 "fs_edit",
+                "fs_delete",
                 "code_search",
                 "glob_files",
                 "git_status",
@@ -437,11 +523,14 @@ impl WorkspaceTools {
                 "service_stop",
                 "service_logs",
                 "service_exec",
+                "fs_batch_edit",
+                "context_edit",
                 "spawn_agent",
                 "spawn_subagent",
                 "subagent_status",
                 "subagent_merge",
                 "subagent_discard",
+                "timeline_info",
             ]
         }
     }
@@ -459,12 +548,77 @@ impl WorkspaceTools {
         &[
             "fs_write",
             "fs_edit",
+            "fs_batch_edit",
+            "fs_delete",
             "shell_exec",
             "service_start",
             "service_stop",
             "service_exec",
             "subagent_merge",
         ]
+    }
+
+    /// Schema exposed by the opt-in free harness: the shell tool with an
+    /// optional per-call `timeout_s` (clamped by policy).
+    pub fn shell_exec_free_schema() -> ToolSchema {
+        ToolSchema {
+            name: "shell_exec".into(),
+            description: "Execute a shell command in the workspace root directory; `timeout_s` is optional and clamped to [1, policy.max_command_timeout].".into(),
+            parameters: json!({
+                "type": "OBJECT",
+                "properties": {
+                    "command": { "type": "STRING", "description": "Shell command to execute." },
+                    "timeout_s": { "type": "INTEGER", "description": "Optional timeout in seconds (clamped to [1, max_command_timeout])." }
+                },
+                "required": ["command"]
+            }),
+            requires_approval: true,
+        }
+    }
+
+    pub fn context_edit_schema() -> ToolSchema {
+        ToolSchema {
+            name: "context_edit".into(),
+            description: "Propose atomic edits to your own memory by sequence number: `drop` hides an entry and `replace` puts new text in its place; tool calls and their results must be edited together. The goal and the latest user message cannot be edited."
+                .into(),
+            parameters: json!({
+                "type": "OBJECT",
+                "properties": {
+                    "ops": {
+                        "type": "ARRAY",
+                        "description": "Memory edits applied atomically; any invalid op rejects the whole edit.",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "op": { "type": "STRING", "description": "`drop` or `replace`." },
+                                "seq": { "type": "INTEGER", "description": "1-based memory entry sequence number." },
+                                "text": { "type": "STRING", "description": "Replacement text (required for `replace`)." }
+                            },
+                            "required": ["op", "seq"]
+                        }
+                    }
+                },
+                "required": ["ops"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    pub fn timeline_info_schema() -> ToolSchema {
+        ToolSchema {
+            name: "timeline_info".into(),
+            description: "Inspect read-only metadata about the active session timeline, TimeFreeze cursor, recorded checkpoints, and vault fork lineage (never exposes raw snapshot blobs or host absolute paths).".into(),
+            parameters: json!({
+                "type": "OBJECT",
+                "properties": {
+                    "include_vault_sessions": {
+                        "type": "BOOLEAN",
+                        "description": "When true, also list short session labels present in `.onyx/vault/` (default false)."
+                    }
+                }
+            }),
+            requires_approval: false,
+        }
     }
 
     pub fn subagent_schema() -> ToolSchema {
@@ -564,9 +718,11 @@ impl WorkspaceTools {
         driver_ids: &[String],
     ) -> Vec<ToolSchema> {
         let mut out = Self::schemas();
+        out.push(Self::context_edit_schema());
         if include_subagents {
             out.push(Self::subagent_schema());
             out.extend(Self::async_subagent_schemas_with_drivers(driver_ids));
+            out.push(Self::timeline_info_schema());
         }
         out
     }
@@ -634,6 +790,53 @@ impl WorkspaceTools {
                                 "required": ["old_text", "new_text"]
                             }
                         }
+                    },
+                    "required": ["path"]
+                }),
+                requires_approval: true,
+            },
+            ToolSchema {
+                name: "fs_batch_edit".into(),
+                description: "Apply coordinated edits to multiple files transactionally: every `files[]` entry is applied all-or-nothing across the whole batch. An entry with `edits` uses `fs_edit` semantics (file must exist); an entry with `content` uses `fs_write` semantics (may create the file). Provide either `edits` or `content` per entry, never both.".into(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": {
+                        "files": {
+                            "type": "ARRAY",
+                            "description": "Ordered file entries applied as one transaction (all-or-nothing).",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "path": { "type": "STRING", "description": "Relative path inside the workspace." },
+                                    "edits": {
+                                        "type": "ARRAY",
+                                        "description": "Sequential `{ old_text, new_text }` hunks applied atomically in order (`fs_edit` semantics; the file must exist). Provide either `edits` or `content`, never both.",
+                                        "items": {
+                                            "type": "OBJECT",
+                                            "properties": {
+                                                "old_text": { "type": "STRING", "description": "Exact text to replace." },
+                                                "new_text": { "type": "STRING", "description": "Replacement text." }
+                                            },
+                                            "required": ["old_text", "new_text"]
+                                        }
+                                    },
+                                    "content": { "type": "STRING", "description": "Full file contents to write (`fs_write` semantics; may create the file). Provide either `edits` or `content`, never both." }
+                                },
+                                "required": ["path"]
+                            }
+                        }
+                    },
+                    "required": ["files"]
+                }),
+                requires_approval: true,
+            },
+            ToolSchema {
+                name: "fs_delete".into(),
+                description: "Delete a single regular file inside the workspace (blocked on directories, symlinks, `.git/`, and Control Plane paths; creates a pre-mutation Git checkpoint for `/undo`).".into(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": {
+                        "path": { "type": "STRING", "description": "Relative path of the regular file to delete inside the workspace." }
                     },
                     "required": ["path"]
                 }),
@@ -861,8 +1064,116 @@ impl WorkspaceTools {
         out
     }
 
+    /// Runs the configured `[verify]` rules for the guided validate phase
+    /// (proposal2 D-6). Returns `Ok(block)` on PASS; returns
+    /// `Ok("[verify: SKIPPED] ...")` when no rules are configured (never a
+    /// false PASS); returns `Err(block)` on FAIL/BLOCKED.
+    pub fn run_guided_verify(&self) -> Result<String, String> {
+        match crate::verify::run_verify_all_rules(&self.policy, || false) {
+            None => Ok("[verify: SKIPPED] no verify rules configured".to_string()),
+            Some(block) => {
+                let trimmed = block.trim_start().to_string();
+                if trimmed.contains("[verify: FAIL]") || trimmed.contains("[verify: BLOCKED]") {
+                    Err(trimmed)
+                } else {
+                    Ok(trimmed)
+                }
+            }
+        }
+    }
+
     pub fn execute(&self, tool: &str, args_json: &str) -> Result<String, String> {
         self.execute_with_tick(tool, args_json, None)
+    }
+
+    /// Nombres de herramientas ofrecidas por el workspace (para errores D-5).
+    fn available_tool_names() -> Vec<String> {
+        let mut names: Vec<String> = Self::schemas_with_subagents_and_drivers(true, &[])
+            .into_iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn tool_is_known(tool: &str) -> bool {
+        #[cfg(feature = "mcp")]
+        if tool.starts_with("mcp__") {
+            return true;
+        }
+        Self::schemas_with_subagents_and_drivers(true, &[])
+            .iter()
+            .any(|s| s.name.as_ref() == tool)
+    }
+
+    /// Valida los argumentos contra el schema JSON de la herramienta y responde
+    /// con el error correctivo de una línea de proposal2 D-5:
+    /// `error: <tool>: <field>: expected <type>, got <value-kind>`.
+    fn validate_tool_args(tool: &str, raw: &str) -> Result<(), String> {
+        let schema = Self::schemas_with_subagents_and_drivers(true, &[])
+            .into_iter()
+            .find(|s| s.name.as_ref() == tool)
+            .map(|s| s.parameters);
+        let Some(schema) = schema else {
+            return Ok(());
+        };
+        let value: JsonValue = serde_json::from_str(raw).map_err(|e| {
+            let first = e
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("invalid json")
+                .to_string();
+            let msg =
+                format!("error: {tool}: arguments: expected object, got invalid json ({first})");
+            clip_tool_error(&msg)
+        })?;
+        let Some(obj) = value.as_object() else {
+            return Err(clip_tool_error(&format!(
+                "error: {tool}: arguments: expected object, got {}",
+                json_value_kind(&value)
+            )));
+        };
+        for req in schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
+            if !obj.contains_key(req) {
+                let expected = schema
+                    .get("properties")
+                    .and_then(|p| p.get(req))
+                    .and_then(|p| p.get("type"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "value".to_string());
+                return Err(clip_tool_error(&format!(
+                    "error: {tool}: {req}: expected {expected}, got missing"
+                )));
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+            for (field, prop_schema) in props {
+                let Some(v) = obj.get(field) else {
+                    continue;
+                };
+                let expected = prop_schema
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "value".to_string());
+                if !json_value_matches_type(v, &expected) {
+                    return Err(clip_tool_error(&format!(
+                        "error: {tool}: {field}: expected {expected}, got {}",
+                        json_value_kind(v)
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn execute_with_tick(
@@ -879,6 +1190,23 @@ impl WorkspaceTools {
         } else {
             args_json
         };
+        // proposal2 D-5: errores correctivos de una línea antes de ejecutar nada.
+        if !Self::tool_is_known(tool) {
+            return Err(format!(
+                "error: unknown tool {tool}; available: {}",
+                Self::available_tool_names().join(", ")
+            ));
+        }
+        Self::validate_tool_args(tool, raw)?;
+        // `FIX-26`: `execute()` no puede saltarse `WorkspaceMode` aunque se invoque
+        // directamente fuera del `WorkspaceToolBridge` (p. ej. en Plan/Explore).
+        let mode = self.current_workspace_mode();
+        if (is_mutating_tool(tool) || tool.starts_with("mcp__")) && !mode.allows_mutation() {
+            return Err(format!(
+                "blocked by workspace mode `{:?}`: `{tool}` is not permitted in read-only mode",
+                mode
+            ));
+        }
         match tool {
             "fs_read" => {
                 let args: FsReadArgs =
@@ -899,6 +1227,16 @@ impl WorkspaceTools {
                 let args: FsEditArgs =
                     serde_json::from_str(raw).map_err(|e| format!("invalid fs_edit args: {e}"))?;
                 self.fs_edit(args)
+            }
+            "fs_batch_edit" => {
+                let args: FsBatchEditArgs = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid fs_batch_edit args: {e}"))?;
+                self.fs_batch_edit(args)
+            }
+            "fs_delete" => {
+                let args: FsDeleteArgs = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid fs_delete args: {e}"))?;
+                self.fs_delete(args)
             }
             "code_search" => {
                 let args: CodeSearchArgs = serde_json::from_str(raw)
@@ -992,7 +1330,10 @@ impl WorkspaceTools {
                     .map_err(|e| format!("invalid MCP tool args for `{tool}`: {e}"))?;
                 registry.call(tool, &args).map_err(|e| e.to_string())
             }
-            _ => Err(format!("unknown workspace tool `{tool}`")),
+            _ => Err(format!(
+                "error: unknown tool {tool}; available: {}",
+                Self::available_tool_names().join(", ")
+            )),
         }
     }
 
@@ -1227,6 +1568,13 @@ impl WorkspaceTools {
         Ok(obs)
     }
 
+    fn fs_delete(&self, args: FsDeleteArgs) -> Result<String, String> {
+        let (path, size_bytes) = self.policy.resolve_for_delete(&args.path)?;
+        fs::remove_file(&path).map_err(|e| format!("failed to delete `{}`: {e}", args.path))?;
+        self.invalidate_seen_file(&path);
+        Ok(format!("deleted {} ({} bytes)", args.path, size_bytes))
+    }
+
     fn fs_edit(&self, args: FsEditArgs) -> Result<String, String> {
         self.policy.check_control_plane_write(&args.path)?;
         let hunks = extract_edit_hunks(&args)?;
@@ -1284,6 +1632,310 @@ impl WorkspaceTools {
         Ok(obs)
     }
 
+    /// `atomic-batch-edit` (task 1.2): executor transaccional de `fs_batch_edit`.
+    ///
+    /// **Fase 1 (dry-run):** para cada entry se aplican las mismas guardas que
+    /// `fs_edit`/`fs_write` (Control Plane raw, `resolve_batch_target` con guarda de
+    /// `.git/`/Control Plane sobre la ruta resuelta y rechazo de symlink final) y se
+    /// calculan los bytes finales **en memoria**, capturando el contenido original de
+    /// cada archivo sin tocar disco. Los fallos se agregan en un informe estructurado
+    /// `[{ path, hunk_index?, reason }]` y abortan el lote completo.
+    /// **Fase 2 (commit):** solo si la fase 1 pasó para todo el batch se escribe cada
+    /// archivo vía `atomic_write` (creando antes los padres nuevos de `content`). Si
+    /// alguna escritura falla, se restauran en orden inverso los archivos ya
+    /// comprometidos con sus bytes pre-batch (o se eliminan si el entry creó un archivo
+    /// nuevo) y se retiran los directorios creados por el lote.
+    fn fs_batch_edit(&self, args: FsBatchEditArgs) -> Result<String, String> {
+        if args.files.is_empty() {
+            return Err("fs_batch_edit: `files` must contain at least one entry".to_string());
+        }
+
+        struct Prepared {
+            path: PathBuf,
+            final_bytes: Vec<u8>,
+            /// `None` ⇒ el entry `content` crea un archivo nuevo (rollback = borrar).
+            original_bytes: Option<Vec<u8>>,
+            rel: String,
+            hunk_count: Option<usize>,
+            /// Rangos 1-based de cada hunk sobre el contenido original (Verify-on-Edit).
+            edited_ranges: Vec<(usize, usize)>,
+            /// Directorios padre inexistentes antes del lote (orden raíz→hoja) que hay
+            /// que crear en Fase 2 y retirar en rollback si quedan vacíos.
+            missing_dirs: Vec<PathBuf>,
+        }
+
+        let mut prepared: Vec<Prepared> = Vec::with_capacity(args.files.len());
+        let mut errors: Vec<FsBatchEditError> = Vec::new();
+        let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+        // ---------------- Fase 1: dry-run (cero escrituras a disco) ----------------
+        for entry in args.files.iter() {
+            let mut push_error = |hunk_index: Option<usize>, reason: String| {
+                errors.push(FsBatchEditError {
+                    path: entry.path.clone(),
+                    hunk_index,
+                    reason,
+                });
+            };
+            match (&entry.edits, &entry.content) {
+                (Some(_), Some(_)) => {
+                    push_error(
+                        None,
+                        "provide either `edits` or `content`, never both".to_string(),
+                    );
+                    continue;
+                }
+                (None, None) => {
+                    push_error(None, "provide either `edits` or `content`".to_string());
+                    continue;
+                }
+                (Some(hunks), None) => {
+                    if hunks.is_empty() {
+                        push_error(None, "`edits` must contain at least one hunk".to_string());
+                        continue;
+                    }
+                    if crate::policy::is_git_internal_rel_path(&entry.path) {
+                        push_error(
+                            None,
+                            format!(
+                                "blocked by repository protection: `{}` is inside `.git/` and cannot be modified by agent tools",
+                                entry.path
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Err(e) = self.policy.check_control_plane_write(&entry.path) {
+                        push_error(None, e);
+                        continue;
+                    }
+                    let path = match self.policy.resolve_batch_target(&entry.path, true) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            push_error(None, e);
+                            continue;
+                        }
+                    };
+                    let rel = path
+                        .strip_prefix(&self.policy.root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !seen_paths.insert(path.clone()) {
+                        push_error(
+                            None,
+                            format!(
+                                "duplicate target path `{rel}` in batch; combine hunks in one entry's `edits`"
+                            ),
+                        );
+                        continue;
+                    }
+                    let original = match fs::read_to_string(&path) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            push_error(None, format!("failed to read: {e}"));
+                            continue;
+                        }
+                    };
+                    let mut content = original.clone();
+                    let mut failed = false;
+                    for (hi, hunk) in hunks.iter().enumerate() {
+                        match apply_single_edit_in_memory(&content, &hunk.old_text, &hunk.new_text)
+                        {
+                            Ok((updated, _used_trimmed)) => content = updated,
+                            Err(reason) => {
+                                push_error(Some(hi + 1), reason);
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
+                    let edited_ranges: Vec<(usize, usize)> = hunks
+                        .iter()
+                        .filter_map(|h| snippet_line_range(&original, &h.old_text))
+                        .collect();
+                    prepared.push(Prepared {
+                        rel,
+                        path,
+                        final_bytes: content.into_bytes(),
+                        original_bytes: Some(original.into_bytes()),
+                        hunk_count: Some(hunks.len()),
+                        edited_ranges,
+                        missing_dirs: Vec::new(),
+                    });
+                }
+                (None, Some(content)) => {
+                    if crate::policy::is_git_internal_rel_path(&entry.path) {
+                        push_error(
+                            None,
+                            format!(
+                                "blocked by repository protection: `{}` is inside `.git/` and cannot be modified by agent tools",
+                                entry.path
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Err(e) = self.policy.check_control_plane_write(&entry.path) {
+                        push_error(None, e);
+                        continue;
+                    }
+                    let path = match self.policy.resolve_batch_target(&entry.path, false) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            push_error(None, e);
+                            continue;
+                        }
+                    };
+                    let rel = path
+                        .strip_prefix(&self.policy.root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !seen_paths.insert(path.clone()) {
+                        push_error(
+                            None,
+                            format!(
+                                "duplicate target path `{rel}` in batch; declare each file once"
+                            ),
+                        );
+                        continue;
+                    }
+                    let original_bytes = if path.is_file() {
+                        match fs::read(&path) {
+                            Ok(bytes) => Some(bytes),
+                            Err(e) => {
+                                push_error(None, format!("failed to read: {e}"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    // Directorios padre del destino que aún no existen (raíz→hoja).
+                    let mut missing_dirs: Vec<PathBuf> = Vec::new();
+                    let mut cursor = path.parent();
+                    while let Some(dir) = cursor {
+                        if dir == self.policy.root || fs::symlink_metadata(dir).is_ok() {
+                            break;
+                        }
+                        missing_dirs.push(dir.to_path_buf());
+                        cursor = dir.parent();
+                    }
+                    missing_dirs.reverse();
+                    prepared.push(Prepared {
+                        rel,
+                        path,
+                        final_bytes: content.as_bytes().to_vec(),
+                        original_bytes,
+                        hunk_count: None,
+                        edited_ranges: Vec::new(),
+                        missing_dirs,
+                    });
+                }
+            }
+        }
+
+        if !errors.is_empty() {
+            let report = serde_json::to_string(&errors).unwrap_or_else(|_| "[]".to_string());
+            return Err(format!(
+                "fs_batch_edit: batch aborted (0 files modified): {report}"
+            ));
+        }
+
+        // ---------------- Fase 2: commit atómico (con rollback) ----------------
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        for (i, p) in prepared.iter().enumerate() {
+            let mut dir_error: Option<String> = None;
+            for dir in &p.missing_dirs {
+                if fs::symlink_metadata(dir).is_err() {
+                    if let Err(e) = fs::create_dir(dir) {
+                        dir_error = Some(format!(
+                            "failed to create parent dir `{}`: {e}",
+                            dir.display()
+                        ));
+                        break;
+                    }
+                    created_dirs.push(dir.clone());
+                }
+            }
+            let write_result = match dir_error {
+                Some(e) => Err(e),
+                None => atomic_write(&p.path, &p.final_bytes).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = write_result {
+                // Rollback inverso de lo ya comprometido (`0..i`; el fallido no llegó a
+                // reemplazar el destino). Los errores de rollback se reportan, nunca se
+                // silencian ni se declara "0 files left modified".
+                let mut rollback_errors: Vec<String> = Vec::new();
+                for entry in prepared.iter().take(i).rev() {
+                    let res = match &entry.original_bytes {
+                        Some(original) => atomic_write(&entry.path, original),
+                        None => match fs::remove_file(&entry.path) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(err) => Err(err),
+                        },
+                    };
+                    if let Err(err) = res {
+                        rollback_errors.push(format!("{}: {err}", entry.rel));
+                    }
+                }
+                for dir in created_dirs.iter().rev() {
+                    if let Err(err) = fs::remove_dir(dir) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            rollback_errors.push(format!("{}: {err}", dir.display()));
+                        }
+                    }
+                }
+                return if rollback_errors.is_empty() {
+                    Err(format!(
+                        "fs_batch_edit: batch rolled back (0 files left modified); [{i}] {}: {e}",
+                        args.files[i].path
+                    ))
+                } else {
+                    Err(format!(
+                        "fs_batch_edit: partial rollback — failed to restore [{}]; [{i}] {}: {e}",
+                        rollback_errors.join("; "),
+                        args.files[i].path
+                    ))
+                };
+            }
+        }
+
+        // Comprometido: mantener coherente el estado post-escritura (como `fs_edit`/`fs_write`).
+        let mut lines: Vec<String> = Vec::new();
+        for p in &prepared {
+            self.invalidate_seen_file(&p.path);
+            let bytes = p.final_bytes.len();
+            match p.hunk_count {
+                Some(n) => {
+                    lines.push(format!("edited {} ({} hunks applied)", p.rel, n));
+                }
+                None => {
+                    lines.push(format!("wrote {} ({} bytes)", p.rel, bytes));
+                }
+            }
+        }
+        let mut obs = lines.join("\n");
+        // `SDD-05` REQ-05.4: Verify-on-Edit una sola vez para todo el batch (entries con
+        // `edits` llevan sus rangos; los `content` usan la ruta sin rangos, como `fs_write`).
+        let verify_inputs: Vec<BatchVerifyFile> = prepared
+            .iter()
+            .map(|p| {
+                (
+                    p.path.clone(),
+                    p.hunk_count.map(|_| p.edited_ranges.clone()),
+                )
+            })
+            .collect();
+        if let Some(block) = self.verify_after_batch(&verify_inputs) {
+            obs.push_str(&block);
+        }
+        Ok(obs)
+    }
+
     /// Bucle Verify-on-Edit tras una mutación exitosa (`SDD-05` REQ-05.4). Devuelve el
     /// bloque `[verify: ...]` a adjuntar a la observación, o `None` si `[verify]` está
     /// apagado, no hay reglas o ninguna empareja (la salida del tool queda intacta).
@@ -1327,6 +1979,57 @@ impl WorkspaceTools {
         };
 
         crate::verify::run_verify_on_edit(&self.policy, &rel_path, &impacted_tests, || {
+            self.is_cancelled()
+        })
+    }
+
+    /// Variante de [`Self::verify_after_edit`] para el lote de `fs_batch_edit`: une los
+    /// tests impactados (scent) de todas las entradas y ejecuta cada comando de `[verify]`
+    /// una sola vez para el conjunto (no una vez por archivo).
+    fn verify_after_batch(&self, files: &[BatchVerifyFile]) -> Option<String> {
+        if !self.policy.verify.on_edit || self.policy.verify.rules.is_empty() {
+            return None;
+        }
+        let mut rel_paths: Vec<String> = Vec::new();
+        #[cfg_attr(not(feature = "scent"), allow(unused_mut))]
+        let mut impacted_tests: Vec<String> = Vec::new();
+        for (abs_path, line_ranges) in files {
+            let rel_path = abs_path
+                .strip_prefix(&self.policy.root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel_path.is_empty() {
+                continue;
+            }
+            #[cfg(feature = "scent")]
+            {
+                if let Ok(mut guard) = self.scent_index.lock() {
+                    let _ = guard.index_workspace_with_cache(&self.policy.root);
+                    let tests = guard.impacted_tests_for_path(
+                        &rel_path,
+                        line_ranges.as_deref(),
+                        crate::verify::IMPACTED_TEST_MAX_HOPS,
+                    );
+                    for t in tests {
+                        if !impacted_tests.contains(&t) {
+                            impacted_tests.push(t);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "scent"))]
+            {
+                let _ = line_ranges;
+            }
+            if !rel_paths.contains(&rel_path) {
+                rel_paths.push(rel_path);
+            }
+        }
+        if rel_paths.is_empty() {
+            return None;
+        }
+        crate::verify::run_verify_on_edit_files(&self.policy, &rel_paths, &impacted_tests, || {
             self.is_cancelled()
         })
     }
@@ -1704,23 +2407,46 @@ impl WorkspaceTools {
         if args.command.trim().is_empty() {
             return Err("command cannot be empty".to_string());
         }
+        let max_secs = self.policy.max_command_timeout.as_secs().max(1);
+        let (timeout, clamp_note) = match args.timeout_s {
+            None => (self.policy.command_timeout, None),
+            Some(raw) => {
+                let effective = raw.clamp(1, max_secs);
+                let note = (effective != raw).then(|| {
+                    format!(
+                        "timeout_s {raw} clamped to {effective}s (max_command_timeout {max_secs}s)"
+                    )
+                });
+                (Duration::from_secs(effective), note)
+            }
+        };
         let sandbox_tmp = ensure_sandbox_tmp_dir(&self.policy.root)?;
-        let cmd = prepare_sandboxed_shell_command(
+        let (cmd, job_cgroup) = prepare_sandboxed_shell_command_with_cgroup(
             &self.policy.sandbox,
             &self.policy.root,
             &sandbox_tmp,
             &args.command,
         )?;
-        let (code, stdout, stderr) = self.exec_bounded_raw(cmd, "shell command")?;
+        let (code, stdout, stderr) =
+            self.exec_bounded_raw_with_cgroup(cmd, "shell command", job_cgroup, timeout)?;
         self.clear_seen_reads();
-        let combined = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        let mut combined = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        if let Some(note) = clamp_note {
+            combined.push_str(&format!("\n[timeout] {note}"));
+        }
         Ok(truncate_utf8(&combined, self.policy.max_output_bytes))
     }
 
-    fn exec_bounded_raw(
+    fn exec_bounded_raw(&self, cmd: Command, label: &str) -> Result<(i32, String, String), String> {
+        self.exec_bounded_raw_with_cgroup(cmd, label, None, self.policy.command_timeout)
+    }
+
+    fn exec_bounded_raw_with_cgroup(
         &self,
         mut cmd: Command,
         label: &str,
+        job_cgroup: Option<JobCgroup>,
+        timeout: Duration,
     ) -> Result<(i32, String, String), String> {
         cmd.current_dir(clean_process_path(&self.policy.root))
             .stdout(Stdio::piped())
@@ -1730,10 +2456,11 @@ impl WorkspaceTools {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {label}: {e}"))?;
-        let mut job = ProcessJob::assign(&child, self.policy.sandbox.limits());
+        let mut job =
+            ProcessJob::assign_with_cgroup(&child, self.policy.sandbox.limits(), job_cgroup);
         let out_handle = read_pipe_capped(child.stdout.take(), self.policy.max_output_bytes);
         let err_handle = read_pipe_capped(child.stderr.take(), self.policy.max_output_bytes);
-        let deadline = Instant::now() + self.policy.command_timeout;
+        let deadline = Instant::now() + timeout;
 
         let status = loop {
             match child.try_wait() {
@@ -1761,10 +2488,7 @@ impl WorkspaceTools {
                         if cancelled {
                             return Err(format!("{label} cancelled"));
                         }
-                        return Err(format!(
-                            "{label} timed out after {:?}",
-                            self.policy.command_timeout
-                        ));
+                        return Err(format!("{label} timed out after {timeout:?}"));
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -1799,7 +2523,7 @@ impl WorkspaceTools {
             return Err("command cannot be empty".to_string());
         }
         let sandbox_tmp = ensure_sandbox_tmp_dir(&self.policy.root)?;
-        let mut cmd = prepare_sandboxed_shell_command(
+        let (mut cmd, job_cgroup) = prepare_sandboxed_shell_command_with_cgroup(
             &self.policy.sandbox,
             &self.policy.root,
             &sandbox_tmp,
@@ -1813,7 +2537,8 @@ impl WorkspaceTools {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn shell command: {e}"))?;
-        let mut job = ProcessJob::assign(&child, self.policy.sandbox.limits());
+        let mut job =
+            ProcessJob::assign_with_cgroup(&child, self.policy.sandbox.limits(), job_cgroup);
         let out_handle = read_pipe_capped(child.stdout.take(), self.policy.max_output_bytes);
         let err_handle = read_pipe_capped(child.stderr.take(), self.policy.max_output_bytes);
         let deadline = Instant::now() + self.policy.command_timeout;
@@ -1878,6 +2603,54 @@ impl WorkspaceTools {
         })
     }
 
+    /// `FIX-81`: una ruta está denegada si las reglas de permisos la deniegan para
+    /// `fs_read`; las tools `scent_*` no deben revelar firmas de ficheros no legibles.
+    #[cfg(feature = "scent")]
+    fn scent_path_denied_to_read(&self, rel_path: &str) -> bool {
+        let args = format!(
+            "{{\"path\":{}}}",
+            serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string())
+        );
+        self.policy.permissions.evaluate("fs_read", &args, false) == PermissionDecision::Deny
+    }
+
+    /// Filtra las filas TOON cuyo `subject`/`object` pertenece a un fichero denegado,
+    /// conservando cabecera, filas permitidas y pie de paginación.
+    #[cfg(feature = "scent")]
+    fn filter_scent_denied_rows(&self, toon: &str) -> String {
+        let mut out = String::with_capacity(toon.len());
+        for line in toon.lines() {
+            let trimmed = line.trim();
+            if line.starts_with('@')
+                || trimmed.starts_with("# cols:")
+                || trimmed.starts_with("# page:")
+                || trimmed.starts_with("# total:")
+            {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            let doc = format!("{}\n{line}\n", onyx_scent::TOON_HEADER);
+            let denied = onyx_scent::decode_toon(&doc).is_ok_and(|rows| {
+                rows.iter().any(|row| {
+                    [&row.subject, &row.object].iter().any(|field| {
+                        field
+                            .split_once("::")
+                            .is_some_and(|(file, _)| self.scent_path_denied_to_read(file))
+                    })
+                })
+            });
+            if !denied {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     #[cfg(feature = "scent")]
     fn scent_outline(&self, args: ScentOutlineArgs) -> Result<String, String> {
         let base = args.path.as_deref().unwrap_or(".");
@@ -1888,9 +2661,9 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let cache_key = format!(
             "{}:{}:{}:{}:{}",
@@ -1913,7 +2686,9 @@ impl WorkspaceTools {
             .map_err(|_| "scent index lock poisoned".to_string())?;
         idx.index_target_with_cache(&self.policy.root, Some(&resolved))
             .map_err(|e| e.to_string())?;
-        let out = truncate_utf8(&idx.outline_toon(opts), self.policy.max_output_bytes);
+        // `max_bytes` ya acota la página TOON completa (filas enteras + footer);
+        // filtrar reglas `fs_read` denegadas conserva el pie de paginación.
+        let out = self.filter_scent_denied_rows(&idx.outline_toon(opts));
         if let Ok(mut guard) = self.seen_outlines.lock() {
             guard.insert(cache_key, out.clone());
         }
@@ -1935,9 +2710,9 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let toon = idx
             .impact_toon(
@@ -1949,7 +2724,7 @@ impl WorkspaceTools {
                 opts,
             )
             .map_err(|e| e.to_string())?;
-        Ok(truncate_utf8(&toon, self.policy.max_output_bytes))
+        Ok(self.filter_scent_denied_rows(&toon))
     }
 
     #[cfg(feature = "scent")]
@@ -1966,14 +2741,14 @@ impl WorkspaceTools {
                 .max_rows
                 .unwrap_or(onyx_scent::DEFAULT_MAX_ROWS)
                 .clamp(1, 500),
+            max_bytes: self.policy.max_output_bytes,
             public_only: args.public_only.unwrap_or(false),
             exclude_tests: args.exclude_tests.unwrap_or(false),
-            ..onyx_scent::ToonPageOptions::default()
         };
         let toon = idx
             .references_toon(&args.target, opts)
             .map_err(|e| e.to_string())?;
-        Ok(truncate_utf8(&toon, self.policy.max_output_bytes))
+        Ok(self.filter_scent_denied_rows(&toon))
     }
 }
 
@@ -2032,7 +2807,12 @@ struct FsWriteArgs {
     content: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Deserialize)]
+struct FsDeleteArgs {
+    path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FsEditHunk {
     pub old_text: String,
     pub new_text: String,
@@ -2048,6 +2828,37 @@ struct FsEditArgs {
     #[serde(default)]
     edits: Option<Vec<FsEditHunk>>,
 }
+
+/// `atomic-batch-edit`: una entrada del batch. `edits` reutiliza la semántica de
+/// `fs_edit` (el archivo debe existir) y `content` la de `fs_write` (puede
+/// crear el archivo); se permite exactamente uno de los dos por entrada.
+#[derive(Deserialize, Serialize)]
+struct FsBatchEditEntry {
+    path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edits: Option<Vec<FsEditHunk>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+}
+
+/// Entrada del informe estructurado de fallos de Fase 1 de `fs_batch_edit`
+/// (`[{ path, hunk_index?, reason }]`, `hunk_index` 1-based como en `fs_edit`).
+#[derive(Serialize)]
+struct FsBatchEditError {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hunk_index: Option<usize>,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct FsBatchEditArgs {
+    files: Vec<FsBatchEditEntry>,
+}
+
+/// Entrada de [`WorkspaceTools::verify_after_batch`]: ruta absoluta y rangos de líneas
+/// editados (`None` para entries `content`, sin rangos como `fs_write`).
+type BatchVerifyFile = (PathBuf, Option<Vec<(usize, usize)>>);
 
 #[derive(Deserialize)]
 struct LoadSkillArgs {
@@ -2112,6 +2923,8 @@ struct GlobFilesArgs {
 #[derive(Deserialize)]
 struct ShellExecArgs {
     command: String,
+    #[serde(default)]
+    timeout_s: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2234,7 +3047,7 @@ fn snippet_line_range(content: &str, needle: &str) -> Option<(usize, usize)> {
     Some((start_line, end_line))
 }
 
-fn apply_single_edit_in_memory(
+pub(crate) fn apply_single_edit_in_memory(
     content: &str,
     old_text: &str,
     new_text: &str,
@@ -2468,6 +3281,71 @@ pub fn preview_tool_diff(
                 }
                 Some(lines.join("\n"))
             }
+        }
+        "fs_delete" => {
+            let args: FsDeleteArgs = serde_json::from_str(args_json).ok()?;
+            let (resolved, size_bytes) = policy.resolve_for_delete(&args.path).ok()?;
+            let rel = args.path.trim().replace('\\', "/");
+            if let Ok(existing) = fs::read_to_string(&resolved) {
+                let old_lines: Vec<&str> = existing.lines().collect();
+                let mut lines = vec![
+                    format!("--- a/{rel}"),
+                    "+++ /dev/null".to_string(),
+                    format!("@@ -1,{} +0,0 @@", old_lines.len().max(1)),
+                ];
+                let show = old_lines.len().min(cap.saturating_sub(3));
+                for l in &old_lines[..show] {
+                    lines.push(format!("-{l}"));
+                }
+                if old_lines.len() > show {
+                    lines.push(format!("... (+{} more lines)", old_lines.len() - show));
+                }
+                Some(lines.join("\n"))
+            } else {
+                Some(format!(
+                    "--- a/{rel}\n+++ /dev/null\n(delete binary file, {size_bytes} bytes)"
+                ))
+            }
+        }
+        "fs_batch_edit" => {
+            let args: FsBatchEditArgs = serde_json::from_str(args_json).ok()?;
+            if args.files.is_empty() {
+                return None;
+            }
+            // `atomic-batch-edit` REQ-03: una única aprobación cubre el batch y el
+            // resumen enumera todas las rutas afectadas (aunque el diff se recorte).
+            let paths: Vec<String> = args
+                .files
+                .iter()
+                .map(|e| e.path.trim().replace('\\', "/"))
+                .collect();
+            let mut lines = vec![format!(
+                "fs_batch_edit files ({}): {}",
+                paths.len(),
+                paths.join(", ")
+            )];
+            for entry in &args.files {
+                let Some(entry_json) = serde_json::to_string(entry).ok() else {
+                    continue;
+                };
+                let sub_tool = if entry.content.is_some() {
+                    "fs_write"
+                } else {
+                    "fs_edit"
+                };
+                if let Some(diff) = preview_tool_diff(root, sub_tool, &entry_json, cap) {
+                    lines.extend(diff.lines().map(str::to_string));
+                } else {
+                    lines.push(format!("--- a/{}", entry.path.trim().replace('\\', "/")));
+                }
+            }
+            if lines.len() > cap {
+                let keep = cap.saturating_sub(1);
+                let omitted = lines.len().saturating_sub(keep);
+                lines.truncate(keep);
+                lines.push(format!("... (+{omitted} more lines)"));
+            }
+            Some(lines.join("\n"))
         }
         _ => None,
     }
@@ -2785,5 +3663,40 @@ mod isolated_tests {
         assert!(!spawn_agent_is_isolated(r#"{"goal":"x","isolated":1}"#));
         assert!(!spawn_agent_is_isolated("not json"));
         assert!(!spawn_agent_is_isolated(r#"{"goal":"#));
+    }
+
+    #[test]
+    fn tool_validation_errors_are_one_line_corrective() {
+        let dir = std::env::temp_dir().join(format!(
+            "openonyx_tool_validation_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let policy = WorkspacePolicy::new(&dir).unwrap();
+        let tools = WorkspaceTools::new(policy);
+
+        // Wrong argument type: one line naming tool, field, expected type and got kind.
+        let err = tools.execute("fs_read", r#"{"path":123}"#).unwrap_err();
+        assert_eq!(err, "error: fs_read: path: expected string, got number");
+        assert!(err.len() < 200 && !err.contains('\n'), "{err}");
+
+        // Missing required field uses the same one-line format.
+        let err = tools.execute("fs_read", "{}").unwrap_err();
+        assert_eq!(err, "error: fs_read: path: expected string, got missing");
+
+        // Unknown tool lists available tools without executing anything.
+        let err = tools.execute("not_a_tool", "{}").unwrap_err();
+        assert!(
+            err.starts_with("error: unknown tool not_a_tool; available: "),
+            "{err}"
+        );
+        assert!(err.contains("fs_read"), "{err}");
+        assert!(!err.contains('\n'));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

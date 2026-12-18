@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**", "test/**", "epic/**"]
+    branches: [main, develop, "feat/**", "test/**", "epic/**"]
   pull_request:
 
 permissions:
@@ -26,8 +26,22 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check -p onyx-workspace --no-default-features --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Los runners Ubuntu >= 24.04 bloquean por AppArmor los namespaces de usuario
+      # sin privilegios; los tests de vps_audit los necesitan (unshare --user).
+      - name: Permitir namespaces de usuario sin privilegios
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            echo "apparmor userns restriction found, disabling it"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "no apparmor userns restriction on this runner, skipping"
+          fi
       - run: cargo test --workspace --locked
+        env:
+          ONYX_REQUIRE_CHROME: "1"
       - run: cargo test --workspace --release --locked
+        env:
+          ONYX_REQUIRE_CHROME: "1"
       - run: cargo clippy -p onyx-scent --features cli --all-targets --locked -- -D warnings
       - run: cargo test -p onyx-scent --features cli --locked
       - name: Comprobar documentación

@@ -1,0 +1,8 @@
+schema: spec-driven
+created: 2026-12-06
+goal: Fold Plan, Services, Subagents, Telemetry and tdb extras; sidebar closed by default on desktop
+affected_areas:
+  - open-onyx/web
+x-owner: vitral
+x-release: 0.2.1
+x-source: SDD-P rev 4 §2-§6, §11; P-U2, P-U3, P-U4, P-U8, P-U9
