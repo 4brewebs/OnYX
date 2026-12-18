@@ -1763,7 +1763,7 @@ impl TuiInner {
                 header_lines.push(Line::from(strip_spans));
             } else {
                 header_lines.push(Line::from(Span::styled(
-                    "Tab: Plan/Build · F2: Agents · /rewind · /fork · /services · Esc: quit",
+                    "Tab: Plan/Build · Ctrl+K: Palette · /llm: Provider/Model · F2: Agents · /rewind · Esc: quit",
                     Style::default().fg(Color::DarkGray),
                 )));
             }
@@ -1839,7 +1839,7 @@ impl TuiInner {
             }
             header_lines.push(Line::from(idle_meta));
             header_lines.push(Line::from(Span::styled(
-                "Tab: Plan/Build · F2: Agents · /rewind · /fork · /services · Esc: quit",
+                "Tab: Plan/Build · Ctrl+K: Palette · /llm: Provider/Model · F2: Agents · /rewind · Esc: quit",
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -2120,7 +2120,7 @@ impl TuiInner {
                     }
                     (
                         format!(
-                            " [{mode_label}{queue_tag}] Goal / Command (/ cmds · @ files · Alt+↑/↓ history · Tab Plan/Build · F2 Agents) "
+                            " [{mode_label}{queue_tag}] Goal / Command (/ cmds · /llm setup · Ctrl+K palette · @ files · Tab Plan/Build) "
                         ),
                         lines,
                         // `SDD-07` Fase 3: input caja en ámbar bajo TimeFreeze.
