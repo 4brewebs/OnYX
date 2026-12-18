@@ -4,7 +4,7 @@ All notable changes to the **OnYX** workspace crates (`onyx-core`, `onyx-soul`, 
 
 ## [Unreleased]
 
-## [0.2.1] - 2026-12-17
+## [0.2.1] - 2026-12-18
 
 ### Fixed (SDD-fixes wave - FIX-26, FIX-68..FIX-99)
 
@@ -52,7 +52,7 @@ All regression tests for these fixes are active (no `#[ignore]`) and run in `car
 ### Changed (release 0.2.1 prep - versions and publication metadata)
 
 - **Version bump**: `onyx-soul-agents`, `onyx-scent`, `onyx-workspace` and `open-onyx` -> `0.2.1` (all crates with changes since `v0.2.0`); `onyx-core` and `onyx-soul` stay at `0.1.0`, and the unpublished example crates stay at the workspace `0.2.0`.
-- **Release docs**: promoted the `[Unreleased]` entries into this 0.2.1 section and removed the 0.2.1 pre-release / crates.io-0.2.0 source-build notes from the EN/ES READMEs.
+- **Release docs**: promoted the `[Unreleased]` entries into this 0.2.1 section, synced `open-onyx/README.md` (crates.io landing: 28 tools, `bench --runs`, `classic`/`guided`/`free` harnesses, provider presets and `[meter]`), and removed the 0.2.1 pre-release / crates.io-0.2.0 notes from the EN/ES READMEs.
 
 ### Fixed (`open-onyx` & `onyx-workspace` - release 0.2.1 audit follow-ups)
 

@@ -49,7 +49,7 @@ La línea de tiempo es el producto:
   <img src="docs/media/pwa-chat-dark.webp" alt="PWA de openOnyx: un turno de agente terminado con llamadas plan_update, fs_edit y shell_exec, cada una con su tick, la salida del test desplegada y la respuesta del agente" width="880" />
 </picture>
 
-<sub>Captura real de <code>openonyx serve</code> (release/0.2.1), con un modelo de prueba guionizado; detalles en el README en inglés. Cada llamada y observación lleva su tick (<code>t9</code>, <code>t10</code>…). Más capturas en el <a href="README.md#see-it-web-pwa--glass-box-graph">README en inglés</a>.</sub>
+<sub>Captura real de <code>openonyx serve</code> (0.2.1), con un modelo de prueba guionizado; detalles en el README en inglés. Cada llamada y observación lleva su tick (<code>t9</code>, <code>t10</code>…). Más capturas en el <a href="README.md#see-it-web-pwa--glass-box-graph">README en inglés</a>.</sub>
 
 </div>
 
@@ -90,7 +90,7 @@ La línea de tiempo es el producto:
 cargo install open-onyx
 
 export GEMINI_API_KEY="..."     # Google AI Studio
-# --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
+# --provider openai             → OpenAI, OpenRouter, OpenCode Go, Ollama, vLLM, LM Studio
 # --provider anthropic          → API Messages nativa (caching de prompts + thinking extendido)
 
 openonyx chat --auto-save
@@ -105,7 +105,7 @@ openonyx chat --auto-save
 cargo install open-onyx
 
 $env:GEMINI_API_KEY = "..."     # Google AI Studio
-# --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
+# --provider openai             → OpenAI, OpenRouter, OpenCode Go, Ollama, vLLM, LM Studio
 # --provider anthropic          → API Messages nativa (caching de prompts + thinking extendido)
 
 openonyx chat --auto-save
@@ -129,14 +129,14 @@ Pilares principales: **Viaje en el tiempo & TimeFreeze** · **Multi-agente en wo
 | --- | --- | --- |
 | Viaje en el tiempo & TimeFreeze | `snapshots.onyxpack`, `/rewind`, `/fork`, `/undo`, `--resume --tick`, herramienta de solo lectura `timeline_info`, el depurador de tiempo interactivo (paridad TUI & web), reproducción `ONYXTR2` offline, `inspect` | [04](docs/manual/04-time-travel-snapshots-y-forking.md) |
 | Multi-agente & subagentes | TUI multi-agente `spawn_agent`, `spawn_subagent` asíncrono en worktrees aislados, `subagent_status` / `subagent_merge` / `subagent_discard`, ediciones transaccionales multi-archivo `fs_batch_edit`, borrado con checkpoint `fs_delete`, drivers de harnesses CLI externos, `openonyx bench` multi-modelo | [05](docs/manual/05-herramientas-scent-sprout-y-skills.md) |
-| TUI 2.0 | Vistas modulares `F1..F5`, paleta `Ctrl+K`, header vivo `provider/model` y telemetría, contexto por niveles con `/compact [focus]`, arranque sin config + gestor centralizado `/llm` y objetivos intercambiables (`/profile`, `/provider`, `/model`, `/effort`) | [02](docs/manual/02-interfaz-tui-y-flujo-diario.md) |
+| TUI 2.0 | Vistas modulares `F1..F5`, paleta `Ctrl+K`, header vivo `provider/model` y telemetría `[meter]`, contexto por niveles + autocompactación por tokens (`/compact [focus]`, `context_edit`), arranque sin config + gestor centralizado `/llm` (presets y catálogo de modelos) y objetivos intercambiables (`/profile`, `/provider`, `/model`, `/effort`, `/harness`) | [02](docs/manual/02-interfaz-tui-y-flujo-diario.md) |
 | PWA web, Workspace On disk & Glass-Box Graph | `openonyx serve` (PWA móvil-first, auth `blake3`, SSE, paneles laterales colapsables, gestor LLM solo en RAM vía `POST /api/v1/llm/config`), **Workspace · On disk** (`GET /api/v1/workspace/{status,diff}` + `event: workspace`, `/workspace-panel.js`, bloques inline, árbol lateral Git `Tracked`/`Untracked`, modal inspector de diff, redacción `██ redacted`), y visor `/graph` aislado (**Lanes** / **List** / **Classic**, zoom semántico, `GET /api/v1/graph/{events,concept,milestones,tick}`, `/graph-{layout,classic}.js`, tope RAII 4) | [07](docs/manual/07-espacio-de-trabajo-en-disco.md) |
 | Seguridad & sandbox | Modos, `deny > ask > allow`, Workspace Trust (`openonyx trust`), perfiles de sandbox de SO, badge honesto de Windows + puerta dura de `--auto-approve`, Control Plane RO, `env_clear()`, `serve` endurecido | [03](docs/manual/03-modos-permisos-y-sandbox.md) |
 | Scent 2.0 | Índice AST de 7 lenguajes, `scent_outline` / `scent_impact` / `scent_references`, CLI `scent`, Aprobaciones y merge Calientes | [05](docs/manual/05-herramientas-scent-sprout-y-skills.md) |
 | Sprout | Servicios de proceso/contenedor en `sprout.toml` con probes, tools `service_*`, panel vivo `F3` | [05](docs/manual/05-herramientas-scent-sprout-y-skills.md) |
 | MCP | `[mcp.servers.<name>]` (stdio + HTTP) como tools `mcp__*` con aprobación, aislamiento de fallos por servidor, auditoría en `doctor` | [03](docs/manual/03-modos-permisos-y-sandbox.md) |
 | Verify-on-Edit | `[[verify.rules]]` tras cada `fs_edit`/`fs_write`/`fs_batch_edit` en el sandbox; `[verify: PASS/FAIL/BLOCKED]` inyectado en la observación | [05](docs/manual/05-herramientas-scent-sprout-y-skills.md) |
-| Proveedores & skills | Gemini / OpenAI-compatible (incl. Ollama, vLLM, LM Studio) / Anthropic nativo; instrucciones `ONYX.md` / `AGENTS.md`; skills propias | [01](docs/manual/01-primeros-pasos.md) |
+| Proveedores & skills | Gemini / OpenAI-compatible (OpenAI, OpenRouter, OpenCode Go/Console, Ollama, vLLM, LM Studio) / Anthropic nativo; instrucciones `ONYX.md` / `AGENTS.md`; skills propias | [01](docs/manual/01-primeros-pasos.md) |
 
 </details>
 
