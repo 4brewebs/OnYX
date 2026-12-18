@@ -50,7 +50,7 @@ The timeline is the product:
   <img src="docs/media/pwa-chat-dark.webp" alt="openOnyx Web PWA: a finished agent turn with plan_update, fs_edit and shell_exec calls, each tagged with its tick, the test output expanded and the agent's answer" width="880" />
 </picture>
 
-<sub>Real capture of <code>openonyx serve</code> (release/0.2.1) · scripted test model, see note below. Every call and observation carries its tick (<code>t9</code>, <code>t10</code>…).</sub>
+<sub>Real capture of <code>openonyx serve</code> (0.2.1) · scripted test model, see note below. Every call and observation carries its tick (<code>t9</code>, <code>t10</code>…).</sub>
 
 </div>
 
@@ -92,7 +92,7 @@ The timeline is the product:
 cargo install open-onyx
 
 export GEMINI_API_KEY="..."     # Google AI Studio
-# --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
+# --provider openai             → OpenAI, OpenRouter, OpenCode Go, Ollama, vLLM, LM Studio
 # --provider anthropic          → native Messages API (prompt caching + extended thinking)
 
 openonyx chat --auto-save
@@ -107,7 +107,7 @@ openonyx chat --auto-save
 cargo install open-onyx
 
 $env:GEMINI_API_KEY = "..."     # Google AI Studio
-# --provider openai             → OpenAI, OpenRouter, Ollama, vLLM, LM Studio
+# --provider openai             → OpenAI, OpenRouter, OpenCode Go, Ollama, vLLM, LM Studio
 # --provider anthropic          → native Messages API (prompt caching + extended thinking)
 
 openonyx chat --auto-save
@@ -164,7 +164,7 @@ openonyx serve      # http://127.0.0.1:8787/ ; prints a session API key for the 
 </details>
 
 > [!NOTE]
-> These screenshots are real captures of `openonyx serve` from `release/0.2.1` (commit `11d542c`) in headless Chrome. The agent runs against a scripted OpenAI-compatible test model in a scratch Python repo, so you're seeing the real UI with deterministic content, not a live LLM.
+> These screenshots are real captures of `openonyx serve` from `0.2.1` (commit `11d542c`) in headless Chrome. The agent runs against a scripted OpenAI-compatible test model in a scratch Python repo, so you're seeing the real UI with deterministic content, not a live LLM.
 
 ## Feature map
 
@@ -177,14 +177,14 @@ Core pillars: **Time travel & TimeFreeze** · **Multi-agent worktrees** · **TUI
 | --- | --- | --- |
 | Time travel & TimeFreeze | `snapshots.onyxpack`, `/rewind`, `/fork`, `/undo`, `--resume --tick`, read-only `timeline_info` tool, the interactive time debugger (TUI & Web parity), offline `ONYXTR2` replay, `inspect` | [04](docs/manual/04-time-travel-snapshots-and-forking.md) |
 | Multi-agent & subagents | `spawn_agent` multi-agent TUI, async `spawn_subagent` in isolated worktrees, `subagent_status` / `subagent_merge` / `subagent_discard`, `fs_batch_edit` transactional multi-file edits, `fs_delete` checkpointed file deletion, external CLI harness drivers, `openonyx bench` multi-model comparison | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
-| TUI 2.0 | Modular `F1..F5` views, `Ctrl+K` palette, live `provider/model` header & telemetry, tiered context with `/compact [focus]`, zero-config startup + centralized `/llm` setup & hot-swappable targets (`/profile`, `/provider`, `/model`, `/effort`) | [02](docs/manual/02-tui-and-daily-workflow.md) |
+| TUI 2.0 | Modular `F1..F5` views, `Ctrl+K` palette, live `provider/model` header & `[meter]` telemetry, tiered context + token-based auto-compaction (`/compact [focus]`, `context_edit`), zero-config startup + centralized `/llm` setup (presets & model catalog) & hot-swappable targets (`/profile`, `/provider`, `/model`, `/effort`, `/harness`) | [02](docs/manual/02-tui-and-daily-workflow.md) |
 | Web PWA, Workspace On disk & Glass-Box Graph | `openonyx serve` (mobile-first PWA, `blake3` auth, SSE, collapsible side panels, centralized RAM-only LLM setup via `POST /api/v1/llm/config`), **Workspace · On disk** (`GET /api/v1/workspace/{status,diff}` + `event: workspace`, `/workspace-panel.js`, inline blocks, ADE `Tracked`/`Untracked` folder tree, modal diff inspector, `██ redacted` scrubbing), and isolated `/graph` viewer (**Lanes** / **List** / **Classic**, semantic zoom, `GET /api/v1/graph/{events,concept,milestones,tick}`, `/graph-{layout,classic}.js`, RAII cap 4) | [07](docs/manual/07-workspace-on-disk.md) |
 | Security & sandbox | Modes, `deny > ask > allow`, Workspace Trust (`openonyx trust`), OS sandbox profiles, honest Windows badge + `--auto-approve` hard gate, Control Plane RO, `env_clear()`, hardened `serve` | [03](docs/manual/03-modes-permissions-and-sandbox.md) |
 | Scent 2.0 | 7-language AST index, `scent_outline` / `scent_impact` / `scent_references`, `scent` CLI, Scent-Heated Approvals & merge | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
 | Sprout | `sprout.toml` process/container services with probes, `service_*` tools, `F3` live panel | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
 | MCP | `[mcp.servers.<name>]` (stdio + HTTP) as approval-gated `mcp__*` tools, per-server failure isolation, `doctor` audit | [03](docs/manual/03-modes-permissions-and-sandbox.md) |
 | Verify-on-Edit | `[[verify.rules]]` run after each `fs_edit`/`fs_write`/`fs_batch_edit` in the sandbox; `[verify: PASS/FAIL/BLOCKED]` injected into the observation | [05](docs/manual/05-tools-scent-sprout-and-skills.md) |
-| Providers & skills | Gemini / OpenAI-compatible (incl. Ollama, vLLM, LM Studio) / native Anthropic; `ONYX.md` / `AGENTS.md` instructions; custom skills | [01](docs/manual/01-first-steps.md) |
+| Providers & skills | Gemini / OpenAI-compatible (OpenAI, OpenRouter, OpenCode Go/Console, Ollama, vLLM, LM Studio) / native Anthropic; `ONYX.md` / `AGENTS.md` instructions; custom skills | [01](docs/manual/01-first-steps.md) |
 
 </details>
 
