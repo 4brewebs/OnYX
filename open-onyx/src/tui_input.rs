@@ -77,6 +77,11 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommandHint] = &[
         description: "Stage memory text into the graph deterministically (time debugger)",
     },
     SlashCommandHint {
+        command: "/llm",
+        insert: "/llm",
+        description: "Open LLM setup modal (provider, model, presets, session key)",
+    },
+    SlashCommandHint {
         command: "/merge",
         insert: "/merge ",
         description: "3-way merge finished async subagent into root (`<job_id>`)",
@@ -130,6 +135,11 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommandHint] = &[
         command: "/services",
         insert: "/services",
         description: "Show status of `sprout.toml` services",
+    },
+    SlashCommandHint {
+        command: "/setup",
+        insert: "/setup",
+        description: "Alias for /llm (open LLM setup modal)",
     },
     SlashCommandHint {
         command: "/spawn",
@@ -886,6 +896,19 @@ mod tests {
         assert!(popup.items.iter().any(|i| i.label == "/rewind"));
         assert!(popup.accept_into(&mut buf));
         assert_eq!(buf.as_str(), "/read ");
+
+        // 1b. `/llm` y alias `/setup` deben ser descubribles vía popup `/`
+        buf.set_text("/l");
+        popup.sync_from_buffer(&buf, &mut files, None, None);
+        assert_eq!(popup.kind, Some(PopupKind::Slash));
+        assert!(popup.items.iter().any(|i| i.label == "/llm"));
+        assert!(popup.accept_into(&mut buf));
+        assert_eq!(buf.as_str(), "/llm");
+
+        buf.set_text("/set");
+        popup.sync_from_buffer(&buf, &mut files, None, None);
+        assert_eq!(popup.kind, Some(PopupKind::Slash));
+        assert!(popup.items.iter().any(|i| i.label == "/setup"));
 
         // 2. Email should NOT trigger `@` popup
         buf.set_text("contact user@example.com");
